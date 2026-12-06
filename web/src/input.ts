@@ -22,6 +22,12 @@ export class Input {
     addEventListener("blur", () => this.release());
     // Esc drops the lock before the user lets go of the keys: drop everything they held with it.
     document.addEventListener("pointerlockchange", () => this.locked || this.release());
+    // Fullscreen (Chromium): capture the keys the browser reserves too (Ctrl+W, Ctrl+T, Ctrl+N...).
+    const kb = (navigator as Navigator & { keyboard?: { lock(): Promise<void>; unlock(): void } }).keyboard;
+    document.addEventListener("fullscreenchange", () => {
+      if (document.fullscreenElement) kb?.lock().catch(() => {});
+      else kb?.unlock();
+    });
     const mouse = (e: MouseEvent) => (e.button === 0 ? Buttons.ATTACK : e.button === 2 ? Buttons.ATTACK2 : 0);
     addEventListener("mousedown", (e) => mouse(e) && this.set(mouse(e), true));
     addEventListener("mouseup", (e) => mouse(e) && this.set(mouse(e), false));
@@ -63,9 +69,14 @@ export class Input {
   }
 
   private key(e: KeyboardEvent, down: boolean) {
+    if (this.locked) {
+      // With the keyboard locked, Esc reaches the page instead of the browser: release the mouse ourselves.
+      if (down && e.code === "Escape") document.exitPointerLock();
+      // In game no key does its browser action (Ctrl+S, Ctrl+D, Ctrl+F...); F-keys stay (fullscreen, devtools).
+      else if (!/^F\d+$/.test(e.code)) e.preventDefault();
+    }
     const bit = this.binds[e.code];
     if (bit === undefined || (down && !this.locked)) return;
-    e.preventDefault();
     this.set(bit, down);
   }
 

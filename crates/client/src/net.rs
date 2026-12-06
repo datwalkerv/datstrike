@@ -144,6 +144,10 @@ impl Net {
         }
     }
 
+    pub fn rename(&mut self, name: &str) {
+        self.outgoing.push(ClientMsg::Rename { name: name.to_string() }.encode());
+    }
+
     pub fn take_outgoing(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.outgoing)
     }

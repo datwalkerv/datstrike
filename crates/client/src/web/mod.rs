@@ -305,6 +305,13 @@ impl Engine {
         self.net = Some(Net::new(&name, &room, &self.map_bsp, &self.weapons_json));
     }
 
+    /// Change the player's name on the server (the scoreboard shows it at the next scores update).
+    pub fn net_rename(&mut self, name: String) {
+        if let Some(net) = &mut self.net {
+            net.rename(&name);
+        }
+    }
+
     /// The code of the room joined (empty until connected).
     pub fn net_room(&self) -> String {
         match self.net.as_ref().map(|n| &n.status) {

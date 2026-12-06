@@ -8,7 +8,7 @@ use crate::pmove::PlayerState;
 use formats::reader::Reader;
 use glam::{Vec2, Vec3};
 
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 /// Largest message a client may send (the server drops the connection above this).
 pub const MAX_CLIENT_MESSAGE: usize = 4096;
 pub const MAX_NAME: usize = 24;
@@ -39,6 +39,8 @@ pub enum ClientMsg {
     Input { view_tick: f64, first_seq: u32, cmds: Vec<PlayerCmd> },
     /// `rtt_ms` is the client's latest measured round trip (shown on the scoreboard).
     Ping { client_time: f64, rtt_ms: u16 },
+    /// Change the player's name mid-game.
+    Rename { name: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -324,6 +326,10 @@ impl ClientMsg {
                 w.f64(*client_time);
                 w.u16(*rtt_ms);
             }
+            ClientMsg::Rename { name } => {
+                w.u8(4);
+                w.str(name);
+            }
         }
         w.0
     }
@@ -352,6 +358,7 @@ impl ClientMsg {
                 ClientMsg::Input { view_tick, first_seq, cmds }
             }
             3 => ClientMsg::Ping { client_time: r.f64()?, rtt_ms: r.u16()? },
+            4 => ClientMsg::Rename { name: r.str(MAX_NAME * 4)? },
             t => return Err(format!("unknown client message {t}")),
         };
         r.end()?;
@@ -519,6 +526,7 @@ mod tests {
             ClientMsg::Hello { version: VERSION, map_hash: 0xDEAD_BEEF_0123_4567, weapons_hash: 42, name: "Ünïcode name".into(), room: "K7QX2".into() },
             ClientMsg::Input { view_tick: 12345.375, first_seq: 77, cmds },
             ClientMsg::Ping { client_time: 98765.4321, rtt_ms: 48 },
+            ClientMsg::Rename { name: "new näme".into() },
         ];
         let snap = Snapshot {
             tick: 4000,

@@ -1,4 +1,4 @@
-# DatStrike network protocol (version 4)
+# DatStrike network protocol (version 5)
 
 The code is in `crates/sim/src/protocol.rs`, the server in `crates/server`, and the client in `crates/client/src/net.rs` (the page owns the socket).
 
@@ -33,6 +33,7 @@ The code is in `crates/sim/src/protocol.rs`, the server in `crates/server`, and 
 | 1 | Hello | `version u16, map_hash u64, weapons_hash u64, name str, room str` (room: empty, or ≤ 8 of `A–Z 0–9`) |
 | 2 | Input | `view_tick f64, first_seq u32, count u8 (≤64), count × cmd` |
 | 3 | Ping | `client_time f64, rtt_ms u16` |
+| 4 | Rename | `name str` (cleaned and made unique like the Hello name; shown from the next Scores) |
 
 `cmd` = `forward i8, side i8` (move intent ×127), `yaw f32, pitch f32` (degrees), `buttons u8` (1 jump, 2 duck, 4 walk, 8 attack, 16 reload, 32 attack2: right click, the silencer toggle or knife stab) and `weapon u8` (the weapon the player wants out). That's 12 bytes.
 

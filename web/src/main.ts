@@ -71,7 +71,12 @@ function fail(msg: string) {
 }
 // Back to the menu reloads: the engine and socket are per page.
 // shortcut: reload instead of tearing the engine down; fine while startup takes ~1 s from cache.
-const toMenu = () => (location.href = location.pathname);
+/** Set when leaving on purpose (Quit), so the leave-game prompt stays quiet. */
+let quitting = false;
+const toMenu = () => {
+  quitting = true;
+  location.href = location.pathname;
+};
 $("loading-back").onclick = () => (game ? toMenu() : show("main"));
 $("quit").onclick = toMenu;
 
@@ -108,6 +113,7 @@ nameInput.onchange = () => {
   settings.name = nameInput.value.trim().slice(0, 24) || settings.name;
   nameInput.value = settings.name;
   config.save(settings);
+  game?.engine.net_rename(settings.name);
 };
 
 // ---- servers and rooms ----
@@ -480,6 +486,8 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
   play.onclick = start;
   $("resume").onclick = start;
   canvas.onclick = start;
+  // Keys the browser keeps for itself outside fullscreen (Ctrl+W) ask before leaving a game.
+  addEventListener("beforeunload", (e) => quitting || e.preventDefault());
   document.addEventListener("pointerlockchange", () => {
     if (input.locked) show(null);
     else if (current === "game") show("pause");

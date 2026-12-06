@@ -146,10 +146,7 @@ impl Game {
         let id = (0..MAX_PLAYERS as u8).find(|i| !self.players.contains_key(i)).ok_or("server full")?;
         let count = |t| self.players.values().filter(|p| p.team == t).count();
         let team = if count(team::T) <= count(team::CT) { team::T } else { team::CT };
-        let mut name = clean_name(name);
-        if self.players.values().any(|p| p.name == name) {
-            name = format!("{}({id})", name.chars().take(MAX_NAME - 4).collect::<String>());
-        }
+        let name = self.unique_name(name, id);
         let origin = self.spawn_point(team);
         let actor = Actor::spawn(&*self.a.world, origin, &self.a.defs);
         self.players.insert(
@@ -177,15 +174,30 @@ impl Game {
         Ok((id, ServerMsg::Welcome { id, team, tick: self.tick, room: String::new() }))
     }
 
+    /// `raw` cleaned, with `(id)` appended if another player already has it.
+    fn unique_name(&self, raw: &str, id: u8) -> String {
+        let name = clean_name(raw);
+        if self.players.iter().any(|(&other, p)| other != id && p.name == name) {
+            format!("{}({id})", name.chars().take(MAX_NAME - 4).collect::<String>())
+        } else {
+            name
+        }
+    }
+
     pub fn leave(&mut self, id: u8) {
         self.players.remove(&id);
     }
 
     /// Handle a post-join message. Pings are answered directly (returned).
     pub fn message(&mut self, id: u8, m: ClientMsg) -> Option<ServerMsg> {
+        if let ClientMsg::Rename { name } = &m {
+            let name = self.unique_name(name, id);
+            self.players.get_mut(&id)?.name = name;
+            return None;
+        }
         let p = self.players.get_mut(&id)?;
         match m {
-            ClientMsg::Hello { .. } => None,
+            ClientMsg::Hello { .. } | ClientMsg::Rename { .. } => None,
             ClientMsg::Ping { client_time, rtt_ms } => {
                 p.ping_ms = rtt_ms;
                 Some(ServerMsg::Pong { client_time })
@@ -508,6 +520,13 @@ pub(crate) mod tests {
         assert_ne!(g.players[&a].name, g.players[&b].name, "names are made unique");
         let (c, _) = g.join(&hello("\u{7}  ")).unwrap();
         assert_eq!(g.players[&c].name, "player");
+        // Mid-game renames are cleaned and kept unique, and keeping your own name is no clash.
+        g.message(c, ClientMsg::Rename { name: " carol\u{7}".into() });
+        assert_eq!(g.players[&c].name, "carol");
+        g.message(c, ClientMsg::Rename { name: "carol".into() });
+        assert_eq!(g.players[&c].name, "carol");
+        g.message(c, ClientMsg::Rename { name: "alice".into() });
+        assert_eq!(g.players[&c].name, format!("alice({c})"));
     }
 
     /// T at x=0 looks east (yaw 0) at the CT 500 units away, aiming at the chest (eye level is the neck).
