@@ -41,7 +41,6 @@ output { color: var(--muted); font-variant-numeric: tabular-nums; }
 #overlay table { border-collapse: collapse; min-width: 24rem; }
 #overlay td { padding: 0.3rem 0.6rem; }
 #overlay td.muted { color: var(--muted); font-size: 0.85rem; }
-#server-list tr { border-bottom: 1px solid #2e2c24; }
 #data-status { color: var(--muted); min-height: 1.2em; }
 #status.error, #data-status.error { color: #ff7b6b; white-space: pre-wrap; max-width: 50rem; }
 progress { width: 20rem; accent-color: var(--accent); }
@@ -79,3 +78,9 @@ progress { width: 20rem; accent-color: var(--accent); }
 #scoreboard tr.t td:first-child { color: #e8a44a; }
 #scoreboard tr.ct td:first-child { color: #7fb6ff; }
 #scoreboard tr.me { background: rgba(255, 255, 255, 0.08); }
+
+.invite { display: flex; flex-direction: column; align-items: center; gap: 0.4rem; }
+.invite p { margin: 0; }
+.room-code { color: var(--accent); letter-spacing: 0.2em; font-size: 1.3rem; }
+#room-code { text-transform: uppercase; width: 16rem; }
+#scoreboard-room { margin: 0 0 0.5rem; color: var(--muted); text-align: center; letter-spacing: 0.1em; }

@@ -35,7 +35,7 @@ const input = new Input(canvas);
 let game: { engine: Engine; ws: WebSocket | null } | null = null;
 
 // ---- screens ----
-type Screen = "main" | "servers" | "settings" | "loading" | "pause";
+type Screen = "main" | "settings" | "loading" | "pause";
 /** "game" while the overlay is hidden and the player is in control. */
 let current: Screen | "game" = "main";
 /** Where Settings/Servers' Back returns to. */
@@ -59,6 +59,7 @@ function loading(label: string, fraction: number | null) {
 
 function fail(msg: string) {
   show("loading");
+  $("loading-title").textContent = "Can't play";
   status.textContent = msg;
   status.classList.add("error");
   progress.hidden = play.hidden = true;
@@ -72,7 +73,7 @@ $("quit").onclick = toMenu;
 
 // ---- game data ----
 // Downloads and builds the world while the menu shows, so Play is instant.
-const playButtons = [$<HTMLButtonElement>("play-offline"), $<HTMLButtonElement>("open-servers")];
+const playButtons = [$<HTMLButtonElement>("create-room"), ...$<HTMLFormElement>("join-room").querySelectorAll("button")];
 const dataStatus = $("data-status");
 let engineReady: Promise<Engine>;
 /** Startup timings (ms since navigation start), for the perf overlay and README measurements. */
@@ -91,7 +92,7 @@ async function prepare(): Promise<Engine> {
   const engine = await Engine.create(canvas, paks.map, paks.common, weaponsJson, allowWebGpu);
   timings.engine = performance.now();
   console.info("startup ms", JSON.stringify(timings), "engine phases ms", engine.load_timings());
-  dataStatus.textContent = `Ready · ${engine.backend()}`;
+  dataStatus.textContent = servers.length ? `Ready · ${engine.backend()}` : "No game server is configured.";
   for (const b of playButtons) b.disabled = false;
   return engine;
 }
@@ -105,45 +106,83 @@ nameInput.onchange = () => {
   config.save(settings);
 };
 
-// ---- servers ----
-$("open-servers").onclick = async () => {
-  backTo = "main";
-  show("servers");
-  const body = $("server-list").querySelector("tbody")!;
-  body.replaceChildren();
-  let list: ServerEntry[] = [];
+// ---- servers and rooms ----
+/** Game servers from /api/servers; the first is the default. Rooms live on one server. */
+let servers: ServerEntry[] = [];
+const region = $<HTMLSelectElement>("region");
+
+async function loadServers() {
   try {
     const res = await fetch("/api/servers");
-    if (res.ok) list = (await res.json()) as ServerEntry[];
+    if (res.ok) servers = (await res.json()) as ServerEntry[];
   } catch {
-    /* offline or no API: empty list */
+    /* no API (e.g. static preview): no servers */
   }
-  // shortcut: no player counts or ping in the list; that needs a status query in the protocol.
-  body.replaceChildren(
-    ...list.map((s) => {
-      const tr = document.createElement("tr");
-      const name = document.createElement("td");
-      name.textContent = s.name;
-      const url = document.createElement("td");
-      url.textContent = s.url;
-      url.className = "muted";
-      const td = document.createElement("td");
-      const b = document.createElement("button");
-      b.type = "button";
-      b.textContent = "Join";
-      b.onclick = () => startGame(s.url);
-      td.append(b);
-      tr.append(name, url, td);
-      return tr;
-    }),
-  );
-  $("servers-empty").hidden = list.length > 0;
+  region.replaceChildren(...servers.map((s, i) => new Option(s.name, String(i))));
+  $("region-field").hidden = servers.length < 2;
+}
+const chosenServer = () => servers[Number(region.value) || 0]?.url;
+
+/** The link that joins `room` on `server` (the server is named only when it isn't the default). */
+function inviteLink(server: string, room: string) {
+  const u = new URL(location.pathname, location.origin);
+  u.searchParams.set("room", room);
+  if (server !== servers[0]?.url) u.searchParams.set("server", server);
+  return u.href;
+}
+
+/** A typed code, or a pasted invite link: returns [code, server or undefined], or null. */
+function parseRoom(text: string): [string, string | undefined] | null {
+  let code = text.trim();
+  let server: string | undefined;
+  if (code.includes("room=")) {
+    try {
+      const u = new URL(code);
+      code = u.searchParams.get("room") ?? "";
+      server = u.searchParams.get("server") ?? undefined;
+    } catch {
+      return null;
+    }
+  }
+  code = code.toUpperCase();
+  return /^[A-Z0-9]{1,8}$/.test(code) ? [code, server] : null;
+}
+
+$("create-room").onclick = () => {
+  const server = chosenServer();
+  if (server) startGame(server, "");
 };
-$<HTMLFormElement>("direct").onsubmit = (e) => {
+$<HTMLFormElement>("join-room").onsubmit = (e) => {
   e.preventDefault();
-  startGame($<HTMLInputElement>("direct-url").value.trim());
+  const input = $<HTMLInputElement>("room-code");
+  const parsed = parseRoom(input.value);
+  if (!parsed) {
+    input.setCustomValidity("Enter a room code like K7QX2, or paste an invite link");
+    input.reportValidity();
+    return;
+  }
+  const server = parsed[1] ?? chosenServer();
+  if (server) startGame(server, parsed[0]);
 };
-$("play-offline").onclick = () => startGame(null);
+$("room-code").oninput = (e) => (e.target as HTMLInputElement).setCustomValidity("");
+
+/** Show the room code and invite buttons once the server has welcomed us. */
+function showInvite(server: string, room: string) {
+  for (const el of document.querySelectorAll<HTMLElement>(".room-code")) el.textContent = room;
+  for (const el of document.querySelectorAll<HTMLElement>(".invite")) el.hidden = false;
+  $("scoreboard-room").textContent = `Room ${room}`;
+  for (const b of document.querySelectorAll<HTMLButtonElement>(".copy-invite")) {
+    b.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(inviteLink(server, room));
+        b.textContent = "Copied!";
+      } catch {
+        b.textContent = inviteLink(server, room); // clipboard denied: show it to copy by hand
+      }
+      setTimeout(() => (b.textContent = "Copy invite link"), 2000);
+    };
+  }
+}
 
 // ---- settings ----
 const form = $<HTMLFormElement>("settings");
@@ -273,13 +312,13 @@ function drawScoreboard(json: string) {
 }
 
 /** Join `url`. The page owns the socket; the engine encodes/decodes the protocol. */
-function connect(engine: Engine, url: string, name: string, onStatus: (s: string) => void): WebSocket {
+function connect(engine: Engine, url: string, name: string, room: string, onStatus: (s: string) => void): WebSocket {
   const ws = new WebSocket(url);
   ws.binaryType = "arraybuffer";
   let opened = false;
   ws.onopen = () => {
     opened = true;
-    engine.net_connect(name);
+    engine.net_connect(name, room);
     // Send the hello now: a background tab gets no animation frames to flush it.
     for (const m of engine.net_take()) ws.send(m);
   };
@@ -331,7 +370,8 @@ function fitCanvas(): boolean {
   return true;
 }
 
-async function startGame(server: string | null) {
+/** Join `room` on `server` (`room` empty: create one). `server` null: offline (dev only, `?play`). */
+async function startGame(server: string | null, room = "") {
   backTo = "main";
   show("loading");
   $("loading-back").hidden = true;
@@ -361,7 +401,7 @@ async function startGame(server: string | null) {
   applySettings();
   if (server) {
     localStorage.setItem("datstrike.name", settings.name);
-    game.ws = connect(engine, server, settings.name, (msg) => {
+    game.ws = connect(engine, server, settings.name, room, (msg) => {
       if (input.locked) document.exitPointerLock();
       fail(msg);
     });
@@ -374,6 +414,7 @@ function run(engine: Engine, server: string | null) {
   const ws = game!.ws;
   const weaponNames = engine.weapon_names();
   const perf = new Perf();
+  let roomShown = false;
   let pvs = true;
   $("loading-title").textContent = "Ready";
   loading(`${MAP} · ${engine.backend()}`, null);
@@ -420,6 +461,11 @@ function run(engine: Engine, server: string | null) {
     drawHud(engine.hud(), weaponNames[engine.current_weapon()]);
     pushFeed(engine.take_feed());
     if (ws?.readyState === WebSocket.OPEN) for (const m of engine.net_take()) ws.send(m);
+    if (!roomShown && server && engine.net_room()) {
+      roomShown = true;
+      showInvite(server, engine.net_room());
+      if (current === "loading") loading(`${MAP} · ${engine.backend()} · room ${engine.net_room()}`, null);
+    }
     if (now >= nextOverlay) {
       nextOverlay = now + 250;
       const s = perf.summary();
@@ -459,16 +505,22 @@ async function boot() {
     dataStatus.textContent = `Could not load the game: ${e instanceof Error ? e.message : e}`;
     dataStatus.classList.add("error");
   });
-  // Deep link: ?server=wss://… joins directly; ?name= sets the player name.
+  await loadServers();
+  if (!servers.length) {
+    for (const b of playButtons) b.hidden = true;
+    dataStatus.textContent = "No game server is configured.";
+  }
+  // Invite link: ?room=CODE[&server=wss://…] joins directly; ?name= sets the player name.
   const name = params.get("name");
   if (name) {
     settings.name = name.slice(0, 24);
     nameInput.value = settings.name;
     config.save(settings);
   }
-  const server = params.get("server");
-  if (server) await startGame(server);
-  else if (params.has("play")) await startGame(null);
+  const room = parseRoom(params.get("room") ?? "");
+  const server = params.get("server") ?? servers[0]?.url;
+  if (room && server) await startGame(server, room[0]);
+  else if (import.meta.env.DEV && params.has("play")) await startGame(null); // offline sandbox for engine checks
 }
 
 boot().catch((e) => fail(String(e instanceof Error ? e.message : e)));

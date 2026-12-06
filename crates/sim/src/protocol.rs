@@ -8,13 +8,15 @@ use crate::pmove::PlayerState;
 use formats::reader::Reader;
 use glam::{Vec2, Vec3};
 
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 /// Largest message a client may send (the server drops the connection above this).
 pub const MAX_CLIENT_MESSAGE: usize = 4096;
 pub const MAX_NAME: usize = 24;
 /// Commands per Input message.
 pub const MAX_CMDS: usize = 64;
 pub const MAX_PLAYERS: usize = 32;
+/// Room codes: uppercase ASCII letters and digits, at most this many.
+pub const MAX_ROOM_CODE: usize = 8;
 /// The server sends a snapshot every this many ticks (32 Hz).
 pub const SNAPSHOT_EVERY: u32 = 2;
 
@@ -30,7 +32,8 @@ pub fn fnv64(data: &[u8]) -> u64 {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientMsg {
-    Hello { version: u16, map_hash: u64, weapons_hash: u64, name: String },
+    /// `room`: the code of the room to join; empty creates a new room.
+    Hello { version: u16, map_hash: u64, weapons_hash: u64, name: String, room: String },
     /// Consecutive commands `first_seq, first_seq + 1, ...`. `view_tick` is the (fractional) server
     /// tick the client was rendering other players at: the server rewinds to it for hit tests.
     Input { view_tick: f64, first_seq: u32, cmds: Vec<PlayerCmd> },
@@ -87,7 +90,8 @@ pub struct ScoreEntry {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ServerMsg {
-    Welcome { id: u8, team: u8, tick: u32 },
+    /// `room`: the code of the room joined (share it to invite friends).
+    Welcome { id: u8, team: u8, tick: u32, room: String },
     Reject { reason: String },
     Snapshot(Snapshot),
     Pong { client_time: f64 },
@@ -193,6 +197,15 @@ impl<'a> R<'a> {
         let b = self.0.bytes(n).map_err(|e| e.to_string())?;
         String::from_utf8(b.to_vec()).map_err(|_| "string is not UTF-8".into())
     }
+    /// A room code: empty, or uppercase ASCII letters and digits.
+    fn room(&mut self) -> Res<String> {
+        let s = self.str(MAX_ROOM_CODE)?;
+        if s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
+            Ok(s)
+        } else {
+            Err("bad room code".into())
+        }
+    }
     fn end(&self) -> Res<()> {
         if self.0.remaining() == 0 {
             Ok(())
@@ -276,12 +289,13 @@ impl ClientMsg {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = W::default();
         match self {
-            ClientMsg::Hello { version, map_hash, weapons_hash, name } => {
+            ClientMsg::Hello { version, map_hash, weapons_hash, name, room } => {
                 w.u8(1);
                 w.u16(*version);
                 w.u64(*map_hash);
                 w.u64(*weapons_hash);
                 w.str(name);
+                w.str(room);
             }
             ClientMsg::Input { view_tick, first_seq, cmds } => {
                 w.u8(2);
@@ -313,7 +327,7 @@ impl ClientMsg {
         }
         let mut r = R::new(b);
         let m = match r.u8()? {
-            1 => ClientMsg::Hello { version: r.u16()?, map_hash: r.u64()?, weapons_hash: r.u64()?, name: r.str(MAX_NAME * 4)? },
+            1 => ClientMsg::Hello { version: r.u16()?, map_hash: r.u64()?, weapons_hash: r.u64()?, name: r.str(MAX_NAME * 4)?, room: r.room()? },
             2 => {
                 let view_tick = r.f64()?;
                 let first_seq = r.u32()?;
@@ -342,11 +356,12 @@ impl ServerMsg {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = W::default();
         match self {
-            ServerMsg::Welcome { id, team, tick } => {
+            ServerMsg::Welcome { id, team, tick, room } => {
                 w.u8(1);
                 w.u8(*id);
                 w.u8(*team);
                 w.u32(*tick);
+                w.str(room);
             }
             ServerMsg::Reject { reason } => {
                 w.u8(2);
@@ -424,7 +439,7 @@ impl ServerMsg {
     pub fn decode(b: &[u8]) -> Res<ServerMsg> {
         let mut r = R::new(b);
         let m = match r.u8()? {
-            1 => ServerMsg::Welcome { id: r.u8()?, team: r.u8()?, tick: r.u32()? },
+            1 => ServerMsg::Welcome { id: r.u8()?, team: r.u8()?, tick: r.u32()?, room: r.room()? },
             2 => ServerMsg::Reject { reason: r.str(255)? },
             3 => {
                 let tick = r.u32()?;
@@ -493,7 +508,7 @@ mod tests {
             PlayerCmd { forward: 0.0, side: 0.0, yaw: 0.0, pitch: 89.0, buttons: 0, weapon: 0 },
         ];
         let client = vec![
-            ClientMsg::Hello { version: VERSION, map_hash: 0xDEAD_BEEF_0123_4567, weapons_hash: 42, name: "Ünïcode name".into() },
+            ClientMsg::Hello { version: VERSION, map_hash: 0xDEAD_BEEF_0123_4567, weapons_hash: 42, name: "Ünïcode name".into(), room: "K7QX2".into() },
             ClientMsg::Input { view_tick: 12345.375, first_seq: 77, cmds },
             ClientMsg::Ping { client_time: 98765.4321, rtt_ms: 48 },
         ];
@@ -509,7 +524,7 @@ mod tests {
             ],
         };
         let server = vec![
-            ServerMsg::Welcome { id: 5, team: team::T, tick: 99 },
+            ServerMsg::Welcome { id: 5, team: team::T, tick: 99, room: "K7QX2".into() },
             ServerMsg::Reject { reason: "map mismatch".into() },
             ServerMsg::Snapshot(snap),
             ServerMsg::Snapshot(Snapshot { tick: 1, ack_seq: 0, you: None, players: vec![], events: vec![] }),
@@ -554,6 +569,11 @@ mod tests {
         let mut nan = ClientMsg::Ping { client_time: 0.0, rtt_ms: 0 }.encode();
         nan[1..9].copy_from_slice(&f64::NAN.to_le_bytes());
         assert!(ClientMsg::decode(&nan).is_err(), "non-finite numbers are rejected");
+        let hello = |room: &str| ClientMsg::Hello { version: VERSION, map_hash: 1, weapons_hash: 2, name: "a".into(), room: room.into() }.encode();
+        assert!(ClientMsg::decode(&hello("")).is_ok(), "empty room = create");
+        assert!(ClientMsg::decode(&hello("k7qx2")).is_err(), "lowercase code");
+        assert!(ClientMsg::decode(&hello("K7-X2")).is_err(), "punctuation");
+        assert!(ClientMsg::decode(&hello("ABCDEFGHJ")).is_err(), "longer than MAX_ROOM_CODE");
     }
 
     #[test]

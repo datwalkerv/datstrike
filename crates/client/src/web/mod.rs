@@ -299,8 +299,17 @@ impl Engine {
 
     /// Begin joining a server as `name`. The page owns the WebSocket: it forwards received binary
     /// messages to `net_receive` and sends everything `net_take` returns.
-    pub fn net_connect(&mut self, name: String) {
-        self.net = Some(Net::new(&name, &self.map_bsp, &self.weapons_json));
+    /// Start joining: `room` is a room code, or empty to create a room.
+    pub fn net_connect(&mut self, name: String, room: String) {
+        self.net = Some(Net::new(&name, &room, &self.map_bsp, &self.weapons_json));
+    }
+
+    /// The code of the room joined (empty until connected).
+    pub fn net_room(&self) -> String {
+        match self.net.as_ref().map(|n| &n.status) {
+            Some(Status::Connected { room, .. }) => room.clone(),
+            _ => String::new(),
+        }
     }
 
     pub fn net_receive(&mut self, bytes: &[u8]) -> Result<(), JsError> {

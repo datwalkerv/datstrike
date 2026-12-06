@@ -12,6 +12,7 @@ use sim::protocol::{team, ClientMsg, GameEvent, PlayerSnap, ScoreEntry, ServerMs
 use sim::trace::Collide;
 use sim::weapons::WeaponDef;
 use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
 
 pub const RESPAWN_TICKS: u32 = 3 * TICK_RATE;
 /// Lag compensation rewinds at most this far (ticks).
@@ -70,7 +71,7 @@ struct Player {
 }
 
 pub struct Game {
-    a: Assets,
+    a: Rc<Assets>,
     players: BTreeMap<u8, Player>,
     pub tick: u32,
     events: Vec<GameEvent>,
@@ -96,7 +97,8 @@ fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
 }
 
 impl Game {
-    pub fn new(a: Assets) -> Game {
+    /// `a` is shared by every room on the server.
+    pub fn new(a: Rc<Assets>) -> Game {
         Game { a, players: BTreeMap::new(), tick: 0, events: Vec::new(), rng: 0x1234_5678, spawn_cursor: [0, 0], scratch: AnimScratch::default(), bones: Vec::new() }
     }
 
@@ -129,7 +131,7 @@ impl Game {
 
     /// Handle a Hello. Returns the new player id and the Welcome, or a rejection reason.
     pub fn join(&mut self, hello: &ClientMsg) -> Result<(u8, ServerMsg), String> {
-        let ClientMsg::Hello { version, map_hash, weapons_hash, name } = hello else {
+        let ClientMsg::Hello { version, map_hash, weapons_hash, name, .. } = hello else {
             return Err("expected hello".into());
         };
         if *version != VERSION {
@@ -172,7 +174,7 @@ impl Game {
                 ping_ms: 0,
             },
         );
-        Ok((id, ServerMsg::Welcome { id, team, tick: self.tick }))
+        Ok((id, ServerMsg::Welcome { id, team, tick: self.tick, room: String::new() }))
     }
 
     pub fn leave(&mut self, id: u8) {
@@ -402,7 +404,7 @@ impl Game {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use sim::boxworld::BoxWorld;
     use sim::player::buttons;
@@ -410,7 +412,7 @@ mod tests {
 
     const JSON: &str = include_str!("../../../data/weapons.json");
 
-    fn assets() -> Option<Assets> {
+    pub(crate) fn assets() -> Option<Assets> {
         let mut models = Vec::new();
         for m in ["terror", "leet", "urban", "gign"] {
             let p = format!("{}/../../assets/models/players/{m}/{m}.mdl", env!("CARGO_MANIFEST_DIR"));
@@ -432,8 +434,8 @@ mod tests {
         })
     }
 
-    fn hello(name: &str) -> ClientMsg {
-        ClientMsg::Hello { version: VERSION, map_hash: 1, weapons_hash: 2, name: name.into() }
+    pub(crate) fn hello(name: &str) -> ClientMsg {
+        ClientMsg::Hello { version: VERSION, map_hash: 1, weapons_hash: 2, name: name.into(), room: String::new() }
     }
 
     /// Send one command per tick for `ticks` ticks from each listed player; returns all events.
@@ -461,12 +463,12 @@ mod tests {
     #[test]
     fn join_checks_version_and_content_and_balances_teams() {
         let Some(a) = assets() else { return };
-        let mut g = Game::new(a);
-        assert!(g.join(&ClientMsg::Hello { version: 99, map_hash: 1, weapons_hash: 2, name: "x".into() }).is_err());
-        assert!(g.join(&ClientMsg::Hello { version: VERSION, map_hash: 7, weapons_hash: 2, name: "x".into() }).is_err());
+        let mut g = Game::new(Rc::new(a));
+        assert!(g.join(&ClientMsg::Hello { version: 99, map_hash: 1, weapons_hash: 2, name: "x".into(), room: String::new() }).is_err());
+        assert!(g.join(&ClientMsg::Hello { version: VERSION, map_hash: 7, weapons_hash: 2, name: "x".into(), room: String::new() }).is_err());
         let (a, wa) = g.join(&hello("alice")).unwrap();
         let (b, _) = g.join(&hello("alice")).unwrap();
-        assert_eq!(wa, ServerMsg::Welcome { id: a, team: team::T, tick: 0 });
+        assert_eq!(wa, ServerMsg::Welcome { id: a, team: team::T, tick: 0, room: String::new() });
         assert_eq!((g.players[&a].team, g.players[&b].team), (team::T, team::CT));
         assert_ne!(g.players[&a].name, g.players[&b].name, "names are made unique");
         let (c, _) = g.join(&hello("\u{7}  ")).unwrap();
@@ -482,7 +484,7 @@ mod tests {
     #[test]
     fn players_cannot_walk_through_each_other() {
         let Some(a) = assets() else { return };
-        let mut g = Game::new(a);
+        let mut g = Game::new(Rc::new(a));
         let (t, _) = g.join(&hello("t")).unwrap();
         let (ct, _) = g.join(&hello("ct")).unwrap();
         // Walk head-on for 4 s: without collision they would pass each other.
@@ -494,7 +496,7 @@ mod tests {
     #[test]
     fn shooting_damages_kills_scores_and_respawns() {
         let Some(a) = assets() else { return };
-        let mut g = Game::new(a);
+        let mut g = Game::new(Rc::new(a));
         let (t, _) = g.join(&hello("t")).unwrap();
         let (ct, _) = g.join(&hello("ct")).unwrap();
         play(&mut g, 64, |id, s| aim_east(id, s, t, false), &[t, ct], 0.0); // deploy time
@@ -510,7 +512,7 @@ mod tests {
     #[test]
     fn lag_compensation_hits_where_the_shooter_saw_the_target() {
         let Some(a) = assets() else { return };
-        let mut g = Game::new(a);
+        let mut g = Game::new(Rc::new(a));
         let (t, _) = g.join(&hello("t")).unwrap();
         let (ct, _) = g.join(&hello("ct")).unwrap();
         // The CT strafes sideways for half a second, leaving the T's line of fire.
@@ -549,7 +551,7 @@ mod tests {
     #[test]
     fn friendly_fire_is_off() {
         let Some(a) = assets() else { return };
-        let mut g = Game::new(a);
+        let mut g = Game::new(Rc::new(a));
         let (t1, _) = g.join(&hello("t1")).unwrap();
         let (_, _) = g.join(&hello("ct")).unwrap();
         let (t2, _) = g.join(&hello("t2")).unwrap();
@@ -566,7 +568,7 @@ mod tests {
     #[test]
     fn command_flood_cannot_speed_up_movement() {
         let Some(a) = assets() else { return };
-        let mut g = Game::new(a);
+        let mut g = Game::new(Rc::new(a));
         let (id, _) = g.join(&hello("speedy")).unwrap();
         // 64 commands per tick for one second of server time.
         let run = PlayerCmd { forward: 1.0, weapon: 0, ..Default::default() };
@@ -584,7 +586,7 @@ mod tests {
     #[test]
     fn snapshots_carry_state_at_32_hz() {
         let Some(a) = assets() else { return };
-        let mut g = Game::new(a);
+        let mut g = Game::new(Rc::new(a));
         let (a_id, _) = g.join(&hello("a")).unwrap();
         let (b_id, _) = g.join(&hello("b")).unwrap();
         let mut snaps = 0;

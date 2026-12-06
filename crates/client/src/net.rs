@@ -20,7 +20,7 @@ const KEEP_EVENTS: usize = 256;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
     Connecting,
-    Connected { id: u8, team: u8 },
+    Connected { id: u8, team: u8, room: String },
     Rejected(String),
 }
 
@@ -46,8 +46,9 @@ pub struct Net {
 
 impl Net {
     /// Start the handshake for `name`, proving we load the same map and weapons as the server.
-    pub fn new(name: &str, map_bsp: &[u8], weapons_json: &str) -> Net {
-        let hello = ClientMsg::Hello { version: VERSION, map_hash: fnv64(map_bsp), weapons_hash: fnv64(weapons_json.as_bytes()), name: name.to_string() };
+    /// `room`: the code to join, or empty to create a room.
+    pub fn new(name: &str, room: &str, map_bsp: &[u8], weapons_json: &str) -> Net {
+        let hello = ClientMsg::Hello { version: VERSION, map_hash: fnv64(map_bsp), weapons_hash: fnv64(weapons_json.as_bytes()), name: name.to_string(), room: room.to_string() };
         Net {
             status: Status::Connecting,
             outgoing: vec![hello.encode()],
@@ -77,8 +78,8 @@ impl Net {
     pub fn receive(&mut self, bytes: &[u8], now: f64) -> Result<(), String> {
         self.clock = now;
         match ServerMsg::decode(bytes)? {
-            ServerMsg::Welcome { id, team, tick } => {
-                self.status = Status::Connected { id, team };
+            ServerMsg::Welcome { id, team, tick, room } => {
+                self.status = Status::Connected { id, team, room };
                 self.server_tick = tick as f64;
             }
             ServerMsg::Reject { reason } => self.status = Status::Rejected(reason),
@@ -208,10 +209,10 @@ mod tests {
     #[test]
     fn handshake_then_interpolates_between_snapshots() {
         let t = 0.0;
-        let mut n = Net::new("me", b"map", "{}");
+        let mut n = Net::new("me", "", b"map", "{}");
         let hello = ClientMsg::decode(&n.take_outgoing()[0]).unwrap();
         assert!(matches!(hello, ClientMsg::Hello { map_hash, .. } if map_hash == fnv64(b"map")));
-        n.receive(&ServerMsg::Welcome { id: 3, team: 1, tick: 100 }.encode(), t).unwrap();
+        n.receive(&ServerMsg::Welcome { id: 3, team: 1, tick: 100, room: "AB234".into() }.encode(), t).unwrap();
         assert_eq!(n.id(), Some(3));
         // Snapshots every 2 ticks; the player moves 10 units per snapshot and turns across 0/360.
         for k in 0..10u32 {
@@ -236,12 +237,12 @@ mod tests {
     #[test]
     fn input_and_ping_are_sent_only_when_connected() {
         let t = 2.5;
-        let mut n = Net::new("me", b"map", "{}");
+        let mut n = Net::new("me", "", b"map", "{}");
         n.take_outgoing();
         n.send_input(1, &[PlayerCmd::default()]);
         n.advance(2.0, 2.0);
         assert!(n.take_outgoing().is_empty());
-        n.receive(&ServerMsg::Welcome { id: 0, team: 0, tick: 0 }.encode(), 1.9).unwrap();
+        n.receive(&ServerMsg::Welcome { id: 0, team: 0, tick: 0, room: String::new() }.encode(), 1.9).unwrap();
         n.send_input(5, &vec![PlayerCmd::default(); 70]);
         n.advance(0.5, 2.0);
         let msgs: Vec<ClientMsg> = n.take_outgoing().iter().map(|b| ClientMsg::decode(b).unwrap()).collect();
@@ -256,7 +257,7 @@ mod tests {
     #[test]
     fn rejection_is_reported() {
         let t = 0.0;
-        let mut n = Net::new("me", b"map", "{}");
+        let mut n = Net::new("me", "", b"map", "{}");
         n.receive(&ServerMsg::Reject { reason: "map differs".into() }.encode(), t).unwrap();
         assert_eq!(n.status, Status::Rejected("map differs".into()));
         assert!(n.receive(&[99], 0.0).is_err());

@@ -50,11 +50,11 @@ cd web && pnpm install && pnpm dev   # http://localhost:5173  (add ?renderer=web
 
 # Multiplayer (needs assets/baked/common.pak too: cargo run -p bake -- common assets -o assets/baked/common.pak)
 cargo run -p server --release -- --assets assets/baked   # ws://[::]:27015 (IPv6 + IPv4); --map NAME, --bind ADDR, env PORT
-# then open http://localhost:5173 in two or more tabs and choose Join server → Local server
-# (deep links still work: ?server=ws://localhost:27015&name=alice, ?play for offline)
+# then open http://localhost:5173: Create room in one tab, and in another open the invite link
+# (http://localhost:5173/?room=CODE) or type the code. ?play starts the offline sandbox (dev only).
 ```
 
-The Vite dev server serves `assets/baked/` at `/dev-assets/`; `pnpm build` ships the same paks zstd-compressed. Controls: WASD to move, the mouse to look, click to fire, R to reload, 1–4 to switch weapons, Space to jump, Ctrl or C to crouch, Shift to walk, Tab for the scoreboard, V for noclip (offline only), P to toggle PVS culling, `` ` `` for the performance overlay, and Esc for the pause menu.
+The Vite dev server serves `assets/baked/` at `/dev-assets/`; `pnpm build` ships the same paks zstd-compressed. Controls: WASD to move, the mouse to look, click to fire, R to reload, 1–4 to switch weapons, Space to jump, Ctrl or C to crouch, Shift to walk, Tab for the scoreboard, P to toggle PVS culling, `` ` `` for the performance overlay, and Esc for the pause menu.
 
 ## Layout
 
@@ -144,15 +144,16 @@ The Vite dev server serves `assets/baked/` at `/dev-assets/`; `pnpm build` ships
 ## Website notes (M7)
 
 - **Screens:**
-  - Main menu: name, Play offline, Join server, Settings, loading status.
-  - Join server: the list from `/api/servers` plus a direct address field.
+  - Main menu: name, **Create room**, **Join room** (a code, or a pasted invite link), Settings, and the loading status. A Region select appears when `/api/servers` lists more than one server; rooms are created on the chosen server.
+  - The room code and **Copy invite link** appear on the Ready screen and the pause menu, and the code also shows on the scoreboard.
+  - Invite links have the form `/?room=CODE`, plus `&server=` when the room isn't on the default (first-listed) server. Opening one joins as soon as the game has loaded.
   - Settings: sensitivity, invert mouse, FOV (70–110; the viewmodel stays at 90), volume, brightness, renderer (WebGPU with WebGL2 fallback, or forced WebGL2, applied after a reload), key bindings and fullscreen. Stored in `localStorage` as `datstrike.settings`, and every value is validated when loaded.
   - Pause (Esc): Resume, Settings, Quit to menu.
 - **Dev:** `pnpm dev` serves `assets/baked` at `/dev-assets` and answers `/api/servers` with the same handler as Vercel. Without `DATSTRIKE_SERVERS` set, the list shows `ws://localhost:27015`.
 - **`DATSTRIKE_SERVERS`** (Vercel env var): a JSON array of servers, for example `[{"name":"Frankfurt","url":"wss://datstrike.fly.dev"}]`. Entries that aren't `ws:`/`wss:` URLs are dropped. An https page can only reach `wss://` servers, and the page says so instead of failing silently.
 - **Limits:**
   - One map (de_dust2).
-  - The server list shows no player counts or ping; that needs a status message in the protocol.
+  - There are no bots, so there is no offline mode in the menu (`?play` in dev only). Rooms aren't listed publicly: players join by code or link.
   - Quit to menu reloads the page.
 
 ## Optimization and deployment notes (M8)

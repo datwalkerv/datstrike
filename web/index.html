@@ -18,6 +18,7 @@
       <div id="dead" role="status" hidden></div>
       <ol id="feed" aria-live="polite" aria-label="Kill feed"></ol>
       <div id="scoreboard" hidden>
+        <p id="scoreboard-room"></p>
         <table aria-label="Scoreboard">
           <thead><tr><th>Name</th><th>Kills</th><th>Deaths</th><th>Ping</th></tr></thead>
           <tbody></tbody>
@@ -28,23 +29,16 @@
       <section data-screen="main" aria-labelledby="title">
         <h1 id="title">DatStrike</h1>
         <label class="field">Name <input id="name" maxlength="24" autocomplete="nickname" /></label>
+        <label class="field" id="region-field" hidden>Region <select id="region"></select></label>
         <div class="buttons">
-          <button id="play-offline" type="button">Play offline</button>
-          <button id="open-servers" type="button">Join server</button>
+          <button id="create-room" type="button">Create room</button>
           <button id="open-settings" type="button" class="secondary">Settings</button>
         </div>
-        <p id="data-status" role="status">Loading…</p>
-      </section>
-
-      <section data-screen="servers" aria-labelledby="servers-title" hidden>
-        <h2 id="servers-title">Join server</h2>
-        <table id="server-list" aria-label="Servers"><tbody></tbody></table>
-        <p id="servers-empty" class="hint" hidden>No public servers are listed. Enter an address below.</p>
-        <form id="direct" class="field">
-          <input id="direct-url" placeholder="wss://host:port" aria-label="Server address" required />
-          <button type="submit">Join</button>
+        <form id="join-room" class="field">
+          <input id="room-code" placeholder="Room code or invite link" aria-label="Room code or invite link" autocomplete="off" spellcheck="false" required />
+          <button type="submit">Join room</button>
         </form>
-        <div class="buttons"><button type="button" class="secondary" data-back>Back</button></div>
+        <p id="data-status" role="status">Loading…</p>
       </section>
 
       <section data-screen="settings" aria-labelledby="settings-title" hidden>
@@ -73,19 +67,26 @@
         <h2 id="loading-title">Loading</h2>
         <p id="status" role="status">Loading…</p>
         <progress id="progress" max="1" value="0"></progress>
-        <pre id="map-info" hidden></pre>
+        <div class="invite" hidden>
+          <p>Room <b class="room-code"></b> · invite friends with the link</p>
+          <button type="button" class="secondary copy-invite">Copy invite link</button>
+        </div>
         <button id="play" type="button" hidden>Click to play</button>
         <div class="buttons"><button type="button" class="secondary" id="loading-back" hidden>Back to menu</button></div>
       </section>
 
       <section data-screen="pause" aria-labelledby="pause-title" hidden>
         <h2 id="pause-title">Paused</h2>
+        <div class="invite" hidden>
+          <p>Room <b class="room-code"></b></p>
+          <button type="button" class="secondary copy-invite">Copy invite link</button>
+        </div>
         <div class="buttons column">
           <button id="resume" type="button">Resume</button>
           <button id="pause-settings" type="button" class="secondary">Settings</button>
           <button id="quit" type="button" class="secondary">Quit to menu</button>
         </div>
-        <p class="hint">WASD move · Mouse look · Click fire · R reload · 1–4 weapons · Space jump · Ctrl crouch · Shift walk · Tab scores · V noclip (offline) · P PVS · ` perf · Esc menu</p>
+        <p class="hint">WASD move · Mouse look · Click fire · R reload · 1–4 weapons · Space jump · Ctrl crouch · Shift walk · Tab scores · P PVS · ` perf · Esc menu</p>
       </section>
     </div>
     <script type="module" src="/src/main.ts"></script>

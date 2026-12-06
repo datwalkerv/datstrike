@@ -1,4 +1,4 @@
-# DatStrike network protocol (version 1)
+# DatStrike network protocol (version 2)
 
 The code is in `crates/sim/src/protocol.rs`, the server in `crates/server`, and the client in `crates/client/src/net.rs` (the page owns the socket).
 
@@ -24,12 +24,13 @@ The code is in `crates/sim/src/protocol.rs`, the server in `crates/server`, and 
 - **Map:** `map_hash` is FNV-1a 64 of the map's BSP bytes (`map.bsp` in the baked pak).
 - **Weapons:** `weapons_hash` is FNV-1a 64 of `data/weapons.json`. Both sides must simulate identical maps and weapons, because prediction depends on it.
 - **Name:** control characters are stripped, the name is cut to 24 characters, and it's made unique by appending the id.
+- **Room:** an empty `room` creates a new room, and anything else joins the room with that code. `Welcome` returns the code. See Rooms below.
 
 ## Client → server
 
 | type | message | fields |
 |---|---|---|
-| 1 | Hello | `version u16, map_hash u64, weapons_hash u64, name str` |
+| 1 | Hello | `version u16, map_hash u64, weapons_hash u64, name str, room str` (room: empty, or ≤ 8 of `A–Z 0–9`) |
 | 2 | Input | `view_tick f64, first_seq u32, count u8 (≤64), count × cmd` |
 | 3 | Ping | `client_time f64, rtt_ms u16` |
 
@@ -43,7 +44,7 @@ Commands are numbered: the commands in one Input have sequence numbers `first_se
 
 | type | message | fields |
 |---|---|---|
-| 1 | Welcome | `id u8, team u8 (0 T, 1 CT), tick u32` |
+| 1 | Welcome | `id u8, team u8 (0 T, 1 CT), tick u32, room str` |
 | 2 | Reject | `reason str` |
 | 3 | Snapshot | `tick u32, ack_seq u32, has_you u8, [you: actor], count u8, count × player, count u8, count × event` |
 | 4 | Pong | `client_time f64` (echoed) |
@@ -83,6 +84,16 @@ Measured size: a snapshot for a 10-player game (own actor, 9 players, 4 events) 
 - **Players are solid:** movement collides with every other living player's box, standing (32×32×72) or crouched (32×32×36). The client predicts against other players where it draws them. A box the mover already overlaps is ignored, so players who spawn inside each other can walk apart.
 - **Respawn:** 3 s after death, at the next free spawn of the team. T players use `info_player_deathmatch` and CT players `info_player_start`. Teams are balanced on join.
 
+## Rooms
+
+- One server process hosts up to **64 rooms**, each an independent game: its own players, tick, events and scores.
+- Every room shares the map and models loaded once at startup.
+- Codes are 5 characters from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`. Confusable characters are left out because codes are read aloud and typed.
+- A room holds at most **16 players**.
+- A room exists only after its creator's Hello passes every check, so bad Hellos can't fill the server.
+- An empty room stays joinable for 60 s, so a reload or a late invite still finds it, and is then removed.
+- Rejections: `no room CODE`, `room CODE is full`, `server is full, try again later`.
+
 ## Measuring
 
 The client's perf overlay (`` ` ``) shows:
@@ -91,4 +102,4 @@ The client's perf overlay (`` ` ``) shows:
 - snapshot gaps: ticks with no snapshot. WebSocket is reliable, so these show server stalls, not packet loss.
 - the last prediction error
 
-The server prints its tick duration every 30 s as p50, p99 and max against the 15.6 ms budget.
+The server prints the room and player counts and its tick duration (all rooms together) every 30 s, as p50, p99 and max against the 15.6 ms budget.

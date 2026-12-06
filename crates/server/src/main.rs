@@ -4,10 +4,12 @@
 //! `DIR` holds the baked `<map>.pak` and `common.pak` (the Docker image puts them in /srv/datstrike).
 
 mod game;
+mod rooms;
 
 use formats::{bsp::Bsp, mdl::Mdl, pak::Pak};
 use futures_util::{SinkExt, StreamExt};
-use game::{Assets, Game};
+use game::Assets;
+use rooms::Rooms;
 use glam::Vec3;
 use sim::pmove::TICK_RATE;
 use sim::protocol::{fnv64, team, ClientMsg, ServerMsg, MAX_CLIENT_MESSAGE};
@@ -96,7 +98,8 @@ async fn connection(stream: TcpStream, conn: u32, tx: mpsc::UnboundedSender<Net>
 
 struct Conn {
     out: mpsc::Sender<Vec<u8>>,
-    player: Option<u8>,
+    /// (room code, player id) once joined.
+    player: Option<(String, u8)>,
     opened: Instant,
 }
 
@@ -105,13 +108,13 @@ struct Conn {
 struct TickStats(Vec<f64>);
 
 impl TickStats {
-    fn report(&mut self, players: usize) {
+    fn report(&mut self, (rooms, players): (usize, usize)) {
         if self.0.is_empty() {
             return;
         }
         self.0.sort_by(f64::total_cmp);
         let q = |p: f64| self.0[((self.0.len() - 1) as f64 * p) as usize];
-        println!("ticks {}  players {players}  tick ms p50 {:.3} p99 {:.3} max {:.3} (budget {:.1})", self.0.len(), q(0.5), q(0.99), q(1.0), 1000.0 / TICK_RATE as f64);
+        println!("ticks {}  rooms {rooms}  players {players}  tick ms p50 {:.3} p99 {:.3} max {:.3} (budget {:.1})", self.0.len(), q(0.5), q(0.99), q(1.0), 1000.0 / TICK_RATE as f64);
         self.0.clear();
     }
 }
@@ -137,7 +140,8 @@ async fn main() {
     }
     let assets = load_assets(Path::new(&assets_dir), &map).unwrap_or_else(|e| exit(&e));
     println!("map {map} (hash {:016x}), {} T / {} CT spawns, weapons hash {:016x}", assets.map_hash, assets.spawns[team::T as usize].len(), assets.spawns[team::CT as usize].len(), assets.weapons_hash);
-    let mut game = Game::new(assets);
+    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+    let mut rooms = Rooms::new(assets, seed);
 
     let listener = TcpListener::bind(&bind).await.unwrap_or_else(|e| exit(&format!("bind {bind}: {e}")));
     println!("listening on ws://{bind}");
@@ -156,7 +160,7 @@ async fn main() {
     });
 
     let mut conns: HashMap<u32, Conn> = HashMap::new();
-    let mut by_player: HashMap<u8, u32> = HashMap::new();
+    let mut by_player: HashMap<(String, u8), u32> = HashMap::new();
     let mut interval = tokio::time::interval(Duration::from_secs_f64(1.0 / TICK_RATE as f64));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
     let mut stats = TickStats::default();
@@ -181,13 +185,13 @@ async fn main() {
                             continue;
                         }
                     };
-                    match conn.player {
-                        None => match game.join(&msg) {
-                            Ok((id, welcome)) => {
-                                conn.player = Some(id);
-                                by_player.insert(id, c);
+                    match &conn.player {
+                        None => match rooms.join(&msg) {
+                            Ok((room, id, welcome)) => {
+                                println!("conn {c}: joined room {room} as player {id}");
+                                by_player.insert((room.clone(), id), c);
+                                conn.player = Some((room, id));
                                 let _ = conn.out.try_send(welcome.encode());
-                                println!("conn {c}: joined as player {id}");
                             }
                             Err(reason) => {
                                 println!("conn {c}: rejected: {reason}");
@@ -195,8 +199,8 @@ async fn main() {
                                 drop_conns.push(c);
                             }
                         },
-                        Some(id) => {
-                            if let Some(reply) = game.message(id, msg) {
+                        Some((room, id)) => {
+                            if let Some(reply) = rooms.message(room, *id, msg) {
                                 let _ = conn.out.try_send(reply.encode());
                             }
                         }
@@ -205,25 +209,25 @@ async fn main() {
             }
         }
 
-        for (id, msg) in game.tick() {
-            let Some(c) = by_player.get(&id) else { continue };
-            let Some(conn) = conns.get(c) else { continue };
+        rooms.tick(|room, id, msg| {
+            let Some(&c) = by_player.get(&(room.to_string(), id)) else { return };
+            let Some(conn) = conns.get(&c) else { return };
             match conn.out.try_send(msg.encode()) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     println!("conn {c}: dropped, not keeping up");
-                    drop_conns.push(*c);
+                    drop_conns.push(c);
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => drop_conns.push(*c),
+                Err(mpsc::error::TrySendError::Closed(_)) => drop_conns.push(c),
             }
-        }
+        });
         drop_conns.extend(conns.iter().filter(|(_, k)| k.player.is_none() && k.opened.elapsed() > HELLO_TIMEOUT).map(|(c, _)| *c));
         for c in drop_conns {
             match conns.remove(&c) {
-                Some(Conn { player: Some(id), .. }) => {
-                    game.leave(id);
-                    by_player.remove(&id);
-                    println!("conn {c}: player {id} left");
+                Some(Conn { player: Some((room, id)), .. }) => {
+                    rooms.leave(&room, id);
+                    by_player.remove(&(room.clone(), id));
+                    println!("conn {c}: player {id} left room {room}");
                 }
                 Some(_) => println!("conn {c}: closed before joining"),
                 None => {}
@@ -232,7 +236,7 @@ async fn main() {
 
         stats.0.push(t0.elapsed().as_secs_f64() * 1000.0);
         if last_report.elapsed() >= Duration::from_secs(30) {
-            stats.report(game.player_count());
+            stats.report(rooms.counts());
             last_report = Instant::now();
         }
     }
