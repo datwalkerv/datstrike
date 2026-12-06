@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DatStrike</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <canvas id="game" aria-label="DatStrike game view"></canvas>
+    <div id="perf" aria-live="off" hidden></div>
+    <div id="hud" hidden>
+      <div id="crosshair" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+      <div id="hitmarker" aria-hidden="true"></div>
+      <div id="health" aria-label="Health"></div>
+      <div id="ammo" aria-label="Ammo"></div>
+      <div id="score"></div>
+      <div id="dead" role="status" hidden></div>
+      <ol id="feed" aria-live="polite" aria-label="Kill feed"></ol>
+      <div id="scoreboard" hidden>
+        <table aria-label="Scoreboard">
+          <thead><tr><th>Name</th><th>Kills</th><th>Deaths</th><th>Ping</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+    <div id="overlay">
+      <section data-screen="main" aria-labelledby="title">
+        <h1 id="title">DatStrike</h1>
+        <label class="field">Name <input id="name" maxlength="24" autocomplete="nickname" /></label>
+        <div class="buttons">
+          <button id="play-offline" type="button">Play offline</button>
+          <button id="open-servers" type="button">Join server</button>
+          <button id="open-settings" type="button" class="secondary">Settings</button>
+        </div>
+        <p id="data-status" role="status">Loading…</p>
+      </section>
+
+      <section data-screen="servers" aria-labelledby="servers-title" hidden>
+        <h2 id="servers-title">Join server</h2>
+        <table id="server-list" aria-label="Servers"><tbody></tbody></table>
+        <p id="servers-empty" class="hint" hidden>No public servers are listed. Enter an address below.</p>
+        <form id="direct" class="field">
+          <input id="direct-url" placeholder="wss://host:port" aria-label="Server address" required />
+          <button type="submit">Join</button>
+        </form>
+        <div class="buttons"><button type="button" class="secondary" data-back>Back</button></div>
+      </section>
+
+      <section data-screen="settings" aria-labelledby="settings-title" hidden>
+        <h2 id="settings-title">Settings</h2>
+        <form id="settings" class="grid">
+          <label>Mouse sensitivity <input name="sensitivity" type="number" min="0.1" max="20" step="0.1" /></label>
+          <label>Invert mouse <input name="invertY" type="checkbox" /></label>
+          <label>Field of view <input name="fov" type="range" min="70" max="110" step="1" /><output></output></label>
+          <label>Volume <input name="volume" type="range" min="0" max="1" step="0.05" /><output></output></label>
+          <label>Brightness <input name="brightness" type="range" min="1" max="3" step="0.1" /><output></output></label>
+          <label>Renderer
+            <select name="renderer"><option value="auto">WebGPU (WebGL2 fallback)</option><option value="webgl2">WebGL2</option></select>
+          </label>
+        </form>
+        <p class="hint" id="renderer-note" hidden>The renderer changes after reloading the page.</p>
+        <h3>Keys</h3>
+        <table id="binds" aria-label="Key bindings"><tbody></tbody></table>
+        <div class="buttons">
+          <button id="fullscreen" type="button" class="secondary">Fullscreen</button>
+          <button id="reset-settings" type="button" class="secondary">Defaults</button>
+          <button type="button" data-back>Done</button>
+        </div>
+      </section>
+
+      <section data-screen="loading" aria-labelledby="loading-title" hidden>
+        <h2 id="loading-title">Loading</h2>
+        <p id="status" role="status">Loading…</p>
+        <progress id="progress" max="1" value="0"></progress>
+        <pre id="map-info" hidden></pre>
+        <button id="play" type="button" hidden>Click to play</button>
+        <div class="buttons"><button type="button" class="secondary" id="loading-back" hidden>Back to menu</button></div>
+      </section>
+
+      <section data-screen="pause" aria-labelledby="pause-title" hidden>
+        <h2 id="pause-title">Paused</h2>
+        <div class="buttons column">
+          <button id="resume" type="button">Resume</button>
+          <button id="pause-settings" type="button" class="secondary">Settings</button>
+          <button id="quit" type="button" class="secondary">Quit to menu</button>
+        </div>
+        <p class="hint">WASD move · Mouse look · Click fire · R reload · 1–4 weapons · Space jump · Ctrl crouch · Shift walk · Tab scores · V noclip (offline) · P PVS · ` perf · Esc menu</p>
+      </section>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,591 @@
+//! Browser entry point. TypeScript owns the page, input events and the rAF loop;
+//! it calls `Engine::frame` once per animation frame with this frame's input already
+//! folded into a few numbers, so the JS<->WASM boundary is crossed once per frame.
+
+mod audio;
+mod gpu;
+mod model_pass;
+mod scene;
+mod sky_pass;
+mod world_pass;
+
+use crate::camera::Camera;
+use crate::net::{Net, Status};
+use crate::player::{LocalPlayer, MoveEvent};
+use sim::combat::{fall_damage, group, hit_damage, hitscan, WeaponEvent};
+use sim::protocol::{GameEvent, PlayerSnap};
+use sim::solids::WithPlayers;
+use sim::trace::BspWorld;
+use sim::weapons::WeaponDef;
+use crate::vis::{Frustum, VisState};
+use crate::world::WorldMesh;
+use formats::{bsp::Bsp, pak::Pak};
+use glam::Vec3;
+use gpu::{Globals, Gpu};
+use wasm_bindgen::prelude::*;
+
+const PHASES: usize = 7;
+const PHASE_NAMES: [&str; PHASES] = ["net", "move", "events", "animate", "vis", "queue", "render"];
+
+/// Other living players as (origin, ducked), as currently drawn: what you see is what you bump into.
+fn solid_players(snaps: &[PlayerSnap], me: Option<u8>) -> Vec<(Vec3, bool)> {
+    snaps.iter().filter(|p| p.alive && Some(p.id) != me).map(|p| (p.origin, p.ducked)).collect()
+}
+
+#[wasm_bindgen(start)]
+fn start() {
+    std::panic::set_hook(Box::new(|info| web_sys::console::error_1(&format!("panic: {info}").into())));
+}
+
+#[wasm_bindgen]
+pub struct Engine {
+    gpu: Gpu,
+    world: world_pass::WorldPass,
+    sky: Option<sky_pass::SkyPass>,
+    bsp: Bsp,
+    mesh: WorldMesh,
+    vis: VisState,
+    cam: Camera,
+    collision: BspWorld,
+    player: LocalPlayer,
+    models: model_pass::ModelPass,
+    scene: scene::Scene,
+    audio: Option<audio::Audio>,
+    defs: Vec<WeaponDef>,
+    /// Kept for the network handshake (content hashes).
+    map_bsp: Vec<u8>,
+    weapons_json: String,
+    net: Option<Net>,
+    remote_snaps: Vec<PlayerSnap>,
+    /// Kill-feed lines not yet shown by the page.
+    feed: Vec<String>,
+    kills: u32,
+    headshots: u32,
+    /// Seconds left on the hit-confirmation marker.
+    hit_marker: f32,
+    step_rng: u32,
+    use_pvs: bool,
+    brightness: f32,
+    gamma: f32,
+    load_ms: Vec<(&'static str, f64)>,
+    phase_max: [f64; PHASES],
+}
+
+#[wasm_bindgen]
+impl Engine {
+    /// Create the renderer on `canvas` and load a baked map pak, the common model/sound pak (each
+    /// plain or zstd-compressed) and
+    /// the weapon definitions (`data/weapons.json`). `allow_webgpu = false` forces WebGL2.
+    pub async fn create(
+        canvas: web_sys::HtmlCanvasElement,
+        pak: Vec<u8>,
+        common: Vec<u8>,
+        weapons_json: String,
+        allow_webgpu: bool,
+    ) -> Result<Engine, JsError> {
+        // Phase timings (ms) for the startup measurement in the README.
+        let mut t = now_seconds();
+        let mut load_ms = Vec::new();
+        let mut lap = |name: &'static str| {
+            let n = now_seconds();
+            load_ms.push((name, (n - t) * 1000.0));
+            t = n;
+        };
+        // Shipped paks are zstd-compressed; dev paks are plain.
+        let pak = crate::unpack::unpack(pak).map_err(|e| JsError::new(&e))?;
+        let common = crate::unpack::unpack(common).map_err(|e| JsError::new(&e))?;
+        lap("unzstd");
+        let pak = Pak::parse(&pak).map_err(err)?;
+        let map_bsp = pak.require("map.bsp").map_err(err)?.to_vec();
+        let bsp = Bsp::parse(&map_bsp).map_err(err)?;
+        let mut mesh = WorldMesh::build(&bsp, Some(&pak)).map_err(|e| JsError::new(&e))?;
+        lap("world mesh");
+        let gpu = Gpu::new(canvas, allow_webgpu).await.map_err(|e| JsError::new(&e))?;
+        lap("gpu init");
+        let world = world_pass::WorldPass::new(&gpu, &mesh);
+        let sky = sky_pass::SkyPass::new(&gpu, &pak).map_err(|e| JsError::new(&e))?;
+        lap("world upload");
+        let mut models = model_pass::ModelPass::new(&gpu);
+        let scene = scene::Scene::load(&gpu, &mut models, &common, &weapons_json).map_err(|e| JsError::new(&e))?;
+        lap("models");
+        // Audio failing (no WebAudio) must not stop the game; it is reported once.
+        let audio = audio::Audio::new(common)
+            .map_err(|e| web_sys::console::warn_1(&format!("audio disabled: {e}").into()))
+            .ok();
+        // Pixel data now lives on the GPU; keep only what visibility needs.
+        for t in &mut mesh.textures {
+            t.mips = Vec::new();
+        }
+        mesh.lightmap.rgba = Vec::new();
+
+        lap("audio");
+        let spawn = bsp.entities.iter().find(|e| e.classname() == "info_player_start");
+        let origin = spawn.and_then(|e| e.origin()).map(Vec3::from).unwrap_or_default();
+        let collision = BspWorld::new(&bsp);
+        let defs = scene.defs();
+        let player = LocalPlayer::spawn(&collision, origin, &defs);
+        let yaw = spawn.and_then(|e| e.get("angles")).and_then(formats::bsp::parse_vec3).map_or(0.0, |a| a[1]);
+        let vis = VisState::new(&bsp, &mesh);
+        Ok(Engine {
+            gpu,
+            world,
+            sky,
+            bsp,
+            mesh,
+            vis,
+            cam: Camera { origin: player.state().eye(), pitch: 0.0, yaw, fov_x: 90.0 },
+            collision,
+            player,
+            models,
+            scene,
+            audio,
+            defs,
+            map_bsp,
+            weapons_json,
+            net: None,
+            remote_snaps: Vec::new(),
+            feed: Vec::new(),
+            kills: 0,
+            headshots: 0,
+            hit_marker: 0.0,
+            step_rng: 1,
+            use_pvs: true,
+            // GoldSrc-style overbright: raw lightmaps alone look far too dark.
+            brightness: 2.0,
+            load_ms,
+            phase_max: [0.0; PHASES],
+            gamma: 1.0,
+        })
+    }
+
+    /// Worst time per frame phase (ms) since the last call, as JSON; for the perf overlay.
+    pub fn take_frame_phases(&mut self) -> String {
+        let parts: Vec<String> = PHASE_NAMES.iter().zip(self.phase_max).map(|(n, ms)| format!("\"{n}\":{ms:.2}")).collect();
+        self.phase_max = [0.0; PHASES];
+        format!("{{{}}}", parts.join(","))
+    }
+
+    /// Startup phase timings as JSON `{"phase": ms}`.
+    pub fn load_timings(&self) -> String {
+        let parts: Vec<String> = self.load_ms.iter().map(|(n, ms)| format!("\"{n}\":{ms:.1}")).collect();
+        format!("{{{}}}", parts.join(","))
+    }
+
+    pub fn backend(&self) -> String {
+        self.gpu.backend.to_string()
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.gpu.resize(width, height);
+    }
+
+    pub fn set_pvs(&mut self, on: bool) {
+        self.use_pvs = on;
+    }
+
+    pub fn set_lighting(&mut self, brightness: f32, gamma: f32) {
+        self.brightness = brightness;
+        self.gamma = gamma;
+    }
+
+    /// Horizontal field of view in degrees, clamped to 70..=110.
+    pub fn set_fov(&mut self, degrees: f32) {
+        self.cam.fov_x = degrees.clamp(70.0, 110.0);
+    }
+
+    /// Master volume, 0..1.
+    pub fn set_volume(&self, volume: f32) {
+        if let Some(a) = &self.audio {
+            a.set_volume(volume);
+        }
+    }
+
+    /// Advance and render one frame. `look_*` are degrees already scaled by sensitivity.
+    pub fn frame(&mut self, dt: f32, buttons: u32, look_yaw: f32, look_pitch: f32) {
+        // Look is applied every rendered frame (lowest latency); movement runs on fixed ticks.
+        self.cam.add_look(look_yaw, look_pitch);
+        let was_alive = self.player.alive();
+        let mut t = now_seconds();
+        let mut lap = |phases: &mut [f64; PHASES], i: usize| {
+            let n = now_seconds();
+            phases[i] = phases[i].max((n - t) * 1000.0);
+            t = n;
+        };
+        self.network_in(dt);
+        lap(&mut self.phase_max, 0);
+        let me = self.net.as_ref().and_then(Net::id);
+        let world = WithPlayers::new(&self.collision, solid_players(&self.remote_snaps, me));
+        self.cam.origin = self.player.update(&world, &self.defs, dt, buttons, self.cam.yaw, self.cam.pitch);
+        if let Some(net) = &mut self.net {
+            let (first, cmds) = self.player.take_outgoing();
+            net.send_input(first, &cmds);
+        }
+        lap(&mut self.phase_max, 1);
+        if was_alive && !self.player.alive() {
+            self.play_own(&format!("player/die{}.wav", self.step_rng % 3 + 1), 1.0);
+        }
+        self.movement_sounds();
+        self.weapon_events();
+        self.scene.sync_weapon(self.player.actor.loadout.current);
+        lap(&mut self.phase_max, 2);
+        self.scene.animate(dt, &mut self.audio);
+        lap(&mut self.phase_max, 3);
+        self.hit_marker = (self.hit_marker - dt).max(0.0);
+        // Recoil punch moves the rendered view (and, in the simulation, the shots).
+        let punch = self.player.actor.loadout.punch;
+        let view = Camera { pitch: self.cam.pitch + punch.x, yaw: self.cam.yaw + punch.y, ..self.cam };
+        if let Some(a) = &self.audio {
+            a.set_listener(view.origin, view.forward());
+        }
+
+        let aspect = self.gpu.config.width as f32 / self.gpu.config.height as f32;
+        let vp = view.view_proj(aspect);
+        let frustum = Frustum::from_view_proj(&vp);
+        self.vis.update(&self.bsp, &self.mesh, view.origin, &frustum, self.use_pvs);
+        lap(&mut self.phase_max, 4);
+        let globals = Globals {
+            view_proj: vp.to_cols_array_2d(),
+            inv_view_proj: vp.inverse().to_cols_array_2d(),
+            eye: view.origin.extend(1.0).to_array(),
+            params: [self.brightness, self.gamma, 0.0, 0.0],
+        };
+        self.gpu.queue.write_buffer(&self.gpu.globals, 0, bytemuck::bytes_of(&globals));
+        self.world.prepare(&self.gpu, &self.vis);
+        self.models.begin_frame();
+        self.scene.queue(&mut self.models, &self.bsp, &view, aspect, self.brightness, self.player.alive());
+        self.models.upload(&self.gpu);
+        lap(&mut self.phase_max, 5);
+        self.render();
+        lap(&mut self.phase_max, 6);
+    }
+
+    /// Place the camera (degrees). Used by spectating and by automated render checks.
+    pub fn set_camera(&mut self, x: f32, y: f32, z: f32, yaw: f32, pitch: f32) {
+        if self.net.is_some() {
+            return;
+        }
+        self.player.noclip = true;
+        self.player.actor.state.origin = Vec3::new(x, y, z);
+        self.cam.origin = Vec3::new(x, y, z);
+        self.cam.yaw = yaw;
+        self.cam.pitch = pitch.clamp(-89.0, 89.0);
+    }
+
+    /// Call from a user gesture (click): browsers keep audio suspended until then.
+    pub fn resume_audio(&self) {
+        if let Some(a) = &self.audio {
+            a.resume();
+        }
+    }
+
+    pub fn weapon_names(&self) -> Vec<String> {
+        self.scene.weapon_names()
+    }
+
+    pub fn current_weapon(&self) -> usize {
+        self.scene.current_weapon()
+    }
+
+    pub fn select_weapon(&mut self, index: usize) {
+        self.player.select(&self.defs, index);
+    }
+
+    /// Damage the local player (dev console, offline only; online the server owns health).
+    pub fn hurt(&mut self, amount: f32) {
+        if self.net.is_none() {
+            self.player.damage(amount);
+        }
+    }
+
+    /// Begin joining a server as `name`. The page owns the WebSocket: it forwards received binary
+    /// messages to `net_receive` and sends everything `net_take` returns.
+    pub fn net_connect(&mut self, name: String) {
+        self.net = Some(Net::new(&name, &self.map_bsp, &self.weapons_json));
+    }
+
+    pub fn net_receive(&mut self, bytes: &[u8]) -> Result<(), JsError> {
+        let Some(net) = &mut self.net else { return Ok(()) };
+        let was = net.id();
+        net.receive(bytes, now_seconds()).map_err(|e| JsError::new(&e))?;
+        if was.is_none() && net.id().is_some() {
+            self.player.go_online();
+            self.scene.clear_dummies();
+            self.kills = 0;
+            self.headshots = 0;
+        }
+        Ok(())
+    }
+
+    /// Messages to send to the server (binary WebSocket frames).
+    pub fn net_take(&mut self) -> js_sys::Array {
+        let out = js_sys::Array::new();
+        if let Some(net) = &mut self.net {
+            for m in net.take_outgoing() {
+                out.push(&js_sys::Uint8Array::from(&m[..]));
+            }
+        }
+        out
+    }
+
+    /// "offline", "connecting", "connected" or "rejected: <reason>".
+    pub fn net_status(&self) -> String {
+        match self.net.as_ref().map(|n| &n.status) {
+            None => "offline".into(),
+            Some(Status::Connecting) => "connecting".into(),
+            Some(Status::Connected { .. }) => "connected".into(),
+            Some(Status::Rejected(r)) => format!("rejected: {r}"),
+        }
+    }
+
+    /// Scoreboard as JSON: `[{"id","team","name","kills","deaths","ping","me"}]`, best first.
+    pub fn scores_json(&self) -> String {
+        let Some(net) = &self.net else { return "[]".into() };
+        let mut rows = net.scores.clone();
+        rows.sort_by(|a, b| b.kills.cmp(&a.kills).then(a.deaths.cmp(&b.deaths)));
+        let me = net.id();
+        let list: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|r| serde_json::json!({ "id": r.id, "team": r.team, "name": r.name, "kills": r.kills, "deaths": r.deaths, "ping": r.ping_ms, "me": Some(r.id) == me }))
+            .collect();
+        serde_json::Value::Array(list).to_string()
+    }
+
+    /// Kill-feed lines since the last call.
+    pub fn take_feed(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.feed)
+    }
+
+    /// [health, alive, clip (-1: no ammo), reserve, reloading, crosshair gap (canvas px), kills, headshots,
+    ///  hit marker 0..1, seconds to respawn]
+    pub fn hud(&self) -> Vec<f32> {
+        let p = &self.player;
+        let l = &p.actor.loadout;
+        let i = l.current.min(self.defs.len() - 1);
+        let w = &l.weapons[i];
+        let has_ammo = self.defs[i].combat.clip.is_some();
+        // Spread is a tangent offset; at the view plane it maps to pixels like this.
+        let px_per_tan = self.gpu.config.width as f32 * 0.5 / (self.cam.fov_x.to_radians() * 0.5).tan();
+        let spread = if l.current < self.defs.len() { l.spread(&self.defs, p.stance()) } else { 0.0 };
+        vec![
+            p.actor.health.ceil(),
+            p.alive() as u32 as f32,
+            if has_ammo { w.clip as f32 } else { -1.0 },
+            w.reserve as f32,
+            w.reloading() as u32 as f32,
+            spread * px_per_tan,
+            self.kills as f32,
+            self.headshots as f32,
+            self.hit_marker / 0.2,
+            p.respawn_in(),
+        ]
+    }
+
+    /// Place the four player models near the player as target dummies.
+    pub fn add_showcase(&mut self) {
+        if self.net.is_none() {
+            self.scene.add_showcase(&self.bsp, self.player.state().origin);
+        }
+    }
+
+    pub fn set_noclip(&mut self, on: bool) {
+        self.player.noclip = on && !self.player.online;
+    }
+
+    pub fn noclip(&self) -> bool {
+        self.player.noclip
+    }
+
+    /// [leaves visible, faces drawn, draw calls, indices, eye x, y, z, yaw, horizontal speed, on ground, ducked, sim ticks,
+    ///  model instances drawn, sounds decoded, online, rtt ms, snapshots received, snapshot gaps, last prediction error]
+    pub fn stats(&self) -> Vec<f32> {
+        let s = &self.vis.stats;
+        let o = self.cam.origin;
+        let p = self.player.state();
+        vec![
+            s.leaves_visible as f32,
+            s.faces_drawn as f32,
+            s.draw_calls as f32 + self.sky.is_some() as u32 as f32,
+            s.indices as f32,
+            o.x,
+            o.y,
+            o.z,
+            self.cam.yaw,
+            p.velocity.truncate().length(),
+            p.on_ground as u32 as f32,
+            p.ducked as u32 as f32,
+            self.player.ticks as f32,
+            self.models.instances_drawn() as f32,
+            self.audio.as_ref().map_or(0, |a| a.cached()) as f32,
+            self.net.as_ref().is_some_and(|n| n.id().is_some()) as u32 as f32,
+            self.net.as_ref().map_or(0.0, |n| n.rtt_ms),
+            self.net.as_ref().map_or(0, |n| n.snapshots_received) as f32,
+            self.net.as_ref().map_or(0, |n| n.snapshot_gaps) as f32,
+            self.player.last_error,
+        ]
+    }
+}
+
+impl Engine {
+    fn play_own(&mut self, path: &str, volume: f32) {
+        if let Some(a) = &mut self.audio {
+            a.play(path, None, volume);
+        }
+    }
+
+    fn movement_sounds(&mut self) {
+        let Some(audio) = &mut self.audio else { return };
+        for e in &self.player.events {
+            self.step_rng = self.step_rng % 4 + 1;
+            match *e {
+                MoveEvent::Land(speed) if fall_damage(speed) > 0.0 => audio.play(&format!("player/pl_fallpain{}.wav", self.step_rng % 3 + 1), None, 1.0),
+                MoveEvent::Footstep | MoveEvent::Land(_) => audio.play(&format!("player/pl_step{}.wav", self.step_rng), None, 0.5),
+                MoveEvent::Jump => audio.play(&format!("player/pl_jump{}.wav", self.step_rng % 2 + 1), None, 0.6),
+            }
+        }
+    }
+
+    /// Apply what the server sent since the last frame: own authoritative state (reconciled with
+    /// prediction), other players (interpolated) and game events.
+    fn network_in(&mut self, dt: f32) {
+        let Some(net) = &mut self.net else { return };
+        net.advance(dt as f64, now_seconds());
+        if let Some((ack, you)) = net.take_you() {
+            let world = WithPlayers::new(&self.collision, solid_players(&self.remote_snaps, net.id()));
+            self.player.reconcile(&world, &self.defs, ack, you);
+        }
+        net.interpolate(&mut self.remote_snaps);
+        self.scene.sync_remotes(&self.remote_snaps);
+        let me = net.id();
+        for e in net.take_events() {
+            let n = self.step_rng % 3 + 1;
+            self.step_rng = self.step_rng.wrapping_add(1);
+            match e {
+                GameEvent::Shot { player, weapon } if Some(player) != me => self.scene.remote_fire(player, weapon as usize, &mut self.audio),
+                GameEvent::Shot { .. } => {}
+                GameEvent::Hit { attacker, victim, group: g, .. } => {
+                    let snd = if g as i32 == group::HEAD { format!("player/headshot{n}.wav") } else { format!("player/bhit_flesh-{n}.wav") };
+                    if Some(attacker) == me {
+                        self.hit_marker = 0.2;
+                    }
+                    let at = if Some(victim) == me { None } else { self.scene.remote_origin(victim) };
+                    if let Some(a) = &mut self.audio {
+                        a.play(&snd, at.or(Some(self.cam.origin)), 1.0);
+                    }
+                }
+                GameEvent::Kill { killer, victim, weapon, headshot } => {
+                    if Some(killer) == me && killer != victim {
+                        self.kills += 1;
+                        self.headshots += headshot as u32;
+                    }
+                    if Some(victim) != me {
+                        if let (Some(at), Some(a)) = (self.scene.remote_origin(victim), &mut self.audio) {
+                            a.play(&format!("player/die{n}.wav"), Some(at), 1.0);
+                        }
+                    }
+                    let how = self.defs.get(weapon as usize).map_or("fell".to_string(), |d| d.name.clone());
+                    let hs = if headshot { " (headshot)" } else { "" };
+                    let line = if killer == victim { format!("{} {how}", net.name_of(victim)) } else { format!("{}  [{how}{hs}]  {}", net.name_of(killer), net.name_of(victim)) };
+                    self.feed.push(line);
+                }
+            }
+        }
+    }
+
+    /// Resolve this frame's weapon events: viewmodel/sounds, then (offline) bullets against the
+    /// world and dummies. Online, the server resolves hits.
+    fn weapon_events(&mut self) {
+        let mut events = std::mem::take(&mut self.player.weapon_events);
+        for e in &events {
+            self.scene.weapon_event(e, &mut self.audio);
+            let WeaponEvent::Fire { weapon, origin, dir } = *e else { continue };
+            if self.net.is_some() {
+                continue;
+            }
+            let c = &self.defs[weapon].combat;
+            let melee = c.clip.is_none();
+            let hit = hitscan(&self.collision, self.scene.targets(), origin, dir, c.range);
+            if let Some((id, g)) = hit.target {
+                let dmg = hit_damage(c, hit.distance, g);
+                self.hit_marker = 0.2;
+                if self.scene.damage(id, g, dmg, &mut self.audio) {
+                    self.kills += 1;
+                    self.headshots += (g == group::HEAD) as u32;
+                }
+            }
+            if melee && (hit.target.is_some() || hit.world) {
+                self.scene.melee_sound(weapon, hit.target.is_some(), hit.point, &mut self.audio);
+            }
+        }
+        events.clear();
+        self.player.weapon_events = events; // keep the allocation
+    }
+
+    fn render(&mut self) {
+        let frame = match self.gpu.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+            other => {
+                web_sys::console::warn_1(&format!("skipping frame: {other:?}").into());
+                self.gpu.surface.configure(&self.gpu.device, &self.gpu.config);
+                return;
+            }
+        };
+        let view = frame.texture.create_view(&Default::default());
+        let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("main"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.gpu.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            self.world.draw(&mut pass, &self.vis);
+            self.models.draw(&mut pass, false);
+            if let Some(sky) = &self.sky {
+                sky.draw(&mut pass);
+            }
+        }
+        {
+            // First-person weapon over everything: keep colour, fresh depth.
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("viewmodel"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.gpu.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            self.models.draw(&mut pass, true);
+        }
+        self.gpu.queue.submit([enc.finish()]);
+        self.gpu.queue.present(frame);
+    }
+}
+
+/// Real time (monotonic) in seconds.
+fn now_seconds() -> f64 {
+    web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now() / 1000.0)
+}
+
+fn err(e: formats::Error) -> JsError {
+    JsError::new(&e.to_string())
+}

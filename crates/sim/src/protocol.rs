@@ -1,0 +1,573 @@
+//! Network protocol (see `docs/PROTOCOL.md`): versioned, little-endian, hand-written codec.
+//! One WebSocket binary message carries exactly one message; the first byte is its type.
+//! Decoding is bounds-checked and returns an error on any malformed input (never panics).
+
+use crate::combat::{Loadout, WeaponState};
+use crate::player::{Actor, PlayerCmd};
+use crate::pmove::PlayerState;
+use formats::reader::Reader;
+use glam::{Vec2, Vec3};
+
+pub const VERSION: u16 = 1;
+/// Largest message a client may send (the server drops the connection above this).
+pub const MAX_CLIENT_MESSAGE: usize = 4096;
+pub const MAX_NAME: usize = 24;
+/// Commands per Input message.
+pub const MAX_CMDS: usize = 64;
+pub const MAX_PLAYERS: usize = 32;
+/// The server sends a snapshot every this many ticks (32 Hz).
+pub const SNAPSHOT_EVERY: u32 = 2;
+
+pub mod team {
+    pub const T: u8 = 0;
+    pub const CT: u8 = 1;
+}
+
+/// FNV-1a 64: content hash used to check that client and server load the same map/weapons.
+pub fn fnv64(data: &[u8]) -> u64 {
+    data.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClientMsg {
+    Hello { version: u16, map_hash: u64, weapons_hash: u64, name: String },
+    /// Consecutive commands `first_seq, first_seq + 1, ...`. `view_tick` is the (fractional) server
+    /// tick the client was rendering other players at: the server rewinds to it for hit tests.
+    Input { view_tick: f64, first_seq: u32, cmds: Vec<PlayerCmd> },
+    /// `rtt_ms` is the client's latest measured round trip (shown on the scoreboard).
+    Ping { client_time: f64, rtt_ms: u16 },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerSnap {
+    pub id: u8,
+    pub team: u8,
+    pub model: u8,
+    pub origin: Vec3,
+    pub velocity: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub ducked: bool,
+    pub alive: bool,
+    pub weapon: u8,
+    /// Index into `playeranim::DEATH_SEQUENCES` (meaningful when dead).
+    pub death_seq: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GameEvent {
+    Shot { player: u8, weapon: u8 },
+    Hit { attacker: u8, victim: u8, group: i8, damage: f32 },
+    /// `killer == victim` for falls.
+    Kill { killer: u8, victim: u8, weapon: u8, headshot: bool },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Snapshot {
+    pub tick: u32,
+    /// Last command sequence the server has applied for this client.
+    pub ack_seq: u32,
+    /// The receiving player's full state after `ack_seq` (prediction resets to it and replays).
+    pub you: Option<Actor>,
+    /// Every other player.
+    pub players: Vec<PlayerSnap>,
+    /// Events since the previous snapshot.
+    pub events: Vec<GameEvent>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScoreEntry {
+    pub id: u8,
+    pub team: u8,
+    pub name: String,
+    pub kills: u16,
+    pub deaths: u16,
+    pub ping_ms: u16,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ServerMsg {
+    Welcome { id: u8, team: u8, tick: u32 },
+    Reject { reason: String },
+    Snapshot(Snapshot),
+    Pong { client_time: f64 },
+    Scores(Vec<ScoreEntry>),
+}
+
+// ---- writer ----
+
+#[derive(Default)]
+struct W(Vec<u8>);
+
+impl W {
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn bool(&mut self, v: bool) {
+        self.0.push(v as u8);
+    }
+    fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn f32(&mut self, v: f32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn f64(&mut self, v: f64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn vec3(&mut self, v: Vec3) {
+        for c in v.to_array() {
+            self.f32(c);
+        }
+    }
+    fn str(&mut self, s: &str) {
+        let b = &s.as_bytes()[..s.len().min(255)];
+        self.u8(b.len() as u8);
+        self.0.extend_from_slice(b);
+    }
+    /// Length prefix for a list; lists are capped at 255 entries.
+    fn count(&mut self, n: usize) {
+        self.u8(n.min(255) as u8);
+    }
+}
+
+// ---- reader ----
+
+type Res<T> = Result<T, String>;
+
+struct R<'a>(Reader<'a>);
+
+impl<'a> R<'a> {
+    fn new(b: &'a [u8]) -> Self {
+        R(Reader::new(b, "message"))
+    }
+    fn u8(&mut self) -> Res<u8> {
+        self.0.u8().map_err(|e| e.to_string())
+    }
+    fn bool(&mut self) -> Res<bool> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            v => Err(format!("bad bool {v}")),
+        }
+    }
+    fn u16(&mut self) -> Res<u16> {
+        self.0.u16().map_err(|e| e.to_string())
+    }
+    fn u32(&mut self) -> Res<u32> {
+        self.0.u32().map_err(|e| e.to_string())
+    }
+    fn u64(&mut self) -> Res<u64> {
+        Ok(u64::from_le_bytes(self.0.array::<8>().map_err(|e| e.to_string())?))
+    }
+    fn f32(&mut self) -> Res<f32> {
+        let v = self.0.f32().map_err(|e| e.to_string())?;
+        if v.is_finite() {
+            Ok(v)
+        } else {
+            Err("non-finite number".into())
+        }
+    }
+    fn f64(&mut self) -> Res<f64> {
+        let v = f64::from_le_bytes(self.0.array::<8>().map_err(|e| e.to_string())?);
+        if v.is_finite() {
+            Ok(v)
+        } else {
+            Err("non-finite number".into())
+        }
+    }
+    fn vec3(&mut self) -> Res<Vec3> {
+        Ok(Vec3::new(self.f32()?, self.f32()?, self.f32()?))
+    }
+    fn str(&mut self, max: usize) -> Res<String> {
+        let n = self.u8()? as usize;
+        if n > max {
+            return Err("string too long".into());
+        }
+        let b = self.0.bytes(n).map_err(|e| e.to_string())?;
+        String::from_utf8(b.to_vec()).map_err(|_| "string is not UTF-8".into())
+    }
+    fn end(&self) -> Res<()> {
+        if self.0.remaining() == 0 {
+            Ok(())
+        } else {
+            Err("trailing bytes".into())
+        }
+    }
+}
+
+// ---- actor (own full state) ----
+
+fn write_actor(w: &mut W, a: &Actor) {
+    let s = &a.state;
+    w.vec3(s.origin);
+    w.vec3(s.velocity);
+    w.u8(s.on_ground as u8 | (s.ducked as u8) << 1);
+    w.u8(s.old_buttons);
+    w.f32(a.health);
+    w.bool(a.alive);
+    let l = &a.loadout;
+    w.u8(l.current as u8);
+    w.f32(l.punch.x);
+    w.f32(l.punch.y);
+    w.f64(l.next_attack);
+    w.bool(l.prev_attack);
+    w.count(l.weapons.len());
+    for ws in &l.weapons {
+        w.u16(ws.clip as u16);
+        w.u16(ws.reserve as u16);
+        w.u16(ws.shots as u16);
+        w.f64(ws.reload_done.unwrap_or(-1.0));
+        w.f64(ws.decrease_at);
+        w.bool(ws.spraying);
+        w.f32(ws.accuracy);
+        w.f64(ws.last_fire);
+        w.bool(ws.kick_right);
+    }
+}
+
+fn read_actor(r: &mut R) -> Res<Actor> {
+    let origin = r.vec3()?;
+    let velocity = r.vec3()?;
+    let flags = r.u8()?;
+    let old_buttons = r.u8()?;
+    let state = PlayerState { origin, velocity, on_ground: flags & 1 != 0, ducked: flags & 2 != 0, old_buttons };
+    let health = r.f32()?;
+    let alive = r.bool()?;
+    let current = r.u8()? as usize;
+    let punch = Vec2::new(r.f32()?, r.f32()?);
+    let next_attack = r.f64()?;
+    let prev_attack = r.bool()?;
+    let n = r.u8()? as usize;
+    if current >= n.max(1) {
+        return Err("current weapon out of range".into());
+    }
+    let mut weapons = Vec::with_capacity(n);
+    for _ in 0..n {
+        let clip = r.u16()? as u32;
+        let reserve = r.u16()? as u32;
+        let shots = r.u16()? as u32;
+        let rd = r.f64()?;
+        weapons.push(WeaponState {
+            clip,
+            reserve,
+            shots,
+            reload_done: (rd >= 0.0).then_some(rd),
+            decrease_at: r.f64()?,
+            spraying: r.bool()?,
+            accuracy: r.f32()?,
+            last_fire: r.f64()?,
+            kick_right: r.bool()?,
+        });
+    }
+    let loadout = Loadout { weapons, current, punch, next_attack, prev_attack };
+    Ok(Actor { state, loadout, health, alive })
+}
+
+// ---- messages ----
+
+impl ClientMsg {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = W::default();
+        match self {
+            ClientMsg::Hello { version, map_hash, weapons_hash, name } => {
+                w.u8(1);
+                w.u16(*version);
+                w.u64(*map_hash);
+                w.u64(*weapons_hash);
+                w.str(name);
+            }
+            ClientMsg::Input { view_tick, first_seq, cmds } => {
+                w.u8(2);
+                w.f64(*view_tick);
+                w.u32(*first_seq);
+                w.count(cmds.len().min(MAX_CMDS));
+                for c in cmds.iter().take(MAX_CMDS) {
+                    // Move intents are -1, 0 or 1 from keys; one byte each is exact for those.
+                    w.u8((c.forward.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8);
+                    w.u8((c.side.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8);
+                    w.f32(c.yaw);
+                    w.f32(c.pitch);
+                    w.u8(c.buttons);
+                    w.u8(c.weapon);
+                }
+            }
+            ClientMsg::Ping { client_time, rtt_ms } => {
+                w.u8(3);
+                w.f64(*client_time);
+                w.u16(*rtt_ms);
+            }
+        }
+        w.0
+    }
+
+    pub fn decode(b: &[u8]) -> Res<ClientMsg> {
+        if b.len() > MAX_CLIENT_MESSAGE {
+            return Err("message too large".into());
+        }
+        let mut r = R::new(b);
+        let m = match r.u8()? {
+            1 => ClientMsg::Hello { version: r.u16()?, map_hash: r.u64()?, weapons_hash: r.u64()?, name: r.str(MAX_NAME * 4)? },
+            2 => {
+                let view_tick = r.f64()?;
+                let first_seq = r.u32()?;
+                let n = r.u8()? as usize;
+                if n > MAX_CMDS {
+                    return Err("too many commands".into());
+                }
+                let mut cmds = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let axis = |v: u8| (v as i8 as f32 / 127.0).clamp(-1.0, 1.0);
+                    let forward = axis(r.u8()?);
+                    let side = axis(r.u8()?);
+                    cmds.push(PlayerCmd { forward, side, yaw: r.f32()?, pitch: r.f32()?, buttons: r.u8()?, weapon: r.u8()? });
+                }
+                ClientMsg::Input { view_tick, first_seq, cmds }
+            }
+            3 => ClientMsg::Ping { client_time: r.f64()?, rtt_ms: r.u16()? },
+            t => return Err(format!("unknown client message {t}")),
+        };
+        r.end()?;
+        Ok(m)
+    }
+}
+
+impl ServerMsg {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = W::default();
+        match self {
+            ServerMsg::Welcome { id, team, tick } => {
+                w.u8(1);
+                w.u8(*id);
+                w.u8(*team);
+                w.u32(*tick);
+            }
+            ServerMsg::Reject { reason } => {
+                w.u8(2);
+                w.str(reason);
+            }
+            ServerMsg::Snapshot(s) => {
+                w.u8(3);
+                w.u32(s.tick);
+                w.u32(s.ack_seq);
+                match &s.you {
+                    Some(a) => {
+                        w.u8(1);
+                        write_actor(&mut w, a);
+                    }
+                    None => w.u8(0),
+                }
+                w.count(s.players.len());
+                for p in s.players.iter().take(255) {
+                    w.u8(p.id);
+                    w.u8(p.team);
+                    w.u8(p.model);
+                    w.vec3(p.origin);
+                    w.vec3(p.velocity);
+                    w.f32(p.yaw);
+                    w.f32(p.pitch);
+                    w.u8(p.ducked as u8 | (p.alive as u8) << 1);
+                    w.u8(p.weapon);
+                    w.u8(p.death_seq);
+                }
+                w.count(s.events.len());
+                for e in s.events.iter().take(255) {
+                    match *e {
+                        GameEvent::Shot { player, weapon } => {
+                            w.u8(1);
+                            w.u8(player);
+                            w.u8(weapon);
+                        }
+                        GameEvent::Hit { attacker, victim, group, damage } => {
+                            w.u8(2);
+                            w.u8(attacker);
+                            w.u8(victim);
+                            w.u8(group as u8);
+                            w.f32(damage);
+                        }
+                        GameEvent::Kill { killer, victim, weapon, headshot } => {
+                            w.u8(3);
+                            w.u8(killer);
+                            w.u8(victim);
+                            w.u8(weapon);
+                            w.bool(headshot);
+                        }
+                    }
+                }
+            }
+            ServerMsg::Pong { client_time } => {
+                w.u8(4);
+                w.f64(*client_time);
+            }
+            ServerMsg::Scores(list) => {
+                w.u8(5);
+                w.count(list.len());
+                for e in list.iter().take(255) {
+                    w.u8(e.id);
+                    w.u8(e.team);
+                    w.str(&e.name);
+                    w.u16(e.kills);
+                    w.u16(e.deaths);
+                    w.u16(e.ping_ms);
+                }
+            }
+        }
+        w.0
+    }
+
+    pub fn decode(b: &[u8]) -> Res<ServerMsg> {
+        let mut r = R::new(b);
+        let m = match r.u8()? {
+            1 => ServerMsg::Welcome { id: r.u8()?, team: r.u8()?, tick: r.u32()? },
+            2 => ServerMsg::Reject { reason: r.str(255)? },
+            3 => {
+                let tick = r.u32()?;
+                let ack_seq = r.u32()?;
+                let you = if r.bool()? { Some(read_actor(&mut r)?) } else { None };
+                let n = r.u8()? as usize;
+                let mut players = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let (id, team, model) = (r.u8()?, r.u8()?, r.u8()?);
+                    let (origin, velocity) = (r.vec3()?, r.vec3()?);
+                    let (yaw, pitch) = (r.f32()?, r.f32()?);
+                    let flags = r.u8()?;
+                    players.push(PlayerSnap { id, team, model, origin, velocity, yaw, pitch, ducked: flags & 1 != 0, alive: flags & 2 != 0, weapon: r.u8()?, death_seq: r.u8()? });
+                }
+                let n = r.u8()? as usize;
+                let mut events = Vec::with_capacity(n);
+                for _ in 0..n {
+                    events.push(match r.u8()? {
+                        1 => GameEvent::Shot { player: r.u8()?, weapon: r.u8()? },
+                        2 => GameEvent::Hit { attacker: r.u8()?, victim: r.u8()?, group: r.u8()? as i8, damage: r.f32()? },
+                        3 => GameEvent::Kill { killer: r.u8()?, victim: r.u8()?, weapon: r.u8()?, headshot: r.bool()? },
+                        t => return Err(format!("unknown event {t}")),
+                    });
+                }
+                ServerMsg::Snapshot(Snapshot { tick, ack_seq, you, players, events })
+            }
+            4 => ServerMsg::Pong { client_time: r.f64()? },
+            5 => {
+                let n = r.u8()? as usize;
+                let mut list = Vec::with_capacity(n);
+                for _ in 0..n {
+                    list.push(ScoreEntry { id: r.u8()?, team: r.u8()?, name: r.str(255)?, kills: r.u16()?, deaths: r.u16()?, ping_ms: r.u16()? });
+                }
+                ServerMsg::Scores(list)
+            }
+            t => return Err(format!("unknown server message {t}")),
+        };
+        r.end()?;
+        Ok(m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boxworld::BoxWorld;
+    use crate::combat::shared_random;
+    use crate::player::{run_cmd, PlayerCmd};
+    use crate::weapons::WeaponDefs;
+
+    fn actor() -> Actor {
+        let defs = WeaponDefs::from_json(include_str!("../../../data/weapons.json")).unwrap().weapons;
+        let w = BoxWorld::default().with([-4096.0, -4096.0, -64.0], [4096.0, 4096.0, 0.0]);
+        let mut a = Actor::spawn(&w, Vec3::new(10.0, 20.0, 40.0), &defs);
+        let mut ev = Vec::new();
+        for s in 1..40 {
+            let c = PlayerCmd { forward: 1.0, buttons: crate::player::buttons::ATTACK, ..Default::default() };
+            run_cmd(&w, &defs, &mut a, &c, s, &mut ev);
+        }
+        a
+    }
+
+    fn samples() -> (Vec<ClientMsg>, Vec<ServerMsg>) {
+        let cmds = vec![
+            PlayerCmd { forward: 1.0, side: -1.0, yaw: 123.5, pitch: -30.25, buttons: 9, weapon: 2 },
+            PlayerCmd { forward: 0.0, side: 0.0, yaw: 0.0, pitch: 89.0, buttons: 0, weapon: 0 },
+        ];
+        let client = vec![
+            ClientMsg::Hello { version: VERSION, map_hash: 0xDEAD_BEEF_0123_4567, weapons_hash: 42, name: "Ünïcode name".into() },
+            ClientMsg::Input { view_tick: 12345.375, first_seq: 77, cmds },
+            ClientMsg::Ping { client_time: 98765.4321, rtt_ms: 48 },
+        ];
+        let snap = Snapshot {
+            tick: 4000,
+            ack_seq: 3990,
+            you: Some(actor()),
+            players: vec![PlayerSnap { id: 3, team: team::CT, model: 2, origin: Vec3::new(1.0, 2.0, 3.0), velocity: Vec3::X * 250.0, yaw: 90.0, pitch: -10.0, ducked: true, alive: false, weapon: 1, death_seq: 4 }],
+            events: vec![
+                GameEvent::Shot { player: 3, weapon: 0 },
+                GameEvent::Hit { attacker: 3, victim: 1, group: 1, damage: 143.5 },
+                GameEvent::Kill { killer: 3, victim: 1, weapon: 0, headshot: true },
+            ],
+        };
+        let server = vec![
+            ServerMsg::Welcome { id: 5, team: team::T, tick: 99 },
+            ServerMsg::Reject { reason: "map mismatch".into() },
+            ServerMsg::Snapshot(snap),
+            ServerMsg::Snapshot(Snapshot { tick: 1, ack_seq: 0, you: None, players: vec![], events: vec![] }),
+            ServerMsg::Pong { client_time: 1.5 },
+            ServerMsg::Scores(vec![ScoreEntry { id: 1, team: 0, name: "a".into(), kills: 3, deaths: 2, ping_ms: 40 }]),
+        ];
+        (client, server)
+    }
+
+    #[test]
+    fn messages_round_trip() {
+        let (client, server) = samples();
+        for m in client {
+            assert_eq!(ClientMsg::decode(&m.encode()).unwrap(), m);
+        }
+        for m in server {
+            assert_eq!(ServerMsg::decode(&m.encode()).unwrap(), m);
+        }
+    }
+
+    #[test]
+    fn malformed_messages_are_errors_not_panics() {
+        let (client, server) = samples();
+        let encoded: Vec<(bool, Vec<u8>)> = client.iter().map(|m| (true, m.encode())).chain(server.iter().map(|m| (false, m.encode()))).collect();
+        let decode = |c: bool, b: &[u8]| if c { ClientMsg::decode(b).is_ok() } else { ServerMsg::decode(b).is_ok() };
+        for (c, b) in &encoded {
+            for len in 0..b.len() {
+                assert!(!decode(*c, &b[..len]), "truncated to {len} must fail");
+            }
+            let mut long = b.clone();
+            long.push(0);
+            assert!(!decode(*c, &long), "trailing byte must fail");
+            // Random byte flips: may decode or fail, must not panic.
+            for k in 0..2000u32 {
+                let mut m = b.clone();
+                let i = (shared_random(k, 0) * m.len() as f32) as usize % m.len();
+                m[i] = (shared_random(k, 1) * 256.0) as u8;
+                let _ = decode(*c, &m);
+            }
+        }
+        assert!(ClientMsg::decode(&vec![2u8; MAX_CLIENT_MESSAGE + 1]).is_err());
+        let mut nan = ClientMsg::Ping { client_time: 0.0, rtt_ms: 0 }.encode();
+        nan[1..9].copy_from_slice(&f64::NAN.to_le_bytes());
+        assert!(ClientMsg::decode(&nan).is_err(), "non-finite numbers are rejected");
+    }
+
+    #[test]
+    fn ten_player_snapshot_size() {
+        let p = PlayerSnap { id: 0, team: 0, model: 0, origin: Vec3::ZERO, velocity: Vec3::ZERO, yaw: 0.0, pitch: 0.0, ducked: false, alive: true, weapon: 0, death_seq: 0 };
+        let s = ServerMsg::Snapshot(Snapshot { tick: 1, ack_seq: 1, you: Some(actor()), players: vec![p; 9], events: vec![GameEvent::Shot { player: 1, weapon: 0 }; 4] });
+        let n = s.encode().len();
+        println!("10-player snapshot: {n} bytes, {:.1} KB/s per client at 32 Hz", n as f32 * 32.0 / 1024.0);
+        assert!(n < 700, "{n} bytes");
+    }
+
+    #[test]
+    fn hash_is_stable() {
+        assert_eq!(fnv64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv64(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+}

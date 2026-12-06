@@ -1,0 +1,396 @@
+//! Models in the world: the first-person weapon (with its animation state and sound
+//! events) and third-person players ("puppets"): offline target dummies and networked players.
+
+use super::audio::Audio;
+use super::model_pass::{Lighting, ModelId, ModelPass};
+use super::gpu::Gpu;
+use crate::anim::{build_matrices, sample, BonePose};
+use crate::camera::Camera;
+use crate::lightpoint::light_at;
+use crate::model::ModelMesh;
+use crate::playeranim::{AnimInput, AnimScratch, BoneMerge, PlayerAnim, DEATH_SEQUENCES};
+use crate::viewmodel::{Action, ViewAnim, ViewSequences};
+use crate::vis::Frustum;
+use formats::{bsp::Bsp, mdl::Mdl, pak::Pak};
+use glam::{Mat4, Vec3};
+use sim::combat::{group, Target, WeaponEvent, MAX_HEALTH};
+use sim::protocol::PlayerSnap;
+use sim::weapons::{WeaponDef, WeaponDefs};
+use std::collections::HashMap;
+
+pub use sim::player::PLAYER_MODELS;
+/// Models are never darker than this, so they stay readable in unlit corners.
+const MIN_LIGHT: f32 = 0.12;
+const SUN_DIR: Vec3 = Vec3::new(0.35, 0.25, -1.0);
+/// Seconds a dummy stays dead before it stands up again.
+const DUMMY_RESPAWN: f32 = 3.0;
+
+struct Loaded {
+    mdl: Mdl,
+    gpu: ModelId,
+}
+
+struct Weapon {
+    def: WeaponDef,
+    view: usize,
+    held: usize,
+    seqs: ViewSequences,
+}
+
+/// A third-person player: an offline target dummy (no AI; bots are out of scope) or a
+/// networked player driven by interpolated snapshots.
+struct Puppet {
+    /// Network id (remotes) or index (dummies).
+    id: u8,
+    model: usize,
+    weapon: usize,
+    anim: PlayerAnim,
+    /// Bone merge for `merge_weapon`'s held model; rebuilt when the weapon changes.
+    merge: BoneMerge,
+    merge_weapon: usize,
+    origin: Vec3,
+    yaw: f32,
+    pitch: f32,
+    velocity: Vec3,
+    ducked: bool,
+    alive: bool,
+    /// Dummies only: health and scene time of the stand-up.
+    health: f32,
+    respawn_at: Option<f32>,
+    /// Pose from the last animated frame (drawing; dummy hit tests).
+    bones: Vec<Mat4>,
+}
+
+pub struct Scene {
+    models: Vec<Loaded>,
+    weapons: Vec<Weapon>,
+    current: usize,
+    view_anim: ViewAnim,
+    time: f32,
+    dummies: Vec<Puppet>,
+    remotes: Vec<Puppet>,
+    scratch: AnimScratch,
+    poses: Vec<BonePose>,
+    bones: Vec<Mat4>,
+    held_bones: Vec<Mat4>,
+    sounds: Vec<String>,
+    rng: u32,
+}
+
+fn load_model(gpu: &Gpu, pass: &mut ModelPass, pak: &Pak, name: &str, index: &mut HashMap<String, usize>, models: &mut Vec<Loaded>) -> Result<usize, String> {
+    if let Some(&i) = index.get(name) {
+        return Ok(i);
+    }
+    let raw = pak.get(&format!("mdl/{}", name.to_lowercase())).ok_or_else(|| format!("model {name} is not in common.pak"))?;
+    let mdl = Mdl::parse(raw).map_err(|e| format!("{name}: {e}"))?;
+    let mesh = ModelMesh::build(&mdl)?;
+    if !mesh.unsupported_effects.is_empty() {
+        web_sys::console::info_1(&format!("{name}: chrome/additive textures drawn as plain textures: {:?}", mesh.unsupported_effects).into());
+    }
+    let gpu_id = pass.add_model(gpu, name, &mesh);
+    models.push(Loaded { mdl, gpu: gpu_id });
+    index.insert(name.to_string(), models.len() - 1);
+    Ok(models.len() - 1)
+}
+
+impl Scene {
+    pub fn load(gpu: &Gpu, pass: &mut ModelPass, common: &[u8], weapons_json: &str) -> Result<Scene, String> {
+        let pak = Pak::parse(common).map_err(|e| e.to_string())?;
+        let defs = WeaponDefs::from_json(weapons_json)?;
+        let (mut index, mut models) = (HashMap::new(), Vec::new());
+        for p in PLAYER_MODELS {
+            load_model(gpu, pass, &pak, p, &mut index, &mut models)?;
+        }
+        let mut weapons = Vec::new();
+        for def in defs.weapons {
+            let view = load_model(gpu, pass, &pak, &def.view_model, &mut index, &mut models)?;
+            let held = load_model(gpu, pass, &pak, &def.player_model, &mut index, &mut models)?;
+            let seqs = ViewSequences::resolve(&def, &models[view].mdl)?;
+            weapons.push(Weapon { def, view, held, seqs });
+        }
+        let view_anim = ViewAnim::new(&weapons[0].seqs);
+        Ok(Scene {
+            models,
+            weapons,
+            current: 0,
+            view_anim,
+            time: 0.0,
+            dummies: Vec::new(),
+            remotes: Vec::new(),
+            scratch: AnimScratch::default(),
+            poses: vec![BonePose::default(); crate::anim::MAX_BONES],
+            bones: Vec::new(),
+            held_bones: Vec::new(),
+            sounds: Vec::new(),
+            rng: 0x2F6B_1D3A,
+        })
+    }
+
+    fn random(&mut self, n: usize) -> usize {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 17;
+        self.rng ^= self.rng << 5;
+        self.rng as usize % n.max(1)
+    }
+
+    pub fn weapon_names(&self) -> Vec<String> {
+        self.weapons.iter().map(|w| w.def.name.clone()).collect()
+    }
+
+    pub fn current_weapon(&self) -> usize {
+        self.current
+    }
+
+    /// Show the simulation's current weapon (plays the draw animation when it changes, also when
+    /// the change came from the server rather than a local event).
+    pub fn sync_weapon(&mut self, current: usize) {
+        if current < self.weapons.len() && current != self.current {
+            self.current = current;
+            self.view_anim.play(&self.weapons[current].seqs, Action::Draw);
+        }
+    }
+
+    fn puppet(&self, id: u8, model: usize, weapon: usize) -> Puppet {
+        let model = model.min(PLAYER_MODELS.len() - 1);
+        let weapon = weapon.min(self.weapons.len() - 1);
+        let merge = BoneMerge::new(&self.models[self.weapons[weapon].held].mdl, &self.models[model].mdl);
+        Puppet {
+            id,
+            model,
+            weapon,
+            anim: PlayerAnim::default(),
+            merge,
+            merge_weapon: weapon,
+            origin: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            velocity: Vec3::ZERO,
+            ducked: false,
+            alive: true,
+            health: MAX_HEALTH,
+            respawn_at: None,
+            bones: Vec::new(),
+        }
+    }
+
+    /// Update networked players from interpolated snapshots (adds, removes, deaths, respawns).
+    pub fn sync_remotes(&mut self, snaps: &[PlayerSnap]) {
+        self.remotes.retain(|r| snaps.iter().any(|s| s.id == r.id));
+        for s in snaps {
+            if !self.remotes.iter().any(|r| r.id == s.id) {
+                let p = self.puppet(s.id, s.model as usize, s.weapon as usize);
+                self.remotes.push(p);
+            }
+            let r = self.remotes.iter_mut().find(|r| r.id == s.id).expect("just added");
+            let mdl = &self.models[r.model].mdl;
+            if r.alive && !s.alive {
+                r.anim.die(mdl, DEATH_SEQUENCES[(s.death_seq as usize).min(DEATH_SEQUENCES.len() - 1)]);
+            } else if !r.alive && s.alive {
+                r.anim = PlayerAnim::default();
+            }
+            r.alive = s.alive;
+            r.weapon = (s.weapon as usize).min(self.weapons.len() - 1);
+            (r.origin, r.yaw, r.pitch, r.velocity, r.ducked) = (s.origin, s.yaw, s.pitch, s.velocity, s.ducked);
+        }
+    }
+
+    pub fn remote_origin(&self, id: u8) -> Option<Vec3> {
+        self.remotes.iter().find(|r| r.id == id).map(|r| r.origin)
+    }
+
+    /// A networked player's gunshot, heard at its position.
+    pub fn remote_fire(&mut self, id: u8, weapon: usize, audio: &mut Option<Audio>) {
+        let (Some(at), Some(w)) = (self.remote_origin(id), self.weapons.get(weapon)) else { return };
+        let fire = w.def.sounds.fire.clone();
+        if let (Some(snd), Some(a)) = (self.pick(&fire), audio.as_mut()) {
+            a.play(snd, Some(at), 1.0);
+        }
+    }
+
+    /// Online play has no dummies.
+    pub fn clear_dummies(&mut self) {
+        self.dummies.clear();
+    }
+
+    pub fn defs(&self) -> Vec<WeaponDef> {
+        self.weapons.iter().map(|w| w.def.clone()).collect()
+    }
+
+    fn pick<'a>(&mut self, list: &'a [String]) -> Option<&'a String> {
+        let k = self.random(list.len());
+        list.get(k)
+    }
+
+    /// React to a simulation weapon event: viewmodel animation and the weapon's own sounds.
+    pub fn weapon_event(&mut self, e: &WeaponEvent, audio: &mut Option<Audio>) {
+        let mut play = |s: &str, v: f32| {
+            if let Some(a) = audio.as_mut() {
+                a.play(s, None, v);
+            }
+        };
+        match *e {
+            WeaponEvent::Deploy { weapon } => {
+                self.current = weapon;
+                self.view_anim.play(&self.weapons[weapon].seqs, Action::Draw);
+            }
+            WeaponEvent::Fire { weapon, .. } => {
+                self.view_anim.play(&self.weapons[weapon].seqs, Action::Shoot);
+                let fire = self.weapons[weapon].def.sounds.fire.clone();
+                if let Some(snd) = self.pick(&fire) {
+                    play(snd, 1.0);
+                }
+            }
+            WeaponEvent::Empty { weapon } => {
+                if let Some(snd) = &self.weapons[weapon].def.sounds.empty {
+                    play(snd, 0.8);
+                }
+            }
+            WeaponEvent::Reload { weapon } => self.view_anim.play(&self.weapons[weapon].seqs, Action::Reload),
+        }
+    }
+
+    /// Melee impact sound for a knife-type weapon (`hit` on a player, `hit_wall` on the world).
+    pub fn melee_sound(&mut self, weapon: usize, on_player: bool, at: Vec3, audio: &mut Option<Audio>) {
+        let s = &self.weapons[weapon].def.sounds;
+        let list = if on_player { s.hit.clone() } else { s.hit_wall.clone() };
+        if let (Some(snd), Some(a)) = (self.pick(&list), audio.as_mut()) {
+            a.play(snd, Some(at), 1.0);
+        }
+    }
+
+    /// Advance viewmodel and dummy animations (and dummy respawns); play viewmodel sound events.
+    pub fn animate(&mut self, dt: f32, audio: &mut Option<Audio>) {
+        self.time += dt;
+        let w = &self.weapons[self.current];
+        self.sounds.clear();
+        self.view_anim.update(&self.models[w.view].mdl, &w.seqs, dt, &mut self.sounds);
+        if let Some(a) = audio {
+            for s in &self.sounds {
+                a.play(s, None, 0.8);
+            }
+        }
+        for d in &mut self.dummies {
+            if d.respawn_at.is_some_and(|t| self.time >= t) {
+                d.respawn_at = None;
+                d.alive = true;
+                d.health = MAX_HEALTH;
+                d.anim = PlayerAnim::default();
+            }
+        }
+        for d in self.dummies.iter_mut().chain(self.remotes.iter_mut()) {
+            let pm = &self.models[d.model].mdl;
+            let input = AnimInput { origin: d.origin, yaw: d.yaw, pitch: d.pitch, velocity: d.velocity, ducked: d.ducked, anim_ext: &self.weapons[d.weapon].def.anim_ext };
+            d.anim.update(pm, &input, dt, &mut self.scratch, &mut d.bones);
+        }
+    }
+
+    /// Living dummies as hitscan targets (posed as last drawn).
+    pub fn targets(&self) -> impl Iterator<Item = Target<'_>> {
+        self.dummies.iter().enumerate().filter(|(_, d)| d.alive && !d.bones.is_empty()).map(|(id, d)| Target {
+            id,
+            hitboxes: &self.models[d.model].mdl.hitboxes,
+            bones: &d.bones,
+        })
+    }
+
+    /// Damage dummy `id`; plays hit/death sounds. Returns true if this killed it.
+    pub fn damage(&mut self, id: usize, hit_group: i32, amount: f32, audio: &mut Option<Audio>) -> bool {
+        let n = self.random(3) + 1;
+        let Some(d) = self.dummies.get_mut(id) else { return false };
+        if !d.alive {
+            return false;
+        }
+        d.health -= amount;
+        let at = d.origin;
+        let killed = d.health <= 0.0;
+        let hit_snd = if hit_group == group::HEAD { format!("player/headshot{n}.wav") } else { format!("player/bhit_flesh-{n}.wav") };
+        if killed {
+            let seq = match hit_group {
+                _ if d.ducked => "crouch_die".to_string(),
+                group::HEAD => "head".to_string(),
+                group::STOMACH => "gutshot".to_string(),
+                _ => format!("death{n}"),
+            };
+            d.anim.die(&self.models[d.model].mdl, &seq);
+            d.alive = false;
+            d.respawn_at = Some(self.time + DUMMY_RESPAWN);
+        }
+        if let Some(a) = audio {
+            a.play(&hit_snd, Some(at), 1.0);
+            if killed {
+                a.play(&format!("player/die{n}.wav"), Some(at), 1.0);
+            }
+        }
+        killed
+    }
+
+    /// Place the four player models as target dummies at spawns near `near`: idle, running in place,
+    /// crouch-running in place, idle.
+    pub fn add_showcase(&mut self, bsp: &Bsp, near: Vec3) {
+        let mut spawns: Vec<Vec3> = bsp
+            .entities
+            .iter()
+            .filter(|e| matches!(e.classname(), "info_player_start" | "info_player_deathmatch"))
+            .filter_map(|e| e.origin().map(Vec3::from))
+            .filter(|o| o.distance(near) > 40.0)
+            .collect();
+        spawns.sort_by(|a, b| a.distance(near).total_cmp(&b.distance(near)));
+        let setups: [(usize, Vec3, bool); 4] = [(0, Vec3::ZERO, false), (1, Vec3::new(150.0, 0.0, 0.0), false), (2, Vec3::new(75.0, 0.0, 0.0), true), (3, Vec3::ZERO, false)];
+        for (i, ((model, velocity, ducked), origin)) in setups.into_iter().zip(spawns).enumerate() {
+            let mut d = self.puppet(i as u8, model, model % self.weapons.len());
+            d.yaw = (near - origin).truncate().to_angle().to_degrees();
+            d.origin = if ducked { origin - Vec3::Z * 18.0 } else { origin };
+            (d.velocity, d.ducked) = (velocity, ducked);
+            self.dummies.push(d);
+        }
+    }
+
+    /// Queue all models for drawing (animation state was advanced by `animate`).
+    pub fn queue(&mut self, pass: &mut ModelPass, bsp: &Bsp, cam: &Camera, aspect: f32, brightness: f32, viewmodel: bool) {
+        let vp = cam.view_proj(aspect);
+        let frustum = Frustum::from_view_proj(&vp);
+        let light_for = |p: Vec3| Lighting {
+            color: light_at(bsp, p).unwrap_or(Vec3::splat(0.5)).max(Vec3::splat(MIN_LIGHT)),
+            brightness,
+            dir: SUN_DIR,
+            directional: 0.4,
+        };
+
+        for sp in self.dummies.iter_mut().chain(self.remotes.iter_mut()) {
+            let pm = &self.models[sp.model];
+            if sp.bones.is_empty() || !frustum.intersects_aabb(sp.origin - Vec3::splat(40.0), sp.origin + Vec3::splat(40.0)) {
+                continue;
+            }
+            let light = light_for(sp.origin);
+            pass.push(pm.gpu, &vp, &light, &sp.bones, false);
+            let wm = &self.models[self.weapons[sp.weapon].held];
+            if sp.merge_weapon != sp.weapon {
+                sp.merge = BoneMerge::new(&wm.mdl, &pm.mdl);
+                sp.merge_weapon = sp.weapon;
+            }
+            sp.merge.update(&wm.mdl, &sp.bones, Mat4::IDENTITY, &mut self.held_bones);
+            pass.push(wm.gpu, &vp, &light, &self.held_bones, false);
+        }
+        if !viewmodel {
+            return;
+        }
+
+        // First-person weapon: anchored at the eye, rotated by the view angles (+X forward).
+        let w = &self.weapons[self.current];
+        let vm = &self.models[w.view];
+        // Left-handed v_ models are mirrored across the view's left axis (like `cl_righthand 1`).
+        // Models are drawn without culling, so the flipped winding is harmless.
+        let hand = if w.def.view_left_handed { -1.0 } else { 1.0 };
+        let root = Mat4::from_translation(cam.origin)
+            * Mat4::from_rotation_z(cam.yaw.to_radians())
+            * Mat4::from_rotation_y(cam.pitch.to_radians())
+            * Mat4::from_scale(Vec3::new(1.0, hand, 1.0));
+        let frame = self.view_anim.frame(&vm.mdl);
+        sample(&vm.mdl, self.view_anim.seq, frame, 0.0, &mut self.poses);
+        build_matrices(&vm.mdl, &self.poses, root, &mut self.bones);
+        let light = Lighting { directional: 0.25, ..light_for(cam.origin) };
+        // The viewmodel keeps a fixed 90° FOV (as GoldSrc does) so a wide FOV doesn't stretch it.
+        let view_cam = Camera { fov_x: 90.0, ..*cam };
+        pass.push(vm.gpu, &view_cam.view_proj_near(aspect, 1.0), &light, &self.bones, true);
+    }
+}

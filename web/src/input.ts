@@ -1,0 +1,76 @@
+// Keyboard/mouse state folded into the per-frame numbers Engine.frame() takes.
+// Bits must match crates/client/src/player.rs `buttons`.
+export const Buttons = { FORWARD: 1, BACK: 2, LEFT: 4, RIGHT: 8, JUMP: 16, DUCK: 32, WALK: 64, ATTACK: 128, RELOAD: 256 } as const;
+
+/** GoldSrc `m_yaw`/`m_pitch`: degrees per mouse count at sensitivity 1. */
+const M_YAW = 0.022;
+
+export class Input {
+  private held = 0;
+  /** Keys pressed since the last frame, so a tap shorter than one frame still registers. */
+  private tapped = 0;
+  private dx = 0;
+  private dy = 0;
+  sensitivity = 3;
+  invertY = false;
+  /** KeyboardEvent.code -> button bit (see settings.ts). */
+  binds: Record<string, number> = {};
+
+  constructor(private canvas: HTMLCanvasElement) {
+    addEventListener("keydown", (e) => this.key(e, true));
+    addEventListener("keyup", (e) => this.key(e, false));
+    addEventListener("blur", () => (this.held = this.tapped = 0));
+    addEventListener("mousedown", (e) => e.button === 0 && this.set(Buttons.ATTACK, true));
+    addEventListener("mouseup", (e) => e.button === 0 && this.set(Buttons.ATTACK, false));
+    addEventListener("mousemove", (e) => {
+      if (document.pointerLockElement !== this.canvas) return;
+      this.dx += e.movementX;
+      this.dy += e.movementY;
+    });
+  }
+
+  get locked() {
+    return document.pointerLockElement === this.canvas;
+  }
+
+  /** Raw (unaccelerated) mouse input where the browser supports it. */
+  async lock() {
+    try {
+      await this.canvas.requestPointerLock({ unadjustedMovement: true });
+    } catch {
+      await this.canvas.requestPointerLock();
+    }
+  }
+
+  /** Buttons for this frame: held keys plus any tapped since the last call. */
+  takeButtons(): number {
+    const b = this.held | this.tapped;
+    this.tapped = 0;
+    return b;
+  }
+
+  /** Look deltas in degrees since the last call: [yaw, pitch]. */
+  takeLook(): [number, number] {
+    const s = this.sensitivity * M_YAW;
+    const r: [number, number] = [-this.dx * s, (this.invertY ? -this.dy : this.dy) * s];
+    this.dx = this.dy = 0;
+    return r;
+  }
+
+  private key(e: KeyboardEvent, down: boolean) {
+    const bit = this.binds[e.code];
+    if (bit === undefined || !this.locked) return;
+    e.preventDefault();
+    this.set(bit, down);
+  }
+
+  private set(bit: number, down: boolean) {
+    if (!this.locked) return;
+    if (down) {
+      this.held |= bit;
+      this.tapped |= bit;
+    } else {
+      this.held &= ~bit;
+    }
+  }
+}

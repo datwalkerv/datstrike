@@ -1,0 +1,10 @@
+[package]
+name = "bake"
+description = "Asset baking (map pak, common pak with the used models and sounds) and the inventory report"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+formats = { path = "../formats" }
+sim = { path = "../sim" }

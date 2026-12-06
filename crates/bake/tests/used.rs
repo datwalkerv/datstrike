@@ -1,0 +1,51 @@
+//! `used_files` against the real, gitignored assets: everything the game plays is found, and
+//! nothing it never uses is shipped.
+
+use formats::pak::Pak;
+use std::path::{Path, PathBuf};
+
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            walk(&p, out);
+        } else if p.extension().is_some_and(|e| e == "mdl" || e == "wav") {
+            out.push(p);
+        }
+    }
+}
+
+#[test]
+fn common_pak_has_exactly_what_the_game_uses() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    let mut paths = Vec::new();
+    walk(&root, &mut paths);
+    if paths.is_empty() {
+        eprintln!("SKIP: no assets under {}", root.display());
+        return;
+    }
+    let files: Vec<bake::SourceFile> = paths.iter().map(|p| (p.display().to_string(), std::fs::read(p).unwrap())).collect();
+    let defs = sim::weapons::WeaponDefs::from_json(include_str!("../../../data/weapons.json")).unwrap().weapons;
+    let used = bake::used_files(&files, &defs).unwrap();
+    let (raw, _) = bake::common::build(&used).unwrap();
+    let pak = Pak::parse(&raw).unwrap();
+    for d in &defs {
+        for m in [&d.view_model, &d.player_model] {
+            let mdl = formats::mdl::Mdl::parse(pak.get(&format!("mdl/{}", m.to_lowercase())).unwrap()).unwrap();
+            for s in mdl.sound_events() {
+                assert!(pak.get(&format!("snd/{}", s.to_lowercase())).is_some(), "{m} event sound {s}");
+            }
+        }
+        for s in d.sounds.fire.iter().chain(&d.sounds.empty) {
+            assert!(pak.get(&format!("snd/{s}")).is_some(), "{s}");
+        }
+    }
+    for n in ["snd/player/pl_step1.wav", "snd/player/die1.wav", "snd/player/headshot1.wav", "mdl/gign.mdl"] {
+        assert!(pak.get(n).is_some(), "{n}");
+    }
+    for n in ["mdl/w_c4.mdl", "mdl/v_c4.mdl", "snd/weapons/awp1.wav"] {
+        assert!(pak.get(n).is_none(), "{n} is unused");
+    }
+    eprintln!("common pak {} KiB, {} entries (of {} files)", raw.len() / 1024, pak.entries.len(), files.len());
+}

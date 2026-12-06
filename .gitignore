@@ -1,0 +1,19 @@
+# Proprietary game assets: never commit (deploys ship only the baked paks; see README "Deployment")
+/assets/
+*.pak
+*.bsp
+*.mdl
+*.wad
+*.wav
+*.nav
+*.tga
+
+/target/
+node_modules/
+dist/
+.DS_Store
+.env
+.vercel
+
+# generated wasm bindings
+/web/src/wasm/

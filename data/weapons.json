@@ -1,0 +1,199 @@
+{
+  "weapons": [
+    {
+      "id": "ak47",
+      "name": "AK-47",
+      "slot": 1,
+      "view_model": "v_ak47.mdl",
+      "player_model": "p_ak47.mdl",
+      "anim_ext": "ak47",
+      "view_left_handed": true,
+      "sequences": {
+        "idle": "idle1",
+        "draw": "draw",
+        "reload": "reload",
+        "shoot": ["shoot1", "shoot2", "shoot3"]
+      },
+      "sounds": {
+        "fire": ["weapons/ak47-1.wav", "weapons/ak47-2.wav"],
+        "empty": "weapons/dryfire_rifle.wav"
+      },
+      "combat": {
+        "damage": 36,
+        "range": 8192,
+        "range_modifier": 0.98,
+        "cycle_time": 0.0955,
+        "automatic": true,
+        "clip": 30,
+        "reserve": 90,
+        "reload_time": 2.45,
+        "deploy_time": 0.75,
+        "max_speed": 221,
+        "spread": {
+          "air": [0.04, 0.4],
+          "moving": [0.04, 0.07],
+          "ducked": [0, 0.0275],
+          "standing": [0, 0.0275],
+          "moving_speed": 140
+        },
+        "accuracy": {
+          "kind": "spray",
+          "divisor": 200,
+          "offset": 0.35,
+          "max": 1.25,
+          "start": 0.2
+        },
+        "recoil": {
+          "kind": "kick",
+          "moving": [1.5, 0.45, 0.225, 0.05, 6.5, 2.5, 7],
+          "air": [2, 1.0, 0.5, 0.35, 9, 6, 5],
+          "ducked": [0.9, 0.35, 0.15, 0.025, 5.5, 1.5, 9],
+          "standing": [1, 0.375, 0.175, 0.0375, 5.75, 1.75, 8]
+        }
+      }
+    },
+    {
+      "id": "m4a1",
+      "name": "M4A1",
+      "slot": 1,
+      "view_model": "v_m4a1.mdl",
+      "player_model": "p_m4a1.mdl",
+      "anim_ext": "rifle",
+      "view_left_handed": true,
+      "sequences": {
+        "idle": "idle_unsil",
+        "draw": "draw_unsil",
+        "reload": "reload_unsil",
+        "shoot": ["shoot1_unsil", "shoot2_unsil", "shoot3_unsil"]
+      },
+      "sounds": {
+        "fire": ["weapons/m4a1_unsil-1.wav", "weapons/m4a1_unsil-2.wav"],
+        "empty": "weapons/dryfire_rifle.wav"
+      },
+      "combat": {
+        "damage": 33,
+        "range": 8192,
+        "range_modifier": 0.97,
+        "cycle_time": 0.0875,
+        "automatic": true,
+        "clip": 30,
+        "reserve": 90,
+        "reload_time": 3.05,
+        "deploy_time": 0.75,
+        "max_speed": 230,
+        "spread": {
+          "air": [0.035, 0.4],
+          "moving": [0.035, 0.07],
+          "ducked": [0, 0.025],
+          "standing": [0, 0.025],
+          "moving_speed": 140
+        },
+        "accuracy": {
+          "kind": "spray",
+          "divisor": 220,
+          "offset": 0.3,
+          "max": 1.0,
+          "start": 0.2
+        },
+        "recoil": {
+          "kind": "kick",
+          "moving": [1.0, 0.45, 0.28, 0.045, 3.75, 3, 7],
+          "air": [1.2, 0.5, 0.23, 0.15, 5.5, 3.5, 6],
+          "ducked": [0.6, 0.3, 0.2, 0.0125, 3.25, 2, 7],
+          "standing": [0.65, 0.35, 0.25, 0.015, 3.5, 2.25, 7]
+        }
+      }
+    },
+    {
+      "id": "glock18",
+      "name": "Glock-18",
+      "slot": 2,
+      "view_model": "v_glock18.mdl",
+      "player_model": "p_glock18.mdl",
+      "anim_ext": "onehanded",
+      "view_left_handed": true,
+      "sequences": {
+        "idle": "idle1",
+        "draw": "draw",
+        "reload": "reload",
+        "shoot": ["shoot", "shoot2", "shoot3"]
+      },
+      "sounds": {
+        "fire": ["weapons/glock18-2.wav"],
+        "empty": "weapons/dryfire_pistol.wav"
+      },
+      "combat": {
+        "damage": 25,
+        "range": 8192,
+        "range_modifier": 0.75,
+        "cycle_time": 0.2,
+        "automatic": false,
+        "clip": 20,
+        "reserve": 120,
+        "reload_time": 2.2,
+        "deploy_time": 0.75,
+        "max_speed": 250,
+        "spread": {
+          "air": [0, 1.0],
+          "moving": [0, 0.165],
+          "ducked": [0, 0.075],
+          "standing": [0, 0.1],
+          "moving_speed": 0
+        },
+        "accuracy": {
+          "kind": "pistol",
+          "window": 0.325,
+          "penalty": 0.275,
+          "min": 0.6,
+          "max": 0.9
+        },
+        "recoil": {
+          "kind": "punch",
+          "pitch": 2
+        }
+      }
+    },
+    {
+      "id": "knife",
+      "name": "Knife",
+      "slot": 3,
+      "view_model": "v_knife.mdl",
+      "player_model": "p_knife.mdl",
+      "anim_ext": "knife",
+      "sequences": {
+        "idle": "idle",
+        "draw": "draw",
+        "reload": null,
+        "shoot": ["midslash1", "midslash2"]
+      },
+      "sounds": {
+        "fire": ["weapons/knife_slash1.wav", "weapons/knife_slash2.wav"],
+        "hit": ["weapons/knife_hit1.wav", "weapons/knife_hit2.wav", "weapons/knife_hit3.wav", "weapons/knife_hit4.wav"],
+        "hit_wall": ["weapons/knife_hitwall1.wav"]
+      },
+      "combat": {
+        "damage": 15,
+        "range": 48,
+        "range_modifier": 1,
+        "cycle_time": 0.4,
+        "automatic": true,
+        "clip": null,
+        "deploy_time": 0.75,
+        "max_speed": 250,
+        "spread": {
+          "air": [0, 0],
+          "moving": [0, 0],
+          "ducked": [0, 0],
+          "standing": [0, 0],
+          "moving_speed": 0
+        },
+        "accuracy": {
+          "kind": "none"
+        },
+        "recoil": {
+          "kind": "none"
+        }
+      }
+    }
+  ]
+}
