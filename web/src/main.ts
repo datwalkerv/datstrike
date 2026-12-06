@@ -21,6 +21,7 @@ const perfEl = $<HTMLDivElement>("perf");
 const hud = {
   root: $<HTMLDivElement>("hud"),
   crosshair: $<HTMLDivElement>("crosshair"),
+  fps: $<HTMLDivElement>("fps"),
   hit: $<HTMLDivElement>("hitmarker"),
   sprites: $<HTMLCanvasElement>("hud-sprites"),
   dead: $<HTMLDivElement>("dead"),
@@ -188,11 +189,14 @@ function showInvite(server: string, room: string) {
 }
 
 // ---- settings ----
-const form = $<HTMLFormElement>("settings");
+const forms = [$<HTMLFormElement>("settings"), $<HTMLFormElement>("xh-form")];
+const xhPreview = $<HTMLDivElement>("xh-preview");
 function applySettings() {
   input.sensitivity = settings.sensitivity;
   input.invertY = settings.invertY;
   input.binds = config.bindBits(settings.binds);
+  hud.fps.hidden = !settings.showFps;
+  styleCrosshair(xhPreview, settings.xhGap * devicePixelRatio, devicePixelRatio);
   if (game) {
     game.engine.set_fov(settings.fov);
     game.engine.set_volume(settings.volume);
@@ -200,7 +204,7 @@ function applySettings() {
   }
 }
 function fillSettings() {
-  for (const el of form.elements as unknown as Iterable<HTMLInputElement>) {
+  for (const el of forms.flatMap((f) => [...f.elements]) as HTMLInputElement[]) {
     const v = settings[el.name as keyof config.Settings];
     if (el.type === "checkbox") el.checked = v as boolean;
     else if (el.name) el.value = String(v);
@@ -209,7 +213,7 @@ function fillSettings() {
   }
   drawBinds();
 }
-form.oninput = (e) => {
+const onSettingsInput = (e: Event) => {
   const el = e.target as HTMLInputElement;
   const s = settings as unknown as Record<string, unknown>;
   if (el.type === "checkbox") s[el.name] = el.checked;
@@ -225,6 +229,7 @@ form.oninput = (e) => {
   settings = config.load(); // re-validated
   applySettings();
 };
+for (const f of forms) f.oninput = onSettingsInput;
 
 const ACTION_LABELS: Record<config.Action, string> = {
   FORWARD: "Forward", BACK: "Back", LEFT: "Strafe left", RIGHT: "Strafe right",
@@ -367,6 +372,23 @@ function setText(el: HTMLElement, text: string) {
   if (el.textContent !== text) el.textContent = text;
 }
 
+/** Style a crosshair (`.xh`) from the settings, `gap` in device px; every size snaps to whole device pixels. */
+function styleCrosshair(el: HTMLElement, gap: number, dpr: number) {
+  const t = Math.max(1, Math.round(settings.xhThick * dpr));
+  const g = Math.round(gap);
+  const px = (v: number) => `${v / dpr}px`;
+  const vars: [string, string][] = [
+    ["--t", px(t)], ["--o", px(Math.floor(t / 2))], ["--len", px(Math.max(1, Math.round(settings.xhSize * dpr)))],
+    ["--gap", px(g)], ["--gap2", px(g + (t % 2))], ["--color", settings.xhColor],
+  ];
+  for (const [k, v] of vars) if (el.style.getPropertyValue(k) !== v) el.style.setProperty(k, v);
+  el.classList.toggle("dot", settings.xhDot);
+}
+
+// Smoothed crosshair gap (device px): opens fast on a shot, settles back slowly, like CS 1.6.
+let xhGap = 0;
+let xhLast = 0;
+
 /** Update the HUD from `Engine::hud()`: see crates/client/src/web/mod.rs for the layout. */
 function drawHud(view: Hud, h: Float32Array | number[], weapon: string, now: number) {
   const [health, alive, clip, reserve, , gapPx, , , hit, respawnIn] = h;
@@ -374,9 +396,12 @@ function drawHud(view: Hud, h: Float32Array | number[], weapon: string, now: num
   hud.dead.hidden = alive > 0;
   if (!alive) setText(hud.dead, `You died · respawning in ${Math.ceil(respawnIn)}`);
   hud.crosshair.hidden = !alive;
-  // Gap in CSS px: engine gives canvas px; keep a minimum so the centre stays readable.
-  const gap = `${Math.max(3, gapPx / (canvas.width / canvas.clientWidth)).toFixed(1)}px`;
-  if (hud.crosshair.style.getPropertyValue("--gap") !== gap) hud.crosshair.style.setProperty("--gap", gap);
+  const dpr = canvas.width / canvas.clientWidth;
+  const target = Math.max(settings.xhGap * dpr, settings.xhDynamic ? gapPx : 0);
+  const dt = Math.min(0.1, (now - xhLast) / 1000);
+  xhLast = now;
+  xhGap += (target - xhGap) * (1 - Math.exp(-dt / (target > xhGap ? 0.03 : 0.15)));
+  styleCrosshair(hud.crosshair, xhGap, dpr);
   hud.hit.style.opacity = String(hit);
 }
 
@@ -464,7 +489,7 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
     if (e.code === "KeyV" && input.locked) engine.set_noclip(!engine.noclip());
     const slot = /^Digit([1-9])$/.exec(e.code);
     if (slot && input.locked) engine.select_weapon(Number(slot[1]) - 1);
-    if (e.code === "Backquote") perfEl.hidden = !perfEl.hidden;
+    if (e.code === "Backquote") hud.fps.style.visibility = (perfEl.hidden = !perfEl.hidden) ? "" : "hidden";
     if (e.code === "Tab" && input.locked) {
       e.preventDefault();
       if (!e.repeat) drawScoreboard(engine.scores_json());
@@ -497,6 +522,7 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
     if (now >= nextOverlay) {
       nextOverlay = now + 250;
       const s = perf.summary();
+      setText(hud.fps, `${s.fps.toFixed(0)} fps`);
       const st = engine.stats();
       const heap = jsHeapMB();
       if (!hud.scoreboard.hidden) drawScoreboard(engine.scores_json());

@@ -1,10 +1,11 @@
-//! Third-person player animation, CS style: a gait sequence (idle/walk/run/crouch) drives the
-//! legs, an upper-body sequence (`ref_aim_<weapon>` etc.) drives everything from the spine up,
-//! with the aim pitch selecting between the sequence's blends.
+//! Third-person player animation, CS style: a gait sequence (idle/walk/run/crouch/jump) drives the
+//! legs, facing the direction of movement (`gait_yaw`); an upper-body sequence (`ref_aim_<weapon>`,
+//! `ref_shoot_*`, `ref_reload_*`, `crouch_*`) drives `Bip01 Spine` and everything below it, with
+//! the aim pitch selecting between the sequence's blends and the spine twisted back toward the view.
 
-use crate::anim::{build_matrices, find_sequence, frame_at, sample, spine_bone, BonePose, MAX_BONES};
+use crate::anim::{build_matrices, find_sequence, frame_at, lerp_pose, sample, sequence_duration, spine_bone, upper_body, BonePose, MAX_BONES};
 use formats::mdl::Mdl;
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Quat, Vec3};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Body {
@@ -13,18 +14,58 @@ pub enum Body {
     Dead(usize),
 }
 
-/// Animation clock of one player. Small and `Copy`, so the server can keep a per-tick history
+/// What the upper body plays: the aim loop, or a one-shot that returns to it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Upper {
+    Aim,
+    Shoot,
+    Reload,
+}
+
+/// Gait crossfade length (seconds) when the leg sequence changes.
+const GAIT_FADE: f32 = 0.15;
+/// Legs turn toward the movement direction at this rate (degrees per second).
+const GAIT_TURN: f32 = 720.0;
+/// Legs run backwards (facing away from the movement) past this angle from the view, and turn
+/// forwards again below `BACK_EXIT` (hysteresis, so strafing doesn't flicker).
+const BACK_ENTER: f32 = 100.0;
+const BACK_EXIT: f32 = 80.0;
+
+/// Animation state of one player. Small and `Copy`, so the server can keep a per-tick history
 /// of it for lag compensation and re-pose any past tick exactly.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayerAnim {
     pub gait_time: f32,
     pub upper_time: f32,
     pub body: Body,
+    pub upper: Upper,
+    /// Gait sequence chosen by the last `advance` (None: not advanced yet, pick from the input).
+    pub gait: Option<u16>,
+    /// Leg facing, degrees (None: not advanced yet, face the view); `backward`: the gait plays in reverse.
+    pub gait_yaw: Option<f32>,
+    pub backward: bool,
+    /// Previous gait sequence, its clock, and the remaining crossfade weight (1 -> 0).
+    pub prev_gait: u16,
+    pub prev_time: f32,
+    pub fade: f32,
+    was_reloading: bool,
 }
 
 impl Default for PlayerAnim {
     fn default() -> Self {
-        PlayerAnim { gait_time: 0.0, upper_time: 0.0, body: Body::Alive }
+        PlayerAnim {
+            gait_time: 0.0,
+            upper_time: 0.0,
+            body: Body::Alive,
+            upper: Upper::Aim,
+            gait: None,
+            gait_yaw: None,
+            backward: false,
+            prev_gait: 0,
+            prev_time: 0.0,
+            fade: 0.0,
+            was_reloading: false,
+        }
     }
 }
 
@@ -32,14 +73,16 @@ impl Default for PlayerAnim {
 pub struct AnimScratch {
     gait: Vec<BonePose>,
     upper: Vec<BonePose>,
+    mask: Vec<bool>,
 }
 
 impl Default for AnimScratch {
     fn default() -> Self {
-        AnimScratch { gait: vec![BonePose::default(); MAX_BONES], upper: vec![BonePose::default(); MAX_BONES] }
+        AnimScratch { gait: vec![BonePose::default(); MAX_BONES], upper: vec![BonePose::default(); MAX_BONES], mask: Vec::new() }
     }
 }
 
+/// `on_ground` and `reloading` are read by `advance` only; `pose` uses the state it left.
 #[derive(Clone, Copy, Debug)]
 pub struct AnimInput<'a> {
     pub origin: Vec3,
@@ -47,6 +90,8 @@ pub struct AnimInput<'a> {
     pub pitch: f32,
     pub velocity: Vec3,
     pub ducked: bool,
+    pub on_ground: bool,
+    pub reloading: bool,
     pub anim_ext: &'a str,
 }
 
@@ -66,6 +111,7 @@ pub fn death_sequence(hit_group: i32, ducked: bool, variant: u32) -> u8 {
 fn gait_sequence(mdl: &Mdl, input: &AnimInput) -> usize {
     let speed = input.velocity.truncate().length();
     let name = match (input.ducked, speed) {
+        (false, _) if !input.on_ground => "jump",
         (true, s) if s > 5.0 => "crouchrun",
         (true, _) => "crouch_idle",
         (false, s) if s > 135.0 => "run",
@@ -73,6 +119,11 @@ fn gait_sequence(mdl: &Mdl, input: &AnimInput) -> usize {
         _ => "idle1",
     };
     find_sequence(mdl, name).unwrap_or(0)
+}
+
+/// `a - b` wrapped to -180..180 degrees.
+fn angle_diff(a: f32, b: f32) -> f32 {
+    (a - b + 540.0).rem_euclid(360.0) - 180.0
 }
 
 impl PlayerAnim {
@@ -83,41 +134,123 @@ impl PlayerAnim {
         }
     }
 
+    /// Play the weapon's shoot animation on the upper body.
+    pub fn fire(&mut self) {
+        self.upper = Upper::Shoot;
+        self.upper_time = 0.0;
+    }
+
     /// Advance the clocks by `dt`.
     pub fn advance(&mut self, mdl: &Mdl, input: &AnimInput, dt: f32) {
+        let dt = dt.max(0.0); // the browser's first frame can report a negative interval
         self.upper_time += dt;
         if let Body::Dead(_) = self.body {
             return;
         }
-        // Play the gait at the rate that matches ground speed, so feet don't skate.
+        if input.reloading && !self.was_reloading {
+            self.upper = Upper::Reload;
+            self.upper_time = 0.0;
+        }
+        self.was_reloading = input.reloading;
+        if self.upper != Upper::Aim && self.upper_time > sequence_duration(mdl, self.upper_seq(mdl, input)) {
+            self.upper = Upper::Aim;
+        }
+
+        // Legs face the movement (or away from it when moving backwards), else the view.
         let speed = input.velocity.truncate().length();
-        let g = &mdl.sequences[gait_sequence(mdl, input)];
+        let target = if speed > 5.0 {
+            let move_yaw = input.velocity.y.atan2(input.velocity.x).to_degrees();
+            let off = angle_diff(move_yaw, input.yaw).abs();
+            self.backward = if self.backward { off > BACK_EXIT } else { off > BACK_ENTER };
+            if self.backward { move_yaw + 180.0 } else { move_yaw }
+        } else {
+            self.backward = false;
+            input.yaw
+        };
+        let cur = self.gait_yaw.unwrap_or(input.yaw);
+        let d = angle_diff(target, cur);
+        self.gait_yaw = Some((cur + d.clamp(-GAIT_TURN * dt, GAIT_TURN * dt)).rem_euclid(360.0));
+
+        let seq = gait_sequence(mdl, input);
+        if let Some(old) = self.gait.filter(|&g| g as usize != seq) {
+            (self.prev_gait, self.prev_time, self.fade) = (old, self.gait_time, 1.0);
+            if !mdl.sequences[seq].looping() {
+                self.gait_time = 0.0; // one-shots (jump) start from their first frame
+            }
+        }
+        self.gait = Some(seq as u16);
+        self.fade = (self.fade - dt / GAIT_FADE).max(0.0);
+
+        // Play the gait at the rate that matches ground speed, so feet don't skate.
+        let g = &mdl.sequences[seq];
         let cycle_dist = Vec3::from(g.linear_movement).length();
         let rate = if cycle_dist > 1.0 && speed > 5.0 { speed / (cycle_dist / (g.num_frames as f32 / g.fps)) } else { 1.0 };
-        self.gait_time += dt * rate;
+        self.gait_time += dt * if self.backward { -rate } else { rate };
     }
 
-    /// Model-space bone matrices for the current clocks.
+    fn upper_seq(&self, mdl: &Mdl, input: &AnimInput) -> usize {
+        let stance = if input.ducked { "crouch" } else { "ref" };
+        let ext = input.anim_ext;
+        let aim = || find_sequence(mdl, &format!("{stance}_aim_{ext}"));
+        let one_shot = match self.upper {
+            Upper::Aim => None,
+            Upper::Shoot => find_sequence(mdl, &format!("{stance}_shoot_{ext}")),
+            Upper::Reload => find_sequence(mdl, &format!("{stance}_reload_{ext}")),
+        };
+        one_shot.or_else(aim).unwrap_or_else(|| gait_sequence(mdl, input))
+    }
+
+    /// Model-space bone matrices for the current state.
     pub fn pose(&self, mdl: &Mdl, input: &AnimInput, scratch: &mut AnimScratch, out: &mut Vec<Mat4>) {
-        let root = Mat4::from_translation(input.origin) * Mat4::from_rotation_z(input.yaw.to_radians());
         if let Body::Dead(seq) = self.body {
+            let root = Mat4::from_translation(input.origin) * Mat4::from_rotation_z(input.yaw.to_radians());
             sample(mdl, seq, frame_at(mdl, seq, self.upper_time), 0.0, &mut scratch.upper);
             build_matrices(mdl, &scratch.upper, root, out);
             return;
         }
-        let gait = gait_sequence(mdl, input);
-        let prefix = if input.ducked { "crouch_aim_" } else { "ref_aim_" };
-        let upper = find_sequence(mdl, &format!("{prefix}{}", input.anim_ext)).unwrap_or(gait);
+        let gait = self.gait.map_or_else(|| gait_sequence(mdl, input), |g| g as usize);
+        let upper = self.upper_seq(mdl, input);
         let u = &mdl.sequences[upper];
-        // Blends span blend_start..blend_end degrees of pitch (looking up is negative pitch).
+        // Blends span blend_start..blend_end degrees of view pitch (-90 looking up .. 90 looking down).
         let (b0, b1) = (u.blend_start[0], u.blend_end[0]);
-        let blend = if (b1 - b0).abs() > 1e-3 { ((-input.pitch - b0) / (b1 - b0)).clamp(0.0, 1.0) } else { 0.0 };
+        let blend = if (b1 - b0).abs() > 1e-3 { ((input.pitch - b0) / (b1 - b0)).clamp(0.0, 1.0) } else { 0.0 };
 
         sample(mdl, gait, frame_at(mdl, gait, self.gait_time), 0.0, &mut scratch.gait);
+        if self.fade > 0.0 {
+            let prev = self.prev_gait as usize;
+            sample(mdl, prev, frame_at(mdl, prev, self.prev_time), 0.0, &mut scratch.upper);
+            for (g, p) in scratch.gait.iter_mut().zip(&scratch.upper).take(mdl.bones.len()) {
+                *g = lerp_pose(*g, *p, self.fade);
+            }
+        }
         sample(mdl, upper, frame_at(mdl, upper, self.upper_time), blend, &mut scratch.upper);
-        let split = spine_bone(mdl).unwrap_or(0).min(mdl.bones.len());
-        scratch.upper[..split].copy_from_slice(&scratch.gait[..split]);
-        build_matrices(mdl, &scratch.upper, root, out);
+        let spine = spine_bone(mdl);
+        if let Some(sp) = spine {
+            upper_body(mdl, sp, &mut scratch.mask);
+            for (i, &up) in scratch.mask.iter().enumerate() {
+                if !up {
+                    scratch.upper[i] = scratch.gait[i];
+                }
+            }
+        }
+
+        // The model faces the legs; the spine chain (4 joints) twists the torso back to the view.
+        let gait_yaw = self.gait_yaw.unwrap_or(input.yaw);
+        let twist = angle_diff(input.yaw, gait_yaw).to_radians() / 4.0;
+        let root = Mat4::from_translation(input.origin) * Mat4::from_rotation_z(gait_yaw.to_radians());
+        out.clear();
+        for (i, b) in mdl.bones.iter().enumerate() {
+            let p = &scratch.upper[i];
+            let mut m = Mat4::from_rotation_translation(p.rot, p.pos);
+            m = if b.parent < 0 { root * m } else { out[b.parent as usize] * m };
+            // Bip01 Spine..Spine3 are consecutive in the CS skeleton.
+            if spine.is_some_and(|sp| i >= sp && i < sp + 4) && twist != 0.0 {
+                // Rotate about the world vertical through this joint.
+                let (_, rot, _) = m.to_scale_rotation_translation();
+                m *= Mat4::from_quat(Quat::from_axis_angle(rot.inverse() * Vec3::Z, twist));
+            }
+            out.push(m);
+        }
     }
 
     /// `advance` then `pose`.
@@ -170,7 +303,7 @@ mod tests {
         assert!(merge.map.iter().flatten().count() >= 3, "p_ak47 shares skeleton bones with the player");
         let mut anim = PlayerAnim::default();
         let (mut scratch, mut bones) = (AnimScratch::default(), Vec::new());
-        let input = AnimInput { origin: Vec3::ZERO, yaw: 0.0, pitch: 0.0, velocity: Vec3::new(250.0, 0.0, 0.0), ducked: false, anim_ext: "ak47" };
+        let input = AnimInput { origin: Vec3::ZERO, yaw: 0.0, pitch: 0.0, velocity: Vec3::new(250.0, 0.0, 0.0), ducked: false, on_ground: true, reloading: false, anim_ext: "ak47" };
         for _ in 0..30 {
             anim.update(&pl, &input, 1.0 / 30.0, &mut scratch, &mut bones);
         }
@@ -181,6 +314,70 @@ mod tests {
         assert_eq!(wb.len(), w.bones.len());
     }
 
+    fn input(velocity: Vec3) -> AnimInput<'static> {
+        AnimInput { origin: Vec3::ZERO, yaw: 0.0, pitch: 0.0, velocity, ducked: false, on_ground: true, reloading: false, anim_ext: "ak47" }
+    }
+
+    #[test]
+    fn legs_follow_movement_and_run_backwards() {
+        let Some(pl) = load("models/players/terror/terror.mdl") else { return };
+        let mut a = PlayerAnim::default();
+        // Strafing right (-Y) while looking along +X: legs turn to face the movement.
+        for _ in 0..64 {
+            a.advance(&pl, &input(Vec3::new(0.0, -250.0, 0.0)), 1.0 / 64.0);
+        }
+        assert!((angle_diff(a.gait_yaw.unwrap(), -90.0)).abs() < 1.0, "{:?}", a.gait_yaw);
+        assert!(!a.backward);
+        // Walking backwards: legs face the view and the gait clock runs in reverse.
+        let mut a = PlayerAnim::default();
+        let t0 = a.gait_time;
+        for _ in 0..64 {
+            a.advance(&pl, &input(Vec3::new(-200.0, 0.0, 0.0)), 1.0 / 64.0);
+        }
+        assert!(a.backward && a.gait_time < t0);
+        assert!(angle_diff(a.gait_yaw.unwrap(), 0.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn shoot_and_reload_return_to_aim_and_jump_in_air() {
+        let Some(pl) = load("models/players/terror/terror.mdl") else { return };
+        let mut a = PlayerAnim::default();
+        a.fire();
+        a.advance(&pl, &input(Vec3::ZERO), 0.05);
+        assert_eq!(a.upper, Upper::Shoot);
+        a.advance(&pl, &input(Vec3::ZERO), 0.5);
+        assert_eq!(a.upper, Upper::Aim);
+        let reload = AnimInput { reloading: true, ..input(Vec3::ZERO) };
+        a.advance(&pl, &reload, 0.01);
+        assert_eq!(a.upper, Upper::Reload);
+        let air = AnimInput { on_ground: false, ..input(Vec3::ZERO) };
+        a.advance(&pl, &air, 0.01);
+        assert_eq!(a.gait, find_sequence(&pl, "jump").map(|s| s as u16));
+        assert!(a.fade > 0.0, "crossfades from idle");
+    }
+
+    #[test]
+    fn legs_play_the_gait_and_pitch_moves_the_head() {
+        let Some(pl) = load("models/players/terror/terror.mdl") else { return };
+        let (mut scratch, mut bones) = (AnimScratch::default(), Vec::new());
+        let thigh = pl.bones.iter().position(|b| b.name == "Bip01 L Calf").unwrap();
+        let head = pl.bones.iter().position(|b| b.name == "Bip01 Head").unwrap();
+        let mut pose = |vel: Vec3, pitch: f32, t: f32| {
+            let mut a = PlayerAnim::default();
+            a.advance(&pl, &AnimInput { pitch, ..input(vel) }, t);
+            a.pose(&pl, &AnimInput { pitch, ..input(vel) }, &mut scratch, &mut bones);
+            (bones[thigh].w_axis.truncate(), bones[head].w_axis.truncate())
+        };
+        let (idle_calf, _) = pose(Vec3::ZERO, 0.0, 0.2);
+        let (run_calf, _) = pose(Vec3::new(250.0, 0.0, 0.0), 0.0, 0.2);
+        assert!(idle_calf.distance(run_calf) > 2.0, "legs animate with the gait: {idle_calf} vs {run_calf}");
+        let (_, up) = pose(Vec3::ZERO, -60.0, 0.1);
+        let (_, down) = pose(Vec3::ZERO, 60.0, 0.1);
+        let (_, level) = pose(Vec3::ZERO, 0.0, 0.1);
+        // Looking up leans the head back (-X), looking down forward (+X), level stays between.
+        assert!(up.x < level.x && level.x < down.x, "up {up} level {level} down {down}");
+    }
+
     #[test]
     fn bullets_hit_posed_hitboxes_head_to_legs() {
         use crate::combat::{group, hitscan, Target};
@@ -189,15 +386,17 @@ mod tests {
             return;
         };
         let (anim, mut scratch, mut bones) = (PlayerAnim::default(), AnimScratch::default(), Vec::new());
-        let input = AnimInput { origin: Vec3::ZERO, yaw: 0.0, pitch: 0.0, velocity: Vec3::ZERO, ducked: false, anim_ext: "ak47" };
+        let input = AnimInput { origin: Vec3::ZERO, yaw: 0.0, pitch: 0.0, velocity: Vec3::ZERO, ducked: false, on_ground: true, reloading: false, anim_ext: "ak47" };
         anim.pose(&pl, &input, &mut scratch, &mut bones);
         let world = crate::boxworld::BoxWorld::default();
-        // Horizontal shots from 300 units away, sweeping the 72-unit hull bottom to top.
+        // Horizontal shots from 300 units away, sweeping the 72-unit hull bottom to top, in the
+        // vertical plane of the head (the rifle aim pose leans it sideways onto the stock).
+        let y = bones[pl.bones.iter().position(|b| b.name == "Bip01 Head").unwrap()].w_axis.y;
         let hits: Vec<(i32, i32)> = (-36..=40)
             .step_by(2)
             .filter_map(|z| {
                 let t = Target { id: 0, hitboxes: &pl.hitboxes, bones: &bones };
-                let h = hitscan(&world, [t], Vec3::new(-300.0, 0.0, z as f32), Vec3::X, 8192.0);
+                let h = hitscan(&world, [t], Vec3::new(-300.0, y, z as f32), Vec3::X, 8192.0);
                 h.target.map(|(_, g)| (z, g))
             })
             .collect();
@@ -208,3 +407,4 @@ mod tests {
         assert!(hits.iter().any(|h| h.1 == 2 || h.1 == group::STOMACH), "torso: {hits:?}");
     }
 }
+

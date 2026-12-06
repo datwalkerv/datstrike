@@ -13,6 +13,14 @@ export interface Settings {
   volume: number;
   brightness: number;
   renderer: "auto" | "webgl2";
+  showFps: boolean;
+  /** Crosshair: colour (#rrggbb), arm length, thickness, minimum gap (CSS px), widen with spread, centre dot. */
+  xhColor: string;
+  xhSize: number;
+  xhThick: number;
+  xhGap: number;
+  xhDynamic: boolean;
+  xhDot: boolean;
   /** KeyboardEvent.code -> action. Attack stays on the left mouse button. */
   binds: Record<string, Action>;
 }
@@ -33,6 +41,13 @@ export const defaults = (): Settings => ({
   // GoldSrc-style overbright (the engine's default).
   brightness: 2,
   renderer: "auto",
+  showFps: true,
+  xhColor: "#32fa32",
+  xhSize: 7,
+  xhThick: 1,
+  xhGap: 4,
+  xhDynamic: true,
+  xhDot: false,
   binds: { ...DEFAULT_BINDS },
 });
 
@@ -49,14 +64,22 @@ export function load(): Settings {
   }
   const binds: Record<string, Action> = {};
   for (const [code, a] of Object.entries(s.binds ?? {})) if (ACTIONS.includes(a)) binds[code] = a;
+  const bool = (v: unknown, d: boolean) => (typeof v === "boolean" ? v : d);
   return {
     name: typeof s.name === "string" && s.name.trim() ? s.name.slice(0, 24) : d.name,
     sensitivity: clamp(s.sensitivity, 0.1, 20, d.sensitivity),
-    invertY: typeof s.invertY === "boolean" ? s.invertY : d.invertY,
+    invertY: bool(s.invertY, d.invertY),
     fov: clamp(s.fov, 70, 110, d.fov),
     volume: clamp(s.volume, 0, 1, d.volume),
     brightness: clamp(s.brightness, 1, 3, d.brightness),
     renderer: s.renderer === "webgl2" ? "webgl2" : "auto",
+    showFps: bool(s.showFps, d.showFps),
+    xhColor: typeof s.xhColor === "string" && /^#[0-9a-f]{6}$/i.test(s.xhColor) ? s.xhColor : d.xhColor,
+    xhSize: clamp(s.xhSize, 1, 30, d.xhSize),
+    xhThick: clamp(s.xhThick, 1, 6, d.xhThick),
+    xhGap: clamp(s.xhGap, 0, 20, d.xhGap),
+    xhDynamic: bool(s.xhDynamic, d.xhDynamic),
+    xhDot: bool(s.xhDot, d.xhDot),
     binds: Object.keys(binds).length ? binds : d.binds,
   };
 }

@@ -225,6 +225,8 @@ impl Game {
             pitch: a.pitch + (b.pitch - a.pitch) * f,
             velocity: a.velocity.lerp(b.velocity, f),
             ducked: near.ducked,
+            on_ground: true, // advance-only
+            reloading: false,
             anim_ext: &self.a.defs[near.weapon].anim_ext,
         };
         near.anim.pose(&self.a.models[p.model as usize], &input, scratch, out);
@@ -338,6 +340,9 @@ impl Game {
         }
         let team = self.players[&id].team;
         for (weapon, origin, dir, alt, view_tick) in shots {
+            if let Some(p) = self.players.get_mut(&id) {
+                p.anim.fire();
+            }
             self.events.push(GameEvent::Shot { player: id, weapon: weapon as u8, alt });
             self.shoot(id, team, weapon, alt, origin, dir, view_tick);
         }
@@ -378,7 +383,17 @@ impl Game {
         for p in self.players.values_mut() {
             let s = &p.actor.state;
             let weapon = p.actor.loadout.current.min(self.a.defs.len() - 1);
-            let input = AnimInput { origin: s.origin, yaw: p.last_cmd.yaw, pitch: p.last_cmd.pitch, velocity: s.velocity, ducked: s.ducked, anim_ext: &self.a.defs[weapon].anim_ext };
+            let reloading = p.actor.loadout.weapons.get(weapon).is_some_and(|w| w.reloading());
+            let input = AnimInput {
+                origin: s.origin,
+                yaw: p.last_cmd.yaw,
+                pitch: p.last_cmd.pitch,
+                velocity: s.velocity,
+                ducked: s.ducked,
+                on_ground: s.on_ground,
+                reloading,
+                anim_ext: &self.a.defs[weapon].anim_ext,
+            };
             p.anim.advance(&self.a.models[p.model as usize], &input, TICK_DT);
             p.history.push_back(History { tick, origin: s.origin, velocity: s.velocity, yaw: input.yaw, pitch: input.pitch, ducked: s.ducked, alive: p.actor.alive, weapon, anim: p.anim });
             while p.history.len() > (MAX_UNLAG + 2) as usize {
@@ -401,6 +416,8 @@ impl Game {
                     pitch: p.last_cmd.pitch,
                     ducked: p.actor.state.ducked,
                     alive: p.actor.alive,
+                    on_ground: p.actor.state.on_ground,
+                    reloading: p.actor.loadout.weapons.get(p.actor.loadout.current).is_some_and(|w| w.reloading()),
                     weapon: p.actor.loadout.current as u8,
                     death_seq: p.death_seq,
                 })
@@ -493,10 +510,10 @@ pub(crate) mod tests {
         assert_eq!(g.players[&c].name, "player");
     }
 
-    /// T at x=0 looks east (yaw 0) at the CT 500 units away.
+    /// T at x=0 looks east (yaw 0) at the CT 500 units away, aiming at the chest (eye level is the neck).
     fn aim_east(id: u8, _seq: u32, shooter: u8, fire: bool) -> PlayerCmd {
         let attack = if id == shooter && fire { buttons::ATTACK } else { 0 };
-        PlayerCmd { yaw: if id == shooter { 0.0 } else { 180.0 }, pitch: 0.0, buttons: attack, weapon: 0, ..Default::default() }
+        PlayerCmd { yaw: if id == shooter { 0.0 } else { 180.0 }, pitch: if id == shooter { 1.5 } else { 0.0 }, buttons: attack, weapon: 0, ..Default::default() }
     }
 
     #[test]

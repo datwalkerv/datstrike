@@ -10,7 +10,8 @@
     <canvas id="game" aria-label="datstrike game view"></canvas>
     <div id="perf" aria-live="off" hidden></div>
     <div id="hud" hidden>
-      <div id="crosshair" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+      <div id="crosshair" class="xh" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+      <div id="fps" aria-hidden="true" hidden></div>
       <div id="hitmarker" aria-hidden="true"></div>
       <canvas id="hud-sprites" aria-hidden="true"></canvas>
       <div id="dead" role="status" hidden></div>
@@ -65,7 +66,20 @@
           <label>Renderer
             <select name="renderer"><option value="auto">WebGPU (WebGL2 fallback)</option><option value="webgl2">WebGL2</option></select>
           </label>
+          <label>Show FPS <input name="showFps" type="checkbox" /></label>
         </form>
+        <h3>Crosshair</h3>
+        <div class="xh-settings">
+          <form id="xh-form" class="grid">
+            <label>Colour <input name="xhColor" type="color" /></label>
+            <label>Size <input name="xhSize" type="range" min="1" max="30" step="1" /><output></output></label>
+            <label>Thickness <input name="xhThick" type="range" min="1" max="6" step="1" /><output></output></label>
+            <label>Gap <input name="xhGap" type="range" min="0" max="20" step="1" /><output></output></label>
+            <label>Widen when inaccurate <input name="xhDynamic" type="checkbox" /></label>
+            <label>Centre dot <input name="xhDot" type="checkbox" /></label>
+          </form>
+          <div class="xh-preview" aria-hidden="true"><div id="xh-preview" class="xh"><i></i><i></i><i></i><i></i><i></i></div></div>
+        </div>
         <p class="hint" id="renderer-note" hidden>The renderer changes after reloading the page.</p>
         <h3>Keys</h3>
         <table id="binds" aria-label="Key bindings"><tbody></tbody></table>

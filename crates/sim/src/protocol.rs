@@ -8,7 +8,7 @@ use crate::pmove::PlayerState;
 use formats::reader::Reader;
 use glam::{Vec2, Vec3};
 
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 /// Largest message a client may send (the server drops the connection above this).
 pub const MAX_CLIENT_MESSAGE: usize = 4096;
 pub const MAX_NAME: usize = 24;
@@ -52,6 +52,8 @@ pub struct PlayerSnap {
     pub pitch: f32,
     pub ducked: bool,
     pub alive: bool,
+    pub on_ground: bool,
+    pub reloading: bool,
     pub weapon: u8,
     /// Index into `playeranim::DEATH_SEQUENCES` (meaningful when dead).
     pub death_seq: u8,
@@ -392,7 +394,7 @@ impl ServerMsg {
                     w.vec3(p.velocity);
                     w.f32(p.yaw);
                     w.f32(p.pitch);
-                    w.u8(p.ducked as u8 | (p.alive as u8) << 1);
+                    w.u8(p.ducked as u8 | (p.alive as u8) << 1 | (p.on_ground as u8) << 2 | (p.reloading as u8) << 3);
                     w.u8(p.weapon);
                     w.u8(p.death_seq);
                 }
@@ -458,7 +460,7 @@ impl ServerMsg {
                     let (origin, velocity) = (r.vec3()?, r.vec3()?);
                     let (yaw, pitch) = (r.f32()?, r.f32()?);
                     let flags = r.u8()?;
-                    players.push(PlayerSnap { id, team, model, origin, velocity, yaw, pitch, ducked: flags & 1 != 0, alive: flags & 2 != 0, weapon: r.u8()?, death_seq: r.u8()? });
+                    players.push(PlayerSnap { id, team, model, origin, velocity, yaw, pitch, ducked: flags & 1 != 0, alive: flags & 2 != 0, on_ground: flags & 4 != 0, reloading: flags & 8 != 0, weapon: r.u8()?, death_seq: r.u8()? });
                 }
                 let n = r.u8()? as usize;
                 let mut events = Vec::with_capacity(n);
@@ -522,7 +524,7 @@ mod tests {
             tick: 4000,
             ack_seq: 3990,
             you: Some(actor()),
-            players: vec![PlayerSnap { id: 3, team: team::CT, model: 2, origin: Vec3::new(1.0, 2.0, 3.0), velocity: Vec3::X * 250.0, yaw: 90.0, pitch: -10.0, ducked: true, alive: false, weapon: 1, death_seq: 4 }],
+            players: vec![PlayerSnap { id: 3, team: team::CT, model: 2, origin: Vec3::new(1.0, 2.0, 3.0), velocity: Vec3::X * 250.0, yaw: 90.0, pitch: -10.0, ducked: true, alive: false, on_ground: false, reloading: true, weapon: 1, death_seq: 4 }],
             events: vec![
                 GameEvent::Shot { player: 3, weapon: 0, alt: true },
                 GameEvent::Hit { attacker: 3, victim: 1, group: 1, damage: 143.5 },
@@ -584,7 +586,7 @@ mod tests {
 
     #[test]
     fn ten_player_snapshot_size() {
-        let p = PlayerSnap { id: 0, team: 0, model: 0, origin: Vec3::ZERO, velocity: Vec3::ZERO, yaw: 0.0, pitch: 0.0, ducked: false, alive: true, weapon: 0, death_seq: 0 };
+        let p = PlayerSnap { id: 0, team: 0, model: 0, origin: Vec3::ZERO, velocity: Vec3::ZERO, yaw: 0.0, pitch: 0.0, ducked: false, alive: true, on_ground: true, reloading: false, weapon: 0, death_seq: 0 };
         let s = ServerMsg::Snapshot(Snapshot { tick: 1, ack_seq: 1, you: Some(actor()), players: vec![p; 9], events: vec![GameEvent::Shot { player: 1, weapon: 0, alt: false }; 4] });
         let n = s.encode().len();
         println!("10-player snapshot: {n} bytes, {:.1} KB/s per client at 32 Hz", n as f32 * 32.0 / 1024.0);

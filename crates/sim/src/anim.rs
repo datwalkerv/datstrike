@@ -64,6 +64,10 @@ fn raw_pose(mdl: &Mdl, seq: usize, blend: usize, frame: u32, bone: usize) -> Bon
     BonePose { pos: Vec3::new(v(0), v(1), v(2)), rot: angle_quat([v(3), v(4), v(5)]) }
 }
 
+pub fn lerp_pose(a: BonePose, b: BonePose, t: f32) -> BonePose {
+    BonePose { pos: a.pos.lerp(b.pos, t), rot: a.rot.slerp(b.rot, t) }
+}
+
 /// Local pose of every bone in `seq` at fractional `frame`; `blend` (0..1) mixes blends 0 and 1.
 pub fn sample(mdl: &Mdl, seq: usize, frame: f32, blend: f32, out: &mut [BonePose]) {
     let s = &mdl.sequences[seq];
@@ -77,16 +81,19 @@ pub fn sample(mdl: &Mdl, seq: usize, frame: f32, blend: f32, out: &mut [BonePose
         f0
     };
     let t = (frame - f0 as f32).clamp(0.0, 1.0);
-    let blends = (s.num_blends as usize).min(2);
+    // `blend` spans all blends evenly (CS aim sequences have 9, one per 22.5 degrees of pitch).
+    let last = s.num_blends.max(1) as usize - 1;
+    let k = blend.clamp(0.0, 1.0) * last as f32;
+    let (b0, kt) = ((k as usize).min(last), k.fract());
+    let b1 = (b0 + 1).min(last);
     for (b, o) in out.iter_mut().enumerate().take(mdl.bones.len()) {
         let at = |bl| {
             let (a, c) = (raw_pose(mdl, seq, bl, f0, b), raw_pose(mdl, seq, bl, f1, b));
             BonePose { pos: a.pos.lerp(c.pos, t), rot: a.rot.slerp(c.rot, t) }
         };
-        let mut p = at(0);
-        if blends == 2 {
-            let q = at(1);
-            p = BonePose { pos: p.pos.lerp(q.pos, blend), rot: p.rot.slerp(q.rot, blend) };
+        let mut p = at(b0);
+        if b1 != b0 {
+            p = lerp_pose(p, at(b1), kt);
         }
         // Root motion is applied by the game, not the animation.
         if b as u32 == s.motion_bone {
@@ -100,9 +107,19 @@ pub fn sample(mdl: &Mdl, seq: usize, frame: f32, blend: f32, out: &mut [BonePose
     }
 }
 
-/// Index of the first upper-body bone: CS plays the gait (legs) sequence on bones before it.
+/// Index of `Bip01 Spine`: it and every bone below it are the upper body; CS plays the gait
+/// (legs) sequence on all other bones (root, pelvis, thighs, calves...).
 pub fn spine_bone(mdl: &Mdl) -> Option<usize> {
     mdl.bones.iter().position(|b| b.name.eq_ignore_ascii_case("Bip01 Spine"))
+}
+
+/// Per bone: true if it is `spine` or below it (parents precede children, validated at parse).
+pub fn upper_body(mdl: &Mdl, spine: usize, out: &mut Vec<bool>) {
+    out.clear();
+    for (i, b) in mdl.bones.iter().enumerate() {
+        let up = i == spine || (b.parent >= 0 && out[b.parent as usize]);
+        out.push(up);
+    }
 }
 
 /// Model-space bone matrices from local poses.

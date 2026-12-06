@@ -65,6 +65,8 @@ struct Puppet {
     pitch: f32,
     velocity: Vec3,
     ducked: bool,
+    on_ground: bool,
+    reloading: bool,
     alive: bool,
     /// Dummies only: health and scene time of the stand-up.
     health: f32,
@@ -193,6 +195,8 @@ impl Scene {
             pitch: 0.0,
             velocity: Vec3::ZERO,
             ducked: false,
+            on_ground: true,
+            reloading: false,
             alive: true,
             health: MAX_HEALTH,
             respawn_at: None,
@@ -217,7 +221,7 @@ impl Scene {
             }
             r.alive = s.alive;
             r.weapon = (s.weapon as usize).min(self.weapons.len() - 1);
-            (r.origin, r.yaw, r.pitch, r.velocity, r.ducked) = (s.origin, s.yaw, s.pitch, s.velocity, s.ducked);
+            (r.origin, r.yaw, r.pitch, r.velocity, r.ducked, r.on_ground, r.reloading) = (s.origin, s.yaw, s.pitch, s.velocity, s.ducked, s.on_ground, s.reloading);
         }
     }
 
@@ -227,6 +231,9 @@ impl Scene {
 
     /// A networked player's gunshot, heard at its position.
     pub fn remote_fire(&mut self, id: u8, weapon: usize, alt: bool, audio: &mut Option<Audio>) {
+        if let Some(r) = self.remotes.iter_mut().find(|r| r.id == id) {
+            r.anim.fire();
+        }
         let (Some(at), Some(w)) = (self.remote_origin(id), self.weapons.get(weapon)) else { return };
         let fire = w.def.mode(alt).sounds.fire.clone();
         if let (Some(snd), Some(a)) = (self.pick(&fire), audio.as_mut()) {
@@ -312,7 +319,7 @@ impl Scene {
         }
         for d in self.dummies.iter_mut().chain(self.remotes.iter_mut()) {
             let pm = &self.models[d.model].mdl;
-            let input = AnimInput { origin: d.origin, yaw: d.yaw, pitch: d.pitch, velocity: d.velocity, ducked: d.ducked, anim_ext: &self.weapons[d.weapon].def.anim_ext };
+            let input = AnimInput { origin: d.origin, yaw: d.yaw, pitch: d.pitch, velocity: d.velocity, ducked: d.ducked, on_ground: d.on_ground, reloading: d.reloading, anim_ext: &self.weapons[d.weapon].def.anim_ext };
             d.anim.update(pm, &input, dt, &mut self.scratch, &mut d.bones);
         }
     }
