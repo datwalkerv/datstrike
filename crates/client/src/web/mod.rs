@@ -100,6 +100,8 @@ pub struct Engine {
     /// Seconds left on the hit-confirmation marker.
     hit_marker: f32,
     step_rng: u32,
+    /// Which foot the next footstep is (CS `iStepLeft`).
+    step_left: bool,
     use_pvs: bool,
     brightness: f32,
     gamma: f32,
@@ -119,7 +121,7 @@ impl Engine {
         weapons_json: String,
         allow_webgpu: bool,
     ) -> Result<Engine, JsError> {
-        // Phase timings (ms) for the startup measurement in the README.
+        // Phase timings (ms) for the startup measurement in docs/DEVELOPMENT.md.
         let mut t = now_seconds();
         let mut load_ms = Vec::new();
         let mut lap = |name: &'static str| {
@@ -195,6 +197,7 @@ impl Engine {
             headshots: 0,
             hit_marker: 0.0,
             step_rng: 1,
+            step_left: false,
             use_pvs: true,
             // GoldSrc-style overbright: raw lightmaps alone look far too dark.
             brightness: 2.0,
@@ -434,6 +437,13 @@ impl Engine {
         }
     }
 
+    /// Drop the weapon in hand (key G; online only, the server owns the world's items).
+    pub fn drop_weapon(&mut self) {
+        if let Some(net) = &mut self.net {
+            net.drop_weapon();
+        }
+    }
+
     /// Our team: 0 T, 1 CT, 2 spectator (also offline and before connecting).
     pub fn net_team(&self) -> u8 {
         self.net.as_ref().map_or(sim::protocol::team::SPEC, |n| n.team())
@@ -621,16 +631,35 @@ impl Engine {
         }
     }
 
+    /// CS pm_shared: jumping, landing and walking all play a footstep (`PM_PlayStepSound`):
+    /// a jump at full volume; a landing by fall speed (`PM_CheckFalling`: over 580 full, over 290
+    /// 0.85, gentler is silent, so an ordinary jump lands quietly); steps at 0.5.
     fn movement_sounds(&mut self) {
-        let Some(audio) = &mut self.audio else { return };
-        for e in &self.player.events {
-            self.step_rng = self.step_rng % 4 + 1;
-            match *e {
-                MoveEvent::Land(speed) if fall_damage(speed) > 0.0 => audio.play(&format!("player/pl_fallpain{}.wav", self.step_rng % 3 + 1), None, 1.0),
-                MoveEvent::Footstep | MoveEvent::Land(_) => audio.play(&format!("player/pl_step{}.wav", self.step_rng), None, 0.5),
-                MoveEvent::Jump => audio.play(&format!("player/pl_jump{}.wav", self.step_rng % 2 + 1), None, 0.6),
+        for i in 0..self.player.events.len() {
+            match self.player.events[i] {
+                MoveEvent::Jump => self.step_sound(1.0),
+                MoveEvent::Footstep => self.step_sound(0.5),
+                MoveEvent::Land(speed) => {
+                    if speed > 580.0 {
+                        self.step_sound(1.0);
+                    } else if speed > 290.0 {
+                        self.step_sound(0.85);
+                    }
+                    if fall_damage(speed) > 0.0 {
+                        let n = self.step_rng % 3 + 1;
+                        self.play_own(&format!("player/pl_fallpain{n}.wav"), 1.0);
+                    }
+                }
             }
         }
+    }
+
+    /// One concrete footstep, alternating feet like CS: right foot pl_step1/3, left pl_step2/4.
+    fn step_sound(&mut self, volume: f32) {
+        self.step_left = !self.step_left;
+        self.step_rng = self.step_rng.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        let n = [[1, 3], [2, 4]][self.step_left as usize][(self.step_rng >> 16) as usize & 1];
+        self.play_own(&format!("player/pl_step{n}.wav"), volume);
     }
 
     /// Apply what the server sent since the last frame: own authoritative state (reconciled with
@@ -644,6 +673,7 @@ impl Engine {
         }
         net.interpolate(&mut self.remote_snaps);
         self.scene.sync_remotes(&self.remote_snaps);
+        self.scene.items.clone_from(&net.items);
         self.center.extend(net.take_notices());
         let me = net.id();
         let mut shots = Vec::new();
@@ -687,7 +717,10 @@ impl Engine {
                     });
                     self.feed.push(entry.to_string());
                 }
-                GameEvent::RoundStart => self.center.push(String::new()),
+                GameEvent::RoundStart => {
+                    self.center.push(String::new());
+                    self.effects.clear_decals();
+                }
                 GameEvent::RoundLive => {
                     let go = ["com_go", "letsgo", "locknload", "moveout"][n as usize % 4];
                     if let Some(a) = &mut self.audio {
@@ -742,7 +775,6 @@ impl Engine {
             }
             // shortcut: offline dummies take no backstab bonus; online the server applies it.
             let c = self.defs[weapon].mode(alt).combat;
-            let melee = c.clip.is_none();
             let hit = hitscan(&self.collision, self.scene.targets(), origin, dir, c.range);
             if let Some((id, g)) = hit.target {
                 let dmg = hit_damage(c, hit.distance, g);
@@ -751,9 +783,6 @@ impl Engine {
                     self.kills += 1;
                     self.headshots += (g == group::HEAD) as u32;
                 }
-            }
-            if melee && (hit.target.is_some() || hit.world) {
-                self.scene.melee_sound(weapon, alt, hit.target.is_some(), hit.point, &mut self.audio);
             }
         }
         events.clear();
@@ -768,7 +797,11 @@ impl Engine {
         let Some(def) = self.defs.get(weapon) else { return };
         let c = def.mode(alt).combat;
         if c.clip.is_none() {
-            return; // melee
+            // Melee: only the sound, from our own trace (the server decides the damage).
+            let hit = hitscan(&self.collision, self.scene.targets().chain(self.scene.remote_targets(shooter)), origin, dir, c.range);
+            let at = if view { None } else { Some(origin) };
+            self.scene.melee_sound(weapon, alt, hit.target.is_some(), hit.world, at, &mut self.audio);
+            return;
         }
         let range = c.range;
         let hit = hitscan(&self.collision, self.scene.targets().chain(self.scene.remote_targets(shooter)), origin, dir, range);
@@ -778,14 +811,13 @@ impl Engine {
             let normal = self.collision.trace(origin, origin + dir * range, Hull::Point).normal;
             self.effects.impact(&self.atlas, hit.point, normal);
         }
-        // GoldSrc starts tracers `traceroffset` units along the bullet from the shooter's eye
-        // (not at the gun model, whose first-person projection differs from the world's).
-        let start = origin + dir * TRACER_OFFSET;
+        // The bullet itself flies from the eye (holes above), but the tracer is drawn from the gun's
+        // muzzle, as the flash is; `traceroffset` along the bullet only when no muzzle is known.
+        let start = muzzle.unwrap_or(origin + dir * TRACER_OFFSET);
         if hit.distance > TRACER_OFFSET {
             self.effects.tracer(start, hit.point);
         }
-        let flash_at = muzzle.unwrap_or(start);
-        self.effects.flash(&self.atlas, flash_at, if view { 12.0 } else { 22.0 }, view);
+        self.effects.flash(&self.atlas, start, if view { 12.0 } else { 22.0 }, view);
     }
 
     fn render(&mut self) {

@@ -29,10 +29,10 @@ pub fn sound_path(p: &str) -> Option<String> {
 
 /// Sounds the client plays by numbered name (`player/pl_step{n}.wav`, see `crates/client`): every
 /// sound whose path starts with one of these prefixes is shipped.
-pub const SOUND_PREFIXES: [&str; 8] = ["player/pl_step", "player/pl_jump", "player/pl_fallpain", "player/die", "player/headshot", "player/bhit_flesh-", "radio/", "items/"];
+pub const SOUND_PREFIXES: [&str; 7] = ["player/pl_step", "player/pl_fallpain", "player/die", "player/headshot", "player/bhit_flesh-", "radio/", "items/"];
 
 /// The files the game uses, picked from `files` (sorted; first wins on duplicate names):
-/// the player models, every weapon's view and player model, the sounds matching [`SOUND_PREFIXES`],
+/// the player models, every weapon's view, player and world model, the sounds matching [`SOUND_PREFIXES`],
 /// the weapons' sounds and the sounds the included models' animation events play.
 /// Fails, naming everything missing, if any is absent.
 /// The shot effect files among `files`: `decals.wad` and the `EFFECT_SPRITES`.
@@ -53,6 +53,7 @@ pub fn used_files(files: &[SourceFile], weapons: &[WeaponDef]) -> Result<Vec<Sou
     let mut sounds: Vec<String> = Vec::new();
     for w in weapons {
         model_names.extend([w.view_model.to_lowercase(), w.player_model.to_lowercase()]);
+        model_names.extend(w.world_model.as_ref().map(|m| m.to_lowercase())); // dropped guns
         for s in [w.sounds.clone(), w.mode(true).sounds.clone()] {
             sounds.extend(s.fire.iter().chain(&s.hit).chain(&s.hit_wall).chain(&s.empty).map(|p| p.replace('\\', "/").to_lowercase()));
         }

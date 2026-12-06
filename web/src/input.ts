@@ -44,8 +44,21 @@ export class Input {
     return document.pointerLockElement === this.canvas;
   }
 
+  /** Lock the mouse. Chrome refuses a new lock for about a second after Esc released one, so keep
+   *  asking for a while (a click's activation lasts 5 s) while `wanted()` still holds. */
+  async lock(wanted: () => boolean = () => true) {
+    for (let tries = 0; ; tries++) {
+      try {
+        return await this.request();
+      } catch (e) {
+        if (this.locked || tries >= 8 || !wanted()) throw e;
+        await new Promise((r) => setTimeout(r, 200));
+      }
+    }
+  }
+
   /** Raw (unaccelerated) mouse input where the browser supports it. */
-  async lock() {
+  private async request() {
     try {
       await this.canvas.requestPointerLock({ unadjustedMovement: true });
     } catch {

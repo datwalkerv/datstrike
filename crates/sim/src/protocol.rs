@@ -52,7 +52,22 @@ pub enum ClientMsg {
     JoinTeam { team: u8, skin: u8 },
     /// Buy a weapon (its def index) or one of the `buy` items. Refusals come back as `Notice`.
     Buy { item: u8 },
+    /// Drop the weapon in hand (CS `drop`, key G); the knife can't be dropped.
+    Drop,
 }
+
+/// A weapon lying in (or flying through) the world, dropped by a player.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ItemSnap {
+    pub id: u16,
+    /// Weapon definition index (drawn with its `world_model`).
+    pub weapon: u8,
+    pub origin: Vec3,
+    pub yaw: f32,
+}
+
+/// At most this many dropped weapons exist at once (the oldest goes first).
+pub const MAX_ITEMS: usize = 64;
 
 /// `ClientMsg::Buy` items that are not weapons.
 pub mod buy {
@@ -171,6 +186,8 @@ pub struct Snapshot {
     pub round: RoundInfo,
     /// Every other player.
     pub players: Vec<PlayerSnap>,
+    /// Dropped weapons.
+    pub items: Vec<ItemSnap>,
     /// Events since the previous snapshot.
     pub events: Vec<GameEvent>,
 }
@@ -187,6 +204,7 @@ pub struct ScoreEntry {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)] // snapshots are nearly every message; boxing them buys nothing
 pub enum ServerMsg {
     /// `room`: the code of the room joined (share it to invite friends).
     Welcome { id: u8, team: u8, tick: u32, room: String },
@@ -466,6 +484,7 @@ impl ClientMsg {
                 w.u8(6);
                 w.u8(*item);
             }
+            ClientMsg::Drop => w.u8(7),
         }
         w.0
     }
@@ -509,6 +528,7 @@ impl ClientMsg {
                 }
                 ClientMsg::Buy { item }
             }
+            7 => ClientMsg::Drop,
             t => return Err(format!("unknown client message {t}")),
         };
         r.end()?;
@@ -560,6 +580,13 @@ impl ServerMsg {
                     w.u8(p.ducked as u8 | (p.alive as u8) << 1 | (p.on_ground as u8) << 2 | (p.reloading as u8) << 3);
                     w.u8(p.weapon);
                     w.u8(p.death_seq);
+                }
+                w.count(s.items.len().min(MAX_ITEMS));
+                for it in s.items.iter().take(MAX_ITEMS) {
+                    w.u16(it.id);
+                    w.u8(it.weapon);
+                    w.vec3(it.origin);
+                    w.f32(it.yaw);
                 }
                 w.count(s.events.len());
                 for e in s.events.iter().take(255) {
@@ -655,6 +682,14 @@ impl ServerMsg {
                     players.push(PlayerSnap { id, team, model, origin, velocity, yaw, pitch, ducked: flags & 1 != 0, alive: flags & 2 != 0, on_ground: flags & 4 != 0, reloading: flags & 8 != 0, weapon: r.u8()?, death_seq: r.u8()? });
                 }
                 let n = r.u8()? as usize;
+                if n > MAX_ITEMS {
+                    return Err("too many items".into());
+                }
+                let mut items = Vec::with_capacity(n);
+                for _ in 0..n {
+                    items.push(ItemSnap { id: r.u16()?, weapon: r.u8()?, origin: r.vec3()?, yaw: r.f32()? });
+                }
+                let n = r.u8()? as usize;
                 let mut events = Vec::with_capacity(n);
                 for _ in 0..n {
                     events.push(match r.u8()? {
@@ -678,7 +713,7 @@ impl ServerMsg {
                         t => return Err(format!("unknown event {t}")),
                     });
                 }
-                ServerMsg::Snapshot(Snapshot { tick, ack_seq, you, round, players, events })
+                ServerMsg::Snapshot(Snapshot { tick, ack_seq, you, round, players, items, events })
             }
             4 => ServerMsg::Pong { client_time: r.f64()? },
             5 => {
@@ -739,6 +774,7 @@ mod tests {
             ClientMsg::JoinTeam { team: team::AUTO, skin: 3 },
             ClientMsg::Buy { item: 16 },
             ClientMsg::Buy { item: buy::NVG },
+            ClientMsg::Drop,
         ];
         let snap = Snapshot {
             tick: 4000,
@@ -746,6 +782,7 @@ mod tests {
             you: Some(actor()),
             round: RoundInfo { phase: phase::PLANTED, time_left: 34.5, score: [7, 9], money: 16000, can_buy: true },
             players: vec![PlayerSnap { id: 3, team: team::CT, model: 2, origin: Vec3::new(1.0, 2.0, 3.0), velocity: Vec3::X * 250.0, yaw: 90.0, pitch: -10.0, ducked: true, alive: false, on_ground: false, reloading: true, weapon: 1, death_seq: 4 }],
+            items: vec![ItemSnap { id: 513, weapon: 16, origin: Vec3::new(-5.0, 6.5, 7.0), yaw: 270.0 }],
             events: vec![
                 GameEvent::Shot { player: 3, weapon: 0, alt: true, pellet: true, origin: Vec3::new(1.0, 2.0, 3.0), dir: Vec3::X },
                 GameEvent::Hit { attacker: 3, victim: 1, group: 1, damage: 143.5 },
@@ -761,7 +798,7 @@ mod tests {
             ServerMsg::Welcome { id: 5, team: team::T, tick: 99, room: "K7QX2".into() },
             ServerMsg::Reject { reason: "map mismatch".into() },
             ServerMsg::Snapshot(snap),
-            ServerMsg::Snapshot(Snapshot { tick: 1, ack_seq: 0, you: None, round: RoundInfo::default(), players: vec![], events: vec![] }),
+            ServerMsg::Snapshot(Snapshot { tick: 1, ack_seq: 0, you: None, round: RoundInfo::default(), players: vec![], items: vec![], events: vec![] }),
             ServerMsg::Pong { client_time: 1.5 },
             ServerMsg::Scores(vec![ScoreEntry { id: 1, team: 0, name: "a".into(), kills: 3, deaths: 2, ping_ms: 40, alive: true }]),
             ServerMsg::Team { team: team::CT, refused: true },
@@ -815,7 +852,7 @@ mod tests {
     #[test]
     fn ten_player_snapshot_size() {
         let p = PlayerSnap { id: 0, team: 0, model: 0, origin: Vec3::ZERO, velocity: Vec3::ZERO, yaw: 0.0, pitch: 0.0, ducked: false, alive: true, on_ground: true, reloading: false, weapon: 0, death_seq: 0 };
-        let s = ServerMsg::Snapshot(Snapshot { tick: 1, ack_seq: 1, you: Some(actor()), round: RoundInfo::default(), players: vec![p; 9], events: vec![GameEvent::Shot { player: 1, weapon: 0, alt: false, pellet: false, origin: Vec3::ZERO, dir: Vec3::X }; 4] });
+        let s = ServerMsg::Snapshot(Snapshot { tick: 1, ack_seq: 1, you: Some(actor()), round: RoundInfo::default(), players: vec![p; 9], items: vec![], events: vec![GameEvent::Shot { player: 1, weapon: 0, alt: false, pellet: false, origin: Vec3::ZERO, dir: Vec3::X }; 4] });
         let n = s.encode().len();
         println!("10-player snapshot: {n} bytes, {:.1} KB/s per client at 32 Hz", n as f32 * 32.0 / 1024.0);
         assert!(n < 700, "{n} bytes");

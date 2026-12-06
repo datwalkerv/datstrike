@@ -144,7 +144,7 @@ $("quit").onclick = toMenu;
 const playButtons = [$<HTMLButtonElement>("create-room"), ...$<HTMLFormElement>("join-room").querySelectorAll<HTMLButtonElement>("button[type=submit]")];
 const dataStatus = $("data-status");
 let engineReady: Promise<Engine>;
-/** Startup timings (ms since navigation start), for the perf overlay and README measurements. */
+/** Startup timings (ms since navigation start), for the perf overlay and the measurements in docs/DEVELOPMENT.md. */
 const timings: Record<string, number> = {};
 
 async function prepare(): Promise<Engine> {
@@ -301,7 +301,7 @@ const ACTION_LABELS: Record<config.Action, string> = {
   JUMP: "Jump", DUCK: "Crouch", WALK: "Walk", RELOAD: "Reload",
 };
 /** Key codes reserved by the game UI. */
-const RESERVED = new Set(["Escape", "Tab", "Backquote", "KeyV", "KeyP", "KeyB", "KeyQ", "KeyM", "Comma", "Period", ...[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `Digit${n}`)]);
+const RESERVED = new Set(["Escape", "Tab", "Backquote", "KeyV", "KeyP", "KeyB", "KeyG", "KeyQ", "KeyM", "KeyF", "Comma", "Period", ...[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `Digit${n}`)]);
 const keyName = (code: string) => code.replace(/^Key|^Digit/, "").replace(/(Left|Right)$/, " $1");
 
 function drawBinds() {
@@ -364,7 +364,8 @@ $("reset-settings").onclick = () => {
   fillSettings();
   applySettings();
 };
-$("fullscreen").onclick = () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()).catch(() => {});
+const toggleFullscreen = () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()).catch(() => {});
+$("fullscreen").onclick = toggleFullscreen;
 
 interface ScoreRow { id: number; team: number; name: string; kills: number; deaths: number; ping: number; me: boolean; alive: boolean }
 
@@ -593,7 +594,8 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
   play.focus();
   const start = () => {
     engine.resume_audio();
-    input.lock().catch(() => {});
+    const from = current;
+    input.lock(() => current === from).catch(() => {}); // stop retrying if another screen opened
   };
 
   // Team and class menus (online), laid out like CS 1.6's VGUI: numbered buttons on the left, the
@@ -711,9 +713,10 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
   canvas.onclick = resume;
   // Keys the browser keeps for itself outside fullscreen (Ctrl+W) ask before leaving a game.
   addEventListener("beforeunload", (e) => quitting || e.preventDefault());
+  let pausedAt = 0;
   document.addEventListener("pointerlockchange", () => {
     if (input.locked) show(null);
-    else if (current === "game") show("pause");
+    else if (current === "game") (show("pause"), (pausedAt = performance.now()));
   });
   addEventListener("keydown", (e) => {
     if (e.code === "KeyP" && input.locked) engine.set_pvs((pvs = !pvs));
@@ -721,10 +724,15 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
     const slot = /^Digit([0-9])$/.exec(e.code);
     if (slot && input.locked && Number(slot[1]) >= 1 && Number(slot[1]) <= 5) engine.select_slot(Number(slot[1]));
     if (e.code === "KeyB" && input.locked && server && engine.round_state()[6]) openBuyMenu();
+    if (e.code === "KeyG" && input.locked) engine.drop_weapon();
     if (e.code === "Comma" && input.locked) engine.buy(AMMO_PACK.primary);
     if (e.code === "Period" && input.locked) engine.buy(AMMO_PACK.secondary);
     if (e.code === "KeyQ" && input.locked) engine.select_last();
     if (slot && current === "team") teamList.querySelector<HTMLButtonElement>(`button[data-key="${slot[1]}"]`)?.click();
+    // Esc in the pause menu goes back in. In fullscreen the page itself released the mouse, so
+    // Chrome re-locks without a click; outside it the browser took Esc and only a click re-locks.
+    if (e.code === "Escape" && current === "pause" && !e.repeat && performance.now() - pausedAt > 300) resume(); // not the Esc that paused
+    if (e.code === "KeyF" && !e.repeat && !e.ctrlKey && !e.metaKey && (input.locked || current === "pause")) toggleFullscreen();
     if (e.code === "Escape" && current === "team") teamList.querySelector<HTMLButtonElement>("button.cancel")?.click();
     if (e.code === "KeyM" && input.locked && server) openTeamMenu();
     if (e.code === "Backquote") hud.fps.style.visibility = (perfEl.hidden = !perfEl.hidden) ? "" : "hidden";

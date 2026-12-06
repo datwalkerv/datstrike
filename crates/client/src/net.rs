@@ -40,13 +40,16 @@ pub struct Net {
     pub snapshot_gaps: u32,
     last_snap_tick: u32,
     pub scores: Vec<ScoreEntry>,
-    events: Vec<GameEvent>,
+    /// With the snapshot tick they came in.
+    events: Vec<(u32, GameEvent)>,
     you: Option<(u32, Actor)>,
     team_refused: bool,
     /// Centre-screen messages from the server (`ServerMsg::Notice`), not yet shown.
     notices: Vec<String>,
     /// Round state from the newest snapshot (phase, clock, score, our money).
     pub round: RoundInfo,
+    /// Dropped weapons from the newest snapshot.
+    pub items: Vec<sim::protocol::ItemSnap>,
 }
 
 impl Net {
@@ -71,6 +74,7 @@ impl Net {
             you: None,
             team_refused: false,
             notices: Vec::new(),
+            items: Vec::new(),
             round: RoundInfo::default(),
         }
     }
@@ -123,7 +127,8 @@ impl Net {
             self.you = Some((s.ack_seq, a));
         }
         self.round = s.round;
-        self.events.extend(s.events);
+        self.items = s.items;
+        self.events.extend(s.events.into_iter().map(|e| (s.tick, e)));
         if self.events.len() > KEEP_EVENTS {
             self.events.drain(..self.events.len() - KEEP_EVENTS);
         }
@@ -174,6 +179,11 @@ impl Net {
         self.outgoing.push(ClientMsg::Buy { item }.encode());
     }
 
+    /// Drop the weapon in hand (CS `drop`).
+    pub fn drop_weapon(&mut self) {
+        self.outgoing.push(ClientMsg::Drop.encode());
+    }
+
     pub fn take_notices(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notices)
     }
@@ -200,8 +210,12 @@ impl Net {
         self.you.take()
     }
 
+    /// Game events up to `render_tick`, so a shot plays when the interpolated shooter is drawn
+    /// aiming it (not ~100 ms before the model has turned).
     pub fn take_events(&mut self) -> Vec<GameEvent> {
-        std::mem::take(&mut self.events)
+        let t = self.render_tick();
+        let n = self.events.iter().take_while(|(tick, _)| *tick as f64 <= t).count();
+        self.events.drain(..n).map(|(_, e)| e).collect()
     }
 
     /// Other players at `render_tick`, interpolated between the two snapshots around it.
@@ -254,7 +268,20 @@ mod tests {
 
     fn snap(tick: u32, x: f32, yaw: f32) -> Vec<u8> {
         let p = PlayerSnap { id: 7, team: 0, model: 0, origin: Vec3::new(x, 0.0, 0.0), velocity: Vec3::ZERO, yaw, pitch: 0.0, ducked: false, alive: true, on_ground: true, reloading: false, weapon: 0, death_seq: 0 };
-        ServerMsg::Snapshot(Snapshot { tick, ack_seq: 0, you: None, round: Default::default(), players: vec![p], events: vec![] }).encode()
+        ServerMsg::Snapshot(Snapshot { tick, ack_seq: 0, you: None, round: Default::default(), players: vec![p], items: vec![], events: vec![] }).encode()
+    }
+
+    #[test]
+    fn events_wait_for_the_interpolated_players() {
+        let mut n = Net::new("me", "", b"map", "{}");
+        n.receive(&ServerMsg::Welcome { id: 3, team: 1, tick: 100, room: "AB234".into() }.encode(), 0.0).unwrap();
+        n.receive(&snap(100, 0.0, 0.0), 0.0).unwrap();
+        let shot = GameEvent::Shot { player: 7, weapon: 1, alt: false, pellet: false, origin: Vec3::ZERO, dir: Vec3::X };
+        let msg = ServerMsg::Snapshot(Snapshot { tick: 102, ack_seq: 0, you: None, round: Default::default(), players: vec![], items: vec![], events: vec![shot] });
+        n.receive(&msg.encode(), 0.0).unwrap();
+        assert!(n.take_events().is_empty(), "the shooter is still drawn ~100 ms earlier");
+        n.advance(10.0 / 64.0, 0.0); // the clock eases towards tick 102, then the 6.4-tick delay
+        assert_eq!(n.take_events(), vec![shot]);
     }
 
     #[test]

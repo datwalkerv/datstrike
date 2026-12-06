@@ -14,7 +14,7 @@ use crate::vis::Frustum;
 use formats::{bsp::Bsp, mdl::Mdl, pak::Pak};
 use glam::{Mat4, Vec3};
 use sim::combat::{group, Target, WeaponEvent, MAX_HEALTH};
-use sim::protocol::PlayerSnap;
+use sim::protocol::{ItemSnap, PlayerSnap};
 use sim::weapons::{Secondary, WeaponDef, WeaponDefs};
 use std::collections::HashMap;
 
@@ -40,6 +40,8 @@ struct Weapon {
     attach: Option<(usize, usize)>,
     /// The held (p_) model's `flash` bone: where third-person muzzle flashes and tracers start.
     held_flash: Option<usize>,
+    /// The w_ model a dropped one is drawn with (none for the knife, which never drops).
+    world: Option<usize>,
 }
 
 impl Weapon {
@@ -97,6 +99,8 @@ pub struct Scene {
     rng: u32,
     /// The remote player being spectated in first person: not drawn (the camera is inside it).
     pub hidden_remote: Option<u8>,
+    /// Dropped weapons (online), as the server last sent them.
+    pub items: Vec<ItemSnap>,
 }
 
 fn load_model(gpu: &Gpu, pass: &mut ModelPass, pak: &Pak, name: &str, index: &mut HashMap<String, usize>, models: &mut Vec<Loaded>) -> Result<usize, String> {
@@ -138,7 +142,8 @@ impl Scene {
                 _ => None,
             };
             let held_flash = models[held].mdl.bones.iter().position(|b| b.name.eq_ignore_ascii_case("flash"));
-            weapons.push(Weapon { def, view, held, seqs, alt_seqs, attach, held_flash });
+            let world = def.world_model.as_ref().map(|m| load_model(gpu, pass, &pak, m, &mut index, &mut models)).transpose()?;
+            weapons.push(Weapon { def, view, held, seqs, alt_seqs, attach, held_flash, world });
         }
         let view_anim = ViewAnim::new(&weapons[0].seqs);
         Ok(Scene {
@@ -157,6 +162,7 @@ impl Scene {
             sounds: Vec::new(),
             rng: 0x2F6B_1D3A,
             hidden_remote: None,
+            items: Vec::new(),
         })
     }
 
@@ -247,7 +253,8 @@ impl Scene {
             r.anim.fire();
         }
         let (Some(at), Some(w)) = (self.remote_origin(id), self.weapons.get(weapon)) else { return };
-        let fire = w.def.mode(alt).sounds.fire.clone();
+        let mode = w.def.mode(alt);
+        let fire = if mode.combat.clip.is_none() { vec![] } else { mode.sounds.fire.clone() }; // melee: melee_sound
         if let (Some(snd), Some(a)) = (self.pick(&fire), audio.as_mut()) {
             a.play(snd, Some(at), 1.0);
         }
@@ -282,7 +289,8 @@ impl Scene {
             WeaponEvent::Fire { pellet, .. } if pellet > 0 => {}
             WeaponEvent::Fire { weapon, alt, left, last, .. } => {
                 self.view_anim.play_shot(self.weapons[weapon].seqs(alt), left, last);
-                let fire = self.weapons[weapon].def.mode(alt).sounds.fire.clone();
+                let mode = self.weapons[weapon].def.mode(alt);
+                let fire = if mode.combat.clip.is_none() { vec![] } else { mode.sounds.fire.clone() }; // melee: melee_sound
                 if let Some(snd) = self.pick(&fire) {
                     play(snd, 1.0);
                 }
@@ -321,12 +329,13 @@ impl Scene {
         }
     }
 
-    /// Melee impact sound for a knife-type weapon (`hit` on a player, `hit_wall` on the world).
-    pub fn melee_sound(&mut self, weapon: usize, alt: bool, on_player: bool, at: Vec3, audio: &mut Option<Audio>) {
+    /// A knife swing's one sound, as CS plays it: `hit` on a player, `hit_wall` on the world,
+    /// the `fire` slash only on a miss. `at`: None for our own swing.
+    pub fn melee_sound(&mut self, weapon: usize, alt: bool, player: bool, world: bool, at: Option<Vec3>, audio: &mut Option<Audio>) {
         let s = self.weapons[weapon].def.mode(alt).sounds;
-        let list = if on_player { s.hit.clone() } else { s.hit_wall.clone() };
+        let list = if player { s.hit.clone() } else if world { s.hit_wall.clone() } else { s.fire.clone() };
         if let (Some(snd), Some(a)) = (self.pick(&list), audio.as_mut()) {
-            a.play(snd, Some(at), 1.0);
+            a.play(snd, at, 1.0);
         }
     }
 
@@ -457,6 +466,9 @@ impl Scene {
             }
             let light = light_for(sp.origin);
             pass.push(pm.gpu, &vp, &light, &sp.bones, false);
+            if !sp.alive {
+                continue; // a dead player's gun is on the ground (dropped), not in its hands
+            }
             let wm = &self.models[self.weapons[sp.weapon].held];
             if sp.merge_weapon != sp.weapon {
                 sp.merge = BoneMerge::new(&wm.mdl, &pm.mdl);
@@ -465,6 +477,18 @@ impl Scene {
             sp.merge.update(&wm.mdl, &sp.bones, Mat4::IDENTITY, &mut self.held_bones);
             sp.muzzle = self.weapons[sp.weapon].held_flash.and_then(|i| self.held_bones.get(i)).map(|m| m.w_axis.truncate());
             pass.push(wm.gpu, &vp, &light, &self.held_bones, false);
+        }
+        // Dropped guns: their w_ model's first frame, lying where the server says, turned to the
+        // dropper's yaw (CS weaponbox angles).
+        for it in &self.items {
+            let Some(w) = self.weapons.get(it.weapon as usize).and_then(|w| w.world) else { continue };
+            if !frustum.intersects_aabb(it.origin - Vec3::splat(32.0), it.origin + Vec3::splat(32.0)) {
+                continue;
+            }
+            let m = &self.models[w];
+            sample(&m.mdl, 0, 0.0, 0.0, &mut self.poses);
+            build_matrices(&m.mdl, &self.poses, Mat4::from_translation(it.origin) * Mat4::from_rotation_z(it.yaw.to_radians()), &mut self.bones);
+            pass.push(m.gpu, &vp, &light_for(it.origin + Vec3::Z * 8.0), &self.bones, false);
         }
         if !viewmodel {
             return;

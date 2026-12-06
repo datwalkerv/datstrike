@@ -147,16 +147,14 @@ pub fn pmove(world: &dyn Collide, vars: &MoveVars, p: &mut PlayerState, cmd: &Us
     p.old_buttons = cmd.buttons;
 }
 
-/// Instant duck. On the ground the feet stay put; in the air the head stays put (legs tuck).
+/// Instant duck. On the ground the feet stay put; in the air the centre stays put, so the feet
+/// tuck up 18 units (GoldSrc `PM_FinishDuck`/`PM_UnDuck` only shift the origin on the ground).
 fn duck(world: &dyn Collide, p: &mut PlayerState, cmd: &UserCmd) {
     let want = cmd.buttons & buttons::DUCK != 0;
     if want && !p.ducked {
-        // The duck hull at the same centre lies inside the standing hull, so it is always free;
-        // the shifted position (head kept in the air) needs checking against low ceilings.
-        let shifted = p.origin + Vec3::Z * if p.on_ground { -DUCK_SHIFT } else { DUCK_SHIFT };
-        if !world.solid_at(shifted, Hull::Duck) {
-            p.origin = shifted;
-        } else if p.on_ground {
+        // In the air the duck hull at the same centre lies inside the standing hull: always free.
+        if p.on_ground {
+            let shifted = p.origin - Vec3::Z * DUCK_SHIFT;
             // Hulls are compiled separately, so the duck hull can be off by a fraction of a unit
             // (GoldSrc's PM_FixPlayerCrouchStuck): nudge up, falling back to the original centre.
             let mut z = shifted.z;
@@ -167,7 +165,7 @@ fn duck(world: &dyn Collide, p: &mut PlayerState, cmd: &UserCmd) {
         }
         p.ducked = true;
     } else if !want && p.ducked {
-        let candidate = p.origin + Vec3::Z * if p.on_ground { DUCK_SHIFT } else { -DUCK_SHIFT };
+        let candidate = p.origin + Vec3::Z * if p.on_ground { DUCK_SHIFT } else { 0.0 };
         // Only stand up if there is room.
         if !world.solid_at(candidate, Hull::Stand) {
             p.origin = candidate;
@@ -421,6 +419,30 @@ mod tests {
         run(&w, &mut p, cmd, 128);
         assert!(p.origin.x <= 100.0 - 16.0 + 0.01, "inside wall: {}", p.origin.x);
         assert!(p.origin.y > 100.0, "kept sliding along the wall: {}", p.origin.y);
+    }
+
+    #[test]
+    fn duck_jump_tucks_the_feet_18_units() {
+        let w = floor();
+        let mut p = standing(&w);
+        run(&w, &mut p, UserCmd { buttons: buttons::JUMP, ..Default::default() }, 1);
+        let before = p.origin.z;
+        let jump_duck = UserCmd { buttons: buttons::JUMP | buttons::DUCK, ..Default::default() };
+        run(&w, &mut p, jump_duck, 1);
+        assert!(p.ducked && (p.origin.z - before).abs() < 8.0, "centre stays (no 18-unit pop): {before} -> {}", p.origin.z);
+        // Feet apex: 45 jump + 18 tucked, CS's duck-jump (~63; a 58-unit box is climbable).
+        let mut apex: f32 = 0.0;
+        for _ in 0..64 {
+            pmove(&w, &MoveVars::default(), &mut p, &jump_duck, TICK_DT);
+            apex = apex.max(p.origin.z - 18.0);
+        }
+        assert!((apex - 63.0).abs() < 2.0, "feet apex {apex}");
+        // Letting go mid-air stands up around the same centre: no 36-unit drop.
+        let mut p = standing(&w);
+        run(&w, &mut p, jump_duck, 8);
+        let z = p.origin.z;
+        run(&w, &mut p, UserCmd::default(), 1);
+        assert!(!p.ducked && (p.origin.z - z).abs() < 8.0, "unduck in air: {z} -> {}", p.origin.z);
     }
 
     #[test]

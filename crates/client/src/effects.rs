@@ -169,6 +169,12 @@ impl Effects {
         (self.rng >> 8) as f32 / (1u32 << 24) as f32
     }
 
+    /// A new round: clear the bullet holes.
+    pub fn clear_decals(&mut self) {
+        self.decals.clear();
+        self.next_decal = 0;
+    }
+
     /// A bullet struck the world at `point` (surface normal `normal`): hole and puff.
     pub fn impact(&mut self, atlas: &Atlas, point: Vec3, normal: Vec3) {
         let n = normal.normalize_or(Vec3::Z);

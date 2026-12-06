@@ -3,14 +3,14 @@
 
 use formats::mdl::Mdl;
 use glam::{Mat4, Vec3};
-use sim::combat::{group, hit_damage, hitscan, Target, WeaponEvent};
+use sim::combat::{angle_vectors, group, hit_damage, hitscan, Target, WeaponEvent};
 use sim::player::{run_cmd, time_of, Actor, PlayerCmd};
 use sim::playeranim::{death_sequence, AnimInput, AnimScratch, PlayerAnim, DEATH_SEQUENCES};
 use sim::pmove::{TICK_DT, TICK_RATE};
 use sim::solids::WithPlayers;
 use crate::rules::{Action, Rules, BUY_TICKS, KILL_REWARD, MAX_MONEY, START_MONEY};
-use sim::protocol::{buy, item_sound, phase, team, ClientMsg, GameEvent, PlayerSnap, RoundInfo, ScoreEntry, ServerMsg, Snapshot, MAX_NAME, MAX_PLAYERS, SKINS, SNAPSHOT_EVERY, VERSION};
-use sim::trace::Collide;
+use sim::protocol::{buy, item_sound, phase, team, ClientMsg, GameEvent, ItemSnap, PlayerSnap, MAX_ITEMS, RoundInfo, ScoreEntry, ServerMsg, Snapshot, MAX_NAME, MAX_PLAYERS, SKINS, SNAPSHOT_EVERY, VERSION};
+use sim::trace::{Collide, Hull};
 use sim::weapons::{slot, Ammo, WeaponDef};
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
@@ -26,6 +26,45 @@ const MAX_QUEUE: usize = 128;
 pub const WORLD: u8 = 255;
 /// CS `mp_limitteams`: how many players one team may have more than the other.
 const LIMIT_TEAMS: usize = 2;
+/// A dropped weapon disappears after this long (CS weaponbox lifetime, 300 s), or at the next round.
+const ITEM_STAY_TICKS: u32 = 300 * TICK_RATE;
+/// GoldSrc gravity, for dropped weapons and falling bodies.
+const GRAVITY: f32 = 800.0;
+
+/// A dropped weapon (CS `weaponbox`): it keeps the gun's magazine (and silencer) and any ammo
+/// packed with it, and is picked up by touching it once it has landed.
+struct Item {
+    id: u16,
+    def: usize,
+    clip: u32,
+    alt: bool,
+    ammo: u32,
+    origin: Vec3,
+    velocity: Vec3,
+    yaw: f32,
+    on_ground: bool,
+    expires: u32,
+}
+
+/// One tick of CS `MOVETYPE_TOSS` for a point: gravity, slide along walls, stop on a floor.
+/// Returns true once it rests on the ground.
+fn toss(world: &dyn Collide, origin: &mut Vec3, velocity: &mut Vec3, hull: Hull) -> bool {
+    velocity.z -= GRAVITY * TICK_DT;
+    let tr = world.trace(*origin, *origin + *velocity * TICK_DT, hull);
+    if tr.start_solid {
+        *velocity = Vec3::ZERO;
+        return true;
+    }
+    *origin = tr.end;
+    if tr.fraction < 1.0 {
+        if tr.normal.z > 0.7 {
+            *velocity = Vec3::ZERO;
+            return true;
+        }
+        *velocity -= tr.normal * velocity.dot(tr.normal);
+    }
+    false
+}
 
 /// Everything the server loads once: collision, weapons, player models (for hitboxes), spawns.
 pub struct Assets {
@@ -90,6 +129,8 @@ pub struct Game {
     scratch: AnimScratch,
     bones: Vec<Vec<Mat4>>,
     rules: Rules,
+    items: Vec<Item>,
+    next_item: u16,
 }
 
 fn clean_name(raw: &str) -> String {
@@ -110,7 +151,7 @@ fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
 impl Game {
     /// `a` is shared by every room on the server.
     pub fn new(a: Rc<Assets>) -> Game {
-        Game { a, players: BTreeMap::new(), tick: 0, events: Vec::new(), rng: 0x1234_5678, spawn_cursor: [0, 0], scratch: AnimScratch::default(), bones: Vec::new(), rules: Rules::default() }
+        Game { a, players: BTreeMap::new(), tick: 0, events: Vec::new(), rng: 0x1234_5678, spawn_cursor: [0, 0], scratch: AnimScratch::default(), bones: Vec::new(), rules: Rules::default(), items: Vec::new(), next_item: 0 }
     }
 
     pub fn player_count(&self) -> usize {
@@ -246,9 +287,14 @@ impl Game {
         if let ClientMsg::Buy { item } = m {
             return self.buy(id, item).map(|text| ServerMsg::Notice { text });
         }
+        if let ClientMsg::Drop = m {
+            let current = self.players.get(&id).filter(|p| p.actor.alive)?.actor.loadout.current;
+            self.drop_weapon(id, current, false);
+            return None;
+        }
         let p = self.players.get_mut(&id)?;
         match m {
-            ClientMsg::Hello { .. } | ClientMsg::Rename { .. } | ClientMsg::JoinTeam { .. } | ClientMsg::Buy { .. } => None,
+            ClientMsg::Hello { .. } | ClientMsg::Rename { .. } | ClientMsg::JoinTeam { .. } | ClientMsg::Buy { .. } | ClientMsg::Drop => None,
             ClientMsg::Ping { client_time, rtt_ms } => {
                 p.ping_ms = rtt_ms;
                 Some(ServerMsg::Pong { client_time })
@@ -311,6 +357,7 @@ impl Game {
             buy::PRIMARY_AMMO..=buy::SECONDARY_AMMO_FULL => item_sound::AMMO,
             _ => item_sound::WEAPON,
         };
+        let mut replaced = None;
         let r = match item {
             buy::VEST if actor.armor >= 100.0 => Err("You already have kevlar!".into()),
             buy::VEST => pay(650).map(|_| actor.armor = 100.0),
@@ -349,15 +396,9 @@ impl Game {
                     if actor.loadout.owns(i) {
                         Err("You already own that weapon.".into())
                     } else {
-                        pay(d.buy.as_ref().map_or(0, |b| b.price)).map(|_| {
-                            // The replaced gun leaves with all its ammo (CS DropPlayerItem packs it);
-                            // a bought gun comes with a full magazine and no spare ammo.
-                            if let Some((old, _)) = actor.loadout.give(&a.defs, i) {
-                                if let Some(ai) = a.defs[old].ammo_index {
-                                    actor.loadout.ammo[ai] = 0;
-                                }
-                            }
-                        })
+                        // A bought gun comes with a full magazine; the one it replaces is dropped
+                        // (CS DropPlayerItem: thrown forward, the spare ammo stays with the player).
+                        pay(d.buy.as_ref().map_or(0, |b| b.price)).map(|_| replaced = actor.loadout.give(&a.defs, i))
                     }
                 }
                 _ => Err("You cannot buy this item!".into()),
@@ -368,7 +409,82 @@ impl Game {
         if bought {
             self.events.push(GameEvent::Item { player: id, sound });
         }
+        if let Some((old, state)) = replaced {
+            self.spawn_item(id, old, state.clip, state.alt, 0, false);
+        }
         r.err()
+    }
+
+    /// Throw `def` out of player `id`'s hands into the world. `death`: CS PackDeadPlayerItems
+    /// (falls with 3/4 of the body's velocity and takes all its ammo type along); otherwise CS
+    /// DropPlayerItem (thrown forward at 400 u/s, the spare ammo stays). Only guns drop.
+    fn drop_weapon(&mut self, id: u8, def: usize, death: bool) {
+        let a = Rc::clone(&self.a);
+        let Some(p) = self.players.get_mut(&id) else { return };
+        let l = &mut p.actor.loadout;
+        if !l.owns(def) || !matches!(a.defs[def].slot, slot::PRIMARY | slot::PISTOL) {
+            return;
+        }
+        let (clip, alt) = (l.weapons[def].clip, l.weapons[def].alt);
+        let ammo = match a.defs[def].ammo_index {
+            Some(ai) if death => std::mem::take(&mut l.ammo[ai]),
+            _ => 0,
+        };
+        l.remove(&a.defs, def);
+        self.spawn_item(id, def, clip, alt, ammo, death);
+    }
+
+    /// Put a dropped gun in the world from player `id` (see `drop_weapon`).
+    #[allow(clippy::too_many_arguments)] // one dropped gun's full description
+    fn spawn_item(&mut self, id: u8, def: usize, clip: u32, alt: bool, ammo: u32, death: bool) {
+        let Some(p) = self.players.get(&id) else { return };
+        let (s, yaw) = (&p.actor.state, p.last_cmd.yaw);
+        let (origin, velocity) = if death {
+            (s.origin, s.velocity * 0.75)
+        } else {
+            // CS throws along the player's model angles, whose pitch is a third of the view's.
+            let (fwd, _, _) = angle_vectors(p.last_cmd.pitch / 3.0, yaw);
+            (self.a.world.trace(s.origin, s.origin + fwd * 10.0, Hull::Point).end, fwd * 400.0)
+        };
+        if self.items.len() >= MAX_ITEMS {
+            self.items.remove(0);
+        }
+        self.next_item = self.next_item.wrapping_add(1);
+        self.items.push(Item { id: self.next_item, def, clip, alt, ammo, origin, velocity, yaw, on_ground: false, expires: self.tick + ITEM_STAY_TICKS });
+    }
+
+    /// Dropped guns fall, expire, and go to the first living player touching them who has that
+    /// slot free (CS weaponbox Touch: only once landed; the player's box touching the item).
+    fn run_items(&mut self) {
+        let a = Rc::clone(&self.a);
+        let tick = self.tick;
+        self.items.retain(|it| it.expires > tick);
+        for it in self.items.iter_mut().filter(|it| !it.on_ground) {
+            it.on_ground = toss(&*a.world, &mut it.origin, &mut it.velocity, Hull::Point);
+        }
+        let mut i = 0;
+        while i < self.items.len() {
+            let it = &self.items[i];
+            let slot = a.defs[it.def].slot;
+            let taker = it.on_ground.then(|| {
+                self.players.iter().find(|(_, p)| {
+                    let (o, half) = (p.actor.state.origin, Vec3::new(17.0, 17.0, if p.actor.state.ducked { 19.0 } else { 37.0 }));
+                    p.actor.alive && p.team != team::SPEC && (it.origin - o).abs().cmple(half).all() && p.actor.loadout.in_slot(&a.defs, slot).is_none()
+                })
+            });
+            let Some((&id, _)) = taker.flatten() else {
+                i += 1;
+                continue;
+            };
+            let it = self.items.remove(i);
+            let l = &mut self.players.get_mut(&id).expect("found").actor.loadout;
+            l.give(&a.defs, it.def);
+            (l.weapons[it.def].clip, l.weapons[it.def].alt) = (it.clip, it.alt);
+            if let Some(ai) = a.defs[it.def].ammo_index {
+                l.ammo[ai] = (l.ammo[ai] + it.ammo).min(a.ammo[ai].max);
+            }
+            self.events.push(GameEvent::Item { player: id, sound: item_sound::WEAPON });
+        }
     }
 
     /// Pose of player `p` at fractional server tick `t` from its history (lag compensation).
@@ -458,7 +574,15 @@ impl Game {
 
     fn kill(&mut self, victim: u8, killer: u8, weapon: u8, hit_group: i32, ducked: bool, variant: u32) {
         let tick = self.tick;
+        // CS PackDeadPlayerItems: the best gun (primary, else pistol) drops with its ammo.
+        let defs = &self.a.defs;
+        if let Some(gun) = self.players.get(&victim).and_then(|v| v.actor.loadout.in_slot(defs, slot::PRIMARY).or_else(|| v.actor.loadout.in_slot(defs, slot::PISTOL))) {
+            self.drop_weapon(victim, gun, true);
+        }
         if let Some(v) = self.players.get_mut(&victim) {
+            // The body drops straight down (`fall_bodies`).
+            v.actor.state.velocity.x = 0.0;
+            v.actor.state.velocity.y = 0.0;
             v.deaths += 1;
             v.died_tick = Some(tick);
             v.death_seq = death_sequence(hit_group, ducked, variant);
@@ -493,7 +617,11 @@ impl Game {
                 let Some((seq, cmd, view_tick)) = p.queue.pop_front() else { break };
                 p.cmds_run += 1;
                 p.last_seq = seq;
-                p.last_cmd = cmd;
+                // A body keeps the view it died with: a dead player looking around while
+                // spectating must not turn its corpse.
+                if p.actor.alive {
+                    p.last_cmd = cmd;
+                }
                 weapon_events.clear();
                 let r = run_cmd(&world, &self.a.defs, &mut p.actor, &cmd, seq, &mut weapon_events);
                 for e in &weapon_events {
@@ -552,6 +680,7 @@ impl Game {
             match action {
                 Action::StartRound { new_match } => {
                     self.spawn_cursor = [0, 0];
+                    self.items.clear(); // CS CleanUpMap
                     // Who keeps their loadout is decided first; then everyone leaves the map so
                     // nobody's old position blocks a spawn point.
                     let mut placing = Vec::new();
@@ -601,6 +730,13 @@ impl Game {
                 }
             }
         }
+        self.run_items();
+        // Bodies of players who died in the air fall to the ground (CS corpses are tossed).
+        let world = &*self.a.world;
+        for p in self.players.values_mut().filter(|p| p.died_tick.is_some() && !p.actor.state.on_ground) {
+            let s = &mut p.actor.state;
+            s.on_ground = toss(world, &mut s.origin, &mut s.velocity, if s.ducked { Hull::Duck } else { Hull::Stand });
+        }
         self.run_rules();
         // Animation clocks and lag-compensation history.
         let tick = self.tick;
@@ -649,10 +785,11 @@ impl Game {
                 .collect();
             let events = std::mem::take(&mut self.events);
             let round = RoundInfo { phase: self.rules.phase, time_left: self.rules.time_left(self.tick), score: self.rules.score, money: 0, can_buy: false };
+            let items: Vec<ItemSnap> = self.items.iter().map(|it| ItemSnap { id: it.id, weapon: it.def as u8, origin: it.origin, yaw: it.yaw }).collect();
             for (&id, p) in &self.players {
                 let players = all.iter().filter(|s| s.id != id).cloned().collect();
                 let round = RoundInfo { money: p.money.min(u16::MAX as u32) as u16, can_buy: self.can_buy(p), ..round };
-                out.push((id, ServerMsg::Snapshot(Snapshot { tick: self.tick, ack_seq: p.last_seq, you: Some(p.actor.clone()), round, players, events: events.clone() })));
+                out.push((id, ServerMsg::Snapshot(Snapshot { tick: self.tick, ack_seq: p.last_seq, you: Some(p.actor.clone()), round, players, items: items.clone(), events: events.clone() })));
             }
         }
         if self.tick.is_multiple_of(TICK_RATE) {
@@ -1001,6 +1138,61 @@ pub(crate) mod tests {
             g.tick();
         }
         assert!(notice(&mut g, t, buy::NVG).starts_with("90 seconds have passed."));
+    }
+
+    #[test]
+    fn weapons_drop_fly_land_and_get_picked_up() {
+        let Some(a) = assets() else { return };
+        let mut g = Game::new(Rc::new(a));
+        let (t, ct) = (enter(&mut g, "t"), enter(&mut g, "ct"));
+        go_live(&mut g);
+        let def = |g: &Game, id: &str| g.a.defs.iter().position(|d| d.id == id).unwrap();
+        let (ak, famas) = (def(&g, "ak47"), def(&g, "famas"));
+        let ak_ammo = g.a.defs[ak].ammo_index.unwrap();
+        // Buying over the gun in hand drops it and puts the new one in hand.
+        g.players.get_mut(&ct).unwrap().money = 16000;
+        assert_eq!(g.message(ct, ClientMsg::Buy { item: famas as u8 }), None);
+        let l = &g.players[&ct].actor.loadout;
+        assert!(l.current == famas && !l.owns(ak) && g.items.len() == 1, "famas in hand, the AK thrown");
+        // G throws the gun forward; the spare ammo stays with the player.
+        g.message(t, ClientMsg::Drop);
+        let p = &g.players[&t];
+        assert!(!p.actor.loadout.owns(ak) && p.actor.loadout.current == def(&g, "glock18") && p.actor.loadout.ammo[ak_ammo] == 90);
+        let start = g.items[1].origin;
+        for _ in 0..64 {
+            g.tick();
+        }
+        let it = &g.items[1];
+        assert!(it.on_ground && it.origin.z < 1.0 && it.origin.x > start.x + 50.0, "flew forward and landed: {:?}", it.origin);
+        // The knife can't be dropped.
+        g.players.get_mut(&t).unwrap().actor.loadout.current = def(&g, "knife");
+        g.message(t, ClientMsg::Drop);
+        assert!(g.players[&t].actor.loadout.owns(def(&g, "knife")) && g.items.len() == 2);
+        // A player with a free primary slot standing on it takes it, magazine and all.
+        let at = g.items[1].origin + Vec3::Z * 36.0;
+        g.players.get_mut(&t).unwrap().actor.state.origin = at;
+        g.tick();
+        assert!(g.players[&t].actor.loadout.owns(ak) && g.items.len() == 1 && g.players[&t].actor.loadout.weapons[ak].clip == 30);
+        // ... but not with that slot full: the CT holds a famas.
+        let at = g.items[0].origin + Vec3::Z * 36.0;
+        g.players.get_mut(&ct).unwrap().actor.state.origin = at;
+        g.tick();
+        assert_eq!(g.items.len(), 1);
+        // Dying drops the best gun with its ammo; the body keeps the view it died with.
+        let yaw = g.players[&t].last_cmd.yaw;
+        g.players.get_mut(&t).unwrap().actor.damage(f32::INFINITY);
+        g.kill(t, ct, famas as u8, 2, false, 0);
+        let it = g.items.last().unwrap();
+        assert!(it.def == ak && it.ammo == 90 && g.players[&t].actor.loadout.ammo[ak_ammo] == 0);
+        let seq = g.players[&t].last_queued + 1;
+        g.message(t, ClientMsg::Input { view_tick: g.tick as f64, first_seq: seq, cmds: vec![PlayerCmd { yaw: yaw + 90.0, ..Default::default() }] });
+        g.tick();
+        assert_eq!(g.players[&t].last_cmd.yaw, yaw, "a spectating dead player doesn't turn its body");
+        // A new round clears the map.
+        while g.rules.phase != phase::FREEZE {
+            g.tick();
+        }
+        assert!(g.items.is_empty());
     }
 
     #[test]

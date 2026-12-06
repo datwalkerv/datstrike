@@ -1,4 +1,4 @@
-//! Builds the real dust2 world from the baked pak (`assets/baked/de_dust2.pak`, see README).
+//! Builds the real dust2 world from the baked pak (`assets/baked/de_dust2.pak`, see docs/DEVELOPMENT.md).
 
 use client::camera::Camera;
 use client::vis::{Frustum, VisState};

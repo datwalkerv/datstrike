@@ -6,7 +6,7 @@ export interface Paks { map: Uint8Array; common: Uint8Array }
 
 async function fetchBytes(url: string, onBytes: (n: number, total: number) => void): Promise<Uint8Array> {
   const res = await fetch(url);
-  if (!res.ok || !res.body) throw new Error(`${url}: HTTP ${res.status}. In dev, bake the assets first (README "Commands").`);
+  if (!res.ok || !res.body) throw new Error(`${url}: HTTP ${res.status}. In dev, bake the assets first (docs/DEVELOPMENT.md "Commands").`);
   const total = Number(res.headers.get("Content-Length")) || 0;
   const chunks: Uint8Array[] = [];
   let got = 0;

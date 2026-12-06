@@ -273,11 +273,16 @@ impl Loadout {
             .flatten()
             .filter(|&o| o != i)
             .map(|o| (o, self.weapons[o]));
+        let in_hand = old.is_some_and(|(o, _)| o == self.current);
         if let Some((o, _)) = old {
             self.remove(defs, o);
         }
         self.owned |= 1 << i;
         self.weapons[i] = WeaponState::new(&d.combat);
+        // Replacing the gun in hand (buying over it) puts the new one in hand, as CS deploys it.
+        if in_hand {
+            self.current = i;
+        }
         old
     }
 

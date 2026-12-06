@@ -24,7 +24,7 @@ function gameData(): Plugin {
       const lines = Object.entries(PAKS).map(([key, file]) => {
         if (!build) return `export const ${key}Url = "/dev-assets/${file}";`;
         const path = resolve(BAKED, file);
-        if (!existsSync(path)) this.error(`${path} is missing: bake the assets first (README "Commands")`);
+        if (!existsSync(path)) this.error(`${path} is missing: bake the assets first (docs/DEVELOPMENT.md "Commands")`);
         const source = zstdCompressSync(readFileSync(path), { params: { [constants.ZSTD_c_compressionLevel]: 19 } });
         const ref = this.emitFile({ type: "asset", name: `${file}.zst`, source });
         return `export const ${key}Url = import.meta.ROLLUP_FILE_URL_${ref};`;

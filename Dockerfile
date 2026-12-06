@@ -1,5 +1,5 @@
 # DatStrike game server. Build context: the repo root, with the baked paks in assets/baked
-# (bake them first; see README "Deployment"). The image contains the server binary and the paks.
+# (bake them first; see docs/DEVELOPMENT.md "Deployment"). The image contains the server binary and the paks.
 FROM rust:1-slim-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./

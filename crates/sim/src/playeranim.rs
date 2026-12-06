@@ -26,6 +26,7 @@ pub enum Upper {
 const GAIT_FADE: f32 = 0.15;
 /// Legs turn toward the movement direction at this rate (degrees per second).
 const GAIT_TURN: f32 = 720.0;
+const MAX_TWIST: f32 = 120.0;
 /// Legs run backwards (facing away from the movement) past this angle from the view, and turn
 /// forwards again below `BACK_EXIT` (hysteresis, so strafing doesn't flicker).
 const BACK_ENTER: f32 = 100.0;
@@ -169,7 +170,12 @@ impl PlayerAnim {
         };
         let cur = self.gait_yaw.unwrap_or(input.yaw);
         let d = angle_diff(target, cur);
-        self.gait_yaw = Some((cur + d.clamp(-GAIT_TURN * dt, GAIT_TURN * dt)).rem_euclid(360.0));
+        let gait = cur + d.clamp(-GAIT_TURN * dt, GAIT_TURN * dt);
+        // The torso twists at most 120° from the legs (GoldSrc: 4 spine controllers of ±30°);
+        // past that, e.g. after a flick, the legs are pulled round instead.
+        let twist = angle_diff(input.yaw, gait);
+        let gait = if twist.abs() > MAX_TWIST { input.yaw - MAX_TWIST * twist.signum() } else { gait };
+        self.gait_yaw = Some(gait.rem_euclid(360.0));
 
         let seq = gait_sequence(mdl, input);
         if let Some(old) = self.gait.filter(|&g| g as usize != seq) {
@@ -324,6 +330,16 @@ mod tests {
         let gun = w.bones.iter().position(|b| b.name == "Line02").unwrap();
         let d = wb[gun].w_axis.truncate().distance(bones[hand].w_axis.truncate());
         assert!(d < 40.0, "gun {d} units from the hand");
+    }
+
+    #[test]
+    fn a_flick_twists_the_torso_at_most_120_degrees() {
+        let Some(pl) = load("models/players/urban/urban.mdl") else { return };
+        let mut anim = PlayerAnim::default();
+        anim.advance(&pl, &input(Vec3::ZERO), 0.1);
+        anim.advance(&pl, &AnimInput { yaw: 179.0, ..input(Vec3::ZERO) }, 1.0 / 64.0);
+        let twist = angle_diff(179.0, anim.gait_yaw.unwrap());
+        assert!(twist.abs() <= MAX_TWIST + 0.01, "torso twisted {twist}°");
     }
 
     fn input(velocity: Vec3) -> AnimInput<'static> {

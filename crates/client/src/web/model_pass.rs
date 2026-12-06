@@ -12,7 +12,8 @@ use wgpu::util::DeviceExt;
 const INSTANCE_SIZE: u64 = 64 + 16 + 16 + 64 * MAX_BONES as u64;
 /// Dynamic offsets must be multiples of 256.
 const STRIDE: u64 = INSTANCE_SIZE.div_ceil(256) * 256;
-pub const MAX_INSTANCES: usize = 64;
+/// 32 players with their guns, up to `MAX_ITEMS` (64) dropped guns, and the viewmodel.
+pub const MAX_INSTANCES: usize = 160;
 
 pub type ModelId = usize;
 

@@ -44,6 +44,7 @@ const SMOOTH_RATE: f32 = 15.0;
 /// Movement events for sound.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MoveEvent {
+    /// Left the ground moving at least `STEP_MIN_SPEED` (CS `PM_Jump`: a standing jump is silent).
     Jump,
     /// Downward speed at impact.
     Land(f32),
@@ -228,9 +229,12 @@ impl LocalPlayer {
         let before = feet(&self.actor.state);
         // A weapon just given (bought) better than the one we want comes out, as CS does when the
         // new item outweighs the active one (`FShouldSwitchWeapon`): a primary over a pistol or knife.
+        // A gun replacing the one we want (bought over it) comes out in its place.
         let gained = server.loadout.owned & !self.actor.loadout.owned;
-        let want = defs.get(self.wanted_weapon as usize).map_or(u8::MAX, |d| d.slot);
-        if let Some(i) = (0..defs.len()).filter(|&i| gained & (1 << i) != 0).min_by_key(|&i| defs[i].slot).filter(|&i| defs[i].slot < want && self.actor.loadout.owns(self.wanted_weapon as usize)) {
+        let wanted = self.wanted_weapon as usize;
+        let want = defs.get(wanted).map_or(u8::MAX, |d| d.slot);
+        let replaced = self.actor.loadout.owns(wanted) && !server.loadout.owns(wanted);
+        if let Some(i) = (0..defs.len()).filter(|&i| gained & (1 << i) != 0).min_by_key(|&i| defs[i].slot).filter(|&i| (defs[i].slot < want && !replaced) || (replaced && defs[i].slot == want)) {
             self.wanted_weapon = i as u8;
         }
         self.actor = server;
@@ -304,7 +308,7 @@ impl LocalPlayer {
 
     fn movement_events(&mut self, before: &PlayerState, landed: Option<f32>) {
         let s = &self.actor.state;
-        if before.on_ground && !s.on_ground && s.velocity.z > 200.0 {
+        if before.on_ground && !s.on_ground && s.velocity.z > 200.0 && s.velocity.truncate().length() >= STEP_MIN_SPEED {
             self.events.push(MoveEvent::Jump);
         }
         if let Some(speed) = landed {
@@ -543,5 +547,9 @@ mod tests {
         server.loadout.give(d, id("deagle"));
         p.reconcile(&w, d, 0, server.clone());
         assert_eq!(p.wanted_weapon as usize, id("m4a1"), "a pistol doesn't replace the rifle in hand");
+        // Buying a rifle over the rifle in hand: the new one comes out, not the pistol.
+        server.loadout.give(d, id("famas"));
+        p.reconcile(&w, d, 0, server.clone());
+        assert_eq!(p.wanted_weapon as usize, id("famas"));
     }
 }

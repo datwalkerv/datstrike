@@ -111,9 +111,9 @@ impl Actor {
         }
         self.health -= amount;
         if self.health <= 0.0 {
+            // The velocity stays: the dropped gun flies with it, and the server lets the body fall.
             self.health = 0.0;
             self.alive = false;
-            self.state.velocity = glam::Vec3::ZERO;
             return true;
         }
         false
