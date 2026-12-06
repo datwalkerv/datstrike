@@ -2,7 +2,7 @@
 // from the settings screen (renderer: on the next start).
 import { Buttons } from "./input";
 
-export type Action = Exclude<keyof typeof Buttons, "ATTACK">;
+export type Action = Exclude<keyof typeof Buttons, "ATTACK" | "ATTACK2">;
 export const ACTIONS: Action[] = ["FORWARD", "BACK", "LEFT", "RIGHT", "JUMP", "DUCK", "WALK", "RELOAD"];
 
 export interface Settings {

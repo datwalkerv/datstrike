@@ -232,7 +232,14 @@ impl Game {
     }
 
     /// Resolve one shot by `shooter` as seen at `view_tick`.
-    fn shoot(&mut self, shooter: u8, shooter_team: u8, weapon: usize, origin: Vec3, dir: Vec3, view_tick: f64) {
+    /// Origin and yaw of player `p` at fractional tick `t` (nearest history entry).
+    fn placement_at(p: &Player, t: f64) -> Option<(Vec3, f32)> {
+        let i = p.history.partition_point(|e| (e.tick as f64) <= t);
+        p.history.get(i.saturating_sub(1)).or(p.history.back()).map(|h| (h.origin, h.yaw))
+    }
+
+    #[allow(clippy::too_many_arguments)] // one shot's full description
+    fn shoot(&mut self, shooter: u8, shooter_team: u8, weapon: usize, alt: bool, origin: Vec3, dir: Vec3, view_tick: f64) {
         let now = self.tick as f64;
         let t = view_tick.clamp(now - MAX_UNLAG as f64, now);
         let mut ids = Vec::new();
@@ -250,9 +257,20 @@ impl Game {
             }
         }
         let targets = ids.iter().zip(&bones).map(|(&id, b)| Target { id: id as usize, hitboxes: &self.a.models[self.players[&id].model as usize].hitboxes, bones: b });
-        let c = &self.a.defs[weapon].combat;
+        let c = self.a.defs[weapon].mode(alt).combat;
         let hit = hitscan(&*self.a.world, targets, origin, dir, c.range);
-        let dmg = hit.target.map(|(_, g)| hit_damage(c, hit.distance, g));
+        let mut dmg = hit.target.map(|(_, g)| hit_damage(c, hit.distance, g));
+        // CS knife backstab: the victim faces away from the attacker (2D dot of their facing with
+        // the attacker-to-victim line > 0.8), at the time the attacker saw them.
+        if let (Some(mult), Some((victim, _)), Some(d)) = (c.backstab, hit.target, dmg.as_mut()) {
+            if let Some((at, yaw)) = self.players.get(&(victim as u8)).and_then(|v| Self::placement_at(v, t)) {
+                let los = (at - origin).truncate().normalize_or_zero();
+                let facing = glam::Vec2::from_angle(yaw.to_radians());
+                if los.dot(facing) > 0.8 {
+                    *d *= mult;
+                }
+            }
+        }
         self.bones = bones;
         self.scratch = scratch;
 
@@ -308,8 +326,8 @@ impl Game {
                 weapon_events.clear();
                 let r = run_cmd(&world, &self.a.defs, &mut p.actor, &cmd, seq, &mut weapon_events);
                 for e in &weapon_events {
-                    if let WeaponEvent::Fire { weapon, origin, dir } = *e {
-                        shots.push((weapon, origin, dir, view_tick));
+                    if let WeaponEvent::Fire { weapon, origin, dir, alt } = *e {
+                        shots.push((weapon, origin, dir, alt, view_tick));
                     }
                 }
                 if r.fell_to_death {
@@ -319,9 +337,9 @@ impl Game {
             }
         }
         let team = self.players[&id].team;
-        for (weapon, origin, dir, view_tick) in shots {
-            self.events.push(GameEvent::Shot { player: id, weapon: weapon as u8 });
-            self.shoot(id, team, weapon, origin, dir, view_tick);
+        for (weapon, origin, dir, alt, view_tick) in shots {
+            self.events.push(GameEvent::Shot { player: id, weapon: weapon as u8, alt });
+            self.shoot(id, team, weapon, alt, origin, dir, view_tick);
         }
         if fell {
             let variant = self.random();
@@ -546,6 +564,35 @@ pub(crate) mod tests {
         let ev = play(&mut g, 2, fire, &[t, ct], 0.0);
         assert!(ev.iter().any(|e| matches!(e, GameEvent::Shot { .. })));
         assert!(!hits(&ev), "current-time shot misses the moved target");
+    }
+
+    /// T walks into CT (who faces `ct_yaw`) with the knife and stabs once. Returns the stab's
+    /// damage (without the hitgroup multiplier) and whether CT died.
+    fn stab(ct_yaw: f32) -> Option<(f32, bool)> {
+        let a = assets()?;
+        let mut g = Game::new(Rc::new(a));
+        let (t, _) = g.join(&hello("t")).unwrap();
+        let (ct, _) = g.join(&hello("ct")).unwrap();
+        let knife = g.a.defs.iter().position(|d| d.id == "knife").unwrap() as u8;
+        // Walk east until the player boxes touch (CT stands still), aiming at the chest.
+        let walk = |id: u8, _| if id == t { PlayerCmd { forward: 1.0, yaw: 0.0, pitch: 20.0, weapon: knife, ..Default::default() } } else { PlayerCmd { yaw: ct_yaw, weapon: knife, ..Default::default() } };
+        play(&mut g, 192, walk, &[t, ct], 0.0);
+        let stab = |id: u8, s| if id == t { PlayerCmd { buttons: buttons::ATTACK2, forward: 0.0, ..walk(id, s) } } else { walk(id, s) };
+        let ev = play(&mut g, 8, stab, &[t, ct], 0.0);
+        assert!(ev.iter().any(|e| matches!(e, GameEvent::Shot { alt: true, .. })), "{ev:?}");
+        // Damage before the hitgroup multiplier: front and back hit different body parts.
+        let dmg = ev.iter().find_map(|e| if let GameEvent::Hit { damage, group, .. } = e { Some(*damage / sim::combat::group_multiplier(*group as i32)) } else { None }).expect("stab hits");
+        Some((dmg, !g.players[&ct].actor.alive))
+    }
+
+    #[test]
+    fn knife_stab_from_behind_does_triple_damage() {
+        let Some((front, front_kill)) = stab(180.0) else { return };
+        let (back, back_kill) = stab(0.0).unwrap();
+        assert_eq!(front, 65.0);
+        assert!(!front_kill);
+        assert_eq!(back, 195.0, "backstab");
+        assert!(back_kill);
     }
 
     #[test]

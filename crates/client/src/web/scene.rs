@@ -4,7 +4,7 @@
 use super::audio::Audio;
 use super::model_pass::{Lighting, ModelId, ModelPass};
 use super::gpu::Gpu;
-use crate::anim::{build_matrices, sample, BonePose};
+use crate::anim::{build_matrices, find_sequence, sample, BonePose};
 use crate::camera::Camera;
 use crate::lightpoint::light_at;
 use crate::model::ModelMesh;
@@ -15,7 +15,7 @@ use formats::{bsp::Bsp, mdl::Mdl, pak::Pak};
 use glam::{Mat4, Vec3};
 use sim::combat::{group, Target, WeaponEvent, MAX_HEALTH};
 use sim::protocol::PlayerSnap;
-use sim::weapons::{WeaponDef, WeaponDefs};
+use sim::weapons::{Secondary, WeaponDef, WeaponDefs};
 use std::collections::HashMap;
 
 pub use sim::player::PLAYER_MODELS;
@@ -35,6 +35,18 @@ struct Weapon {
     view: usize,
     held: usize,
     seqs: ViewSequences,
+    /// Secondary mode's set (silenced M4, knife stab) and the silencer on/off sequences.
+    alt_seqs: Option<ViewSequences>,
+    attach: Option<(usize, usize)>,
+}
+
+impl Weapon {
+    fn seqs(&self, alt: bool) -> &ViewSequences {
+        match &self.alt_seqs {
+            Some(a) if alt => a,
+            _ => &self.seqs,
+        }
+    }
 }
 
 /// A third-person player: an offline target dummy (no AI; bots are out of scope) or a
@@ -65,6 +77,8 @@ pub struct Scene {
     models: Vec<Loaded>,
     weapons: Vec<Weapon>,
     current: usize,
+    /// The current weapon's silencer is on (selects its secondary sequence set).
+    silenced: bool,
     view_anim: ViewAnim,
     time: f32,
     dummies: Vec<Puppet>,
@@ -105,14 +119,24 @@ impl Scene {
         for def in defs.weapons {
             let view = load_model(gpu, pass, &pak, &def.view_model, &mut index, &mut models)?;
             let held = load_model(gpu, pass, &pak, &def.player_model, &mut index, &mut models)?;
-            let seqs = ViewSequences::resolve(&def, &models[view].mdl)?;
-            weapons.push(Weapon { def, view, held, seqs });
+            let mdl = &models[view].mdl;
+            let seqs = ViewSequences::resolve(&def.sequences, &def, mdl)?;
+            let alt_seqs = if def.secondary.is_some() { Some(ViewSequences::resolve(def.mode(true).sequences, &def, mdl)?) } else { None };
+            let attach = match &def.secondary {
+                Some(Secondary::Silencer { attach, detach, .. }) => {
+                    let find = |n: &str| find_sequence(mdl, n).ok_or_else(|| format!("{}: sequence {n:?} not in {}", def.id, def.view_model));
+                    Some((find(attach)?, find(detach)?))
+                }
+                _ => None,
+            };
+            weapons.push(Weapon { def, view, held, seqs, alt_seqs, attach });
         }
         let view_anim = ViewAnim::new(&weapons[0].seqs);
         Ok(Scene {
             models,
             weapons,
             current: 0,
+            silenced: false,
             view_anim,
             time: 0.0,
             dummies: Vec::new(),
@@ -143,12 +167,15 @@ impl Scene {
 
     /// Show the simulation's current weapon (plays the draw animation when it changes, also when
     /// the change came from the server rather than a local event).
-    pub fn sync_weapon(&mut self, current: usize) {
+    pub fn sync_weapon(&mut self, current: usize, silenced: bool) {
         if current < self.weapons.len() && current != self.current {
             self.current = current;
-            self.view_anim.play(&self.weapons[current].seqs, Action::Draw);
+            self.silenced = silenced;
+            self.view_anim.play(self.weapons[current].seqs(silenced), Action::Draw);
         }
+        self.silenced = silenced;
     }
+
 
     fn puppet(&self, id: u8, model: usize, weapon: usize) -> Puppet {
         let model = model.min(PLAYER_MODELS.len() - 1);
@@ -199,9 +226,9 @@ impl Scene {
     }
 
     /// A networked player's gunshot, heard at its position.
-    pub fn remote_fire(&mut self, id: u8, weapon: usize, audio: &mut Option<Audio>) {
+    pub fn remote_fire(&mut self, id: u8, weapon: usize, alt: bool, audio: &mut Option<Audio>) {
         let (Some(at), Some(w)) = (self.remote_origin(id), self.weapons.get(weapon)) else { return };
-        let fire = w.def.sounds.fire.clone();
+        let fire = w.def.mode(alt).sounds.fire.clone();
         if let (Some(snd), Some(a)) = (self.pick(&fire), audio.as_mut()) {
             a.play(snd, Some(at), 1.0);
         }
@@ -231,11 +258,11 @@ impl Scene {
         match *e {
             WeaponEvent::Deploy { weapon } => {
                 self.current = weapon;
-                self.view_anim.play(&self.weapons[weapon].seqs, Action::Draw);
+                self.view_anim.play(self.weapons[weapon].seqs(self.silenced), Action::Draw);
             }
-            WeaponEvent::Fire { weapon, .. } => {
-                self.view_anim.play(&self.weapons[weapon].seqs, Action::Shoot);
-                let fire = self.weapons[weapon].def.sounds.fire.clone();
+            WeaponEvent::Fire { weapon, alt, .. } => {
+                self.view_anim.play(self.weapons[weapon].seqs(alt), Action::Shoot);
+                let fire = self.weapons[weapon].def.mode(alt).sounds.fire.clone();
                 if let Some(snd) = self.pick(&fire) {
                     play(snd, 1.0);
                 }
@@ -245,13 +272,19 @@ impl Scene {
                     play(snd, 0.8);
                 }
             }
-            WeaponEvent::Reload { weapon } => self.view_anim.play(&self.weapons[weapon].seqs, Action::Reload),
+            WeaponEvent::Reload { weapon } => self.view_anim.play(self.weapons[weapon].seqs(self.silenced), Action::Reload),
+            WeaponEvent::Silencer { weapon, on } => {
+                self.silenced = on;
+                if let Some((attach, detach)) = self.weapons[weapon].attach {
+                    self.view_anim.play_seq(if on { attach } else { detach });
+                }
+            }
         }
     }
 
     /// Melee impact sound for a knife-type weapon (`hit` on a player, `hit_wall` on the world).
-    pub fn melee_sound(&mut self, weapon: usize, on_player: bool, at: Vec3, audio: &mut Option<Audio>) {
-        let s = &self.weapons[weapon].def.sounds;
+    pub fn melee_sound(&mut self, weapon: usize, alt: bool, on_player: bool, at: Vec3, audio: &mut Option<Audio>) {
+        let s = self.weapons[weapon].def.mode(alt).sounds;
         let list = if on_player { s.hit.clone() } else { s.hit_wall.clone() };
         if let (Some(snd), Some(a)) = (self.pick(&list), audio.as_mut()) {
             a.play(snd, Some(at), 1.0);
@@ -263,7 +296,7 @@ impl Scene {
         self.time += dt;
         let w = &self.weapons[self.current];
         self.sounds.clear();
-        self.view_anim.update(&self.models[w.view].mdl, &w.seqs, dt, &mut self.sounds);
+        self.view_anim.update(&self.models[w.view].mdl, w.seqs(self.silenced), dt, &mut self.sounds);
         if let Some(a) = audio {
             for s in &self.sounds {
                 a.play(s, None, 0.8);

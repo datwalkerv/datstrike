@@ -1,6 +1,6 @@
 // Keyboard/mouse state folded into the per-frame numbers Engine.frame() takes.
 // Bits must match crates/client/src/player.rs `buttons`.
-export const Buttons = { FORWARD: 1, BACK: 2, LEFT: 4, RIGHT: 8, JUMP: 16, DUCK: 32, WALK: 64, ATTACK: 128, RELOAD: 256 } as const;
+export const Buttons = { FORWARD: 1, BACK: 2, LEFT: 4, RIGHT: 8, JUMP: 16, DUCK: 32, WALK: 64, ATTACK: 128, RELOAD: 256, ATTACK2: 512 } as const;
 
 /** GoldSrc `m_yaw`/`m_pitch`: degrees per mouse count at sensitivity 1. */
 const M_YAW = 0.022;
@@ -20,8 +20,11 @@ export class Input {
     addEventListener("keydown", (e) => this.key(e, true));
     addEventListener("keyup", (e) => this.key(e, false));
     addEventListener("blur", () => (this.held = this.tapped = 0));
-    addEventListener("mousedown", (e) => e.button === 0 && this.set(Buttons.ATTACK, true));
-    addEventListener("mouseup", (e) => e.button === 0 && this.set(Buttons.ATTACK, false));
+    const mouse = (e: MouseEvent) => (e.button === 0 ? Buttons.ATTACK : e.button === 2 ? Buttons.ATTACK2 : 0);
+    addEventListener("mousedown", (e) => mouse(e) && this.set(mouse(e), true));
+    addEventListener("mouseup", (e) => mouse(e) && this.set(mouse(e), false));
+    // Right click is the secondary attack, never the browser's menu.
+    addEventListener("contextmenu", (e) => e.preventDefault());
     addEventListener("mousemove", (e) => {
       if (document.pointerLockElement !== this.canvas) return;
       this.dx += e.movementX;

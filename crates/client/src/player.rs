@@ -22,6 +22,7 @@ pub mod buttons {
     pub const WALK: u32 = 64;
     pub const ATTACK: u32 = 128;
     pub const RELOAD: u32 = 256;
+    pub const ATTACK2: u32 = 512;
 }
 
 /// Seconds between death and respawn (offline; online the server decides, with the same delay).
@@ -98,6 +99,7 @@ pub fn to_cmd(b: u32, yaw: f32, pitch: f32, weapon: u8) -> PlayerCmd {
         (buttons::WALK, shared::buttons::WALK),
         (buttons::ATTACK, shared::buttons::ATTACK),
         (buttons::RELOAD, shared::buttons::RELOAD),
+        (buttons::ATTACK2, shared::buttons::ATTACK2),
     ] {
         if b & from != 0 {
             btn |= to;

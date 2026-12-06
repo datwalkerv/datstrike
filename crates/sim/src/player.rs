@@ -12,6 +12,8 @@ pub mod buttons {
     pub use crate::pmove::buttons::{DUCK, JUMP, WALK};
     pub const ATTACK: u8 = 8;
     pub const RELOAD: u8 = 16;
+    /// Right click: silencer toggle or alternate attack.
+    pub const ATTACK2: u8 = 32;
 }
 
 /// One simulation tick of input.
@@ -36,7 +38,7 @@ impl PlayerCmd {
         self.side = fin(self.side).clamp(-1.0, 1.0);
         self.yaw = fin(self.yaw).rem_euclid(360.0);
         self.pitch = fin(self.pitch).clamp(-89.0, 89.0);
-        self.buttons &= buttons::JUMP | buttons::DUCK | buttons::WALK | buttons::ATTACK | buttons::RELOAD;
+        self.buttons &= buttons::JUMP | buttons::DUCK | buttons::WALK | buttons::ATTACK | buttons::RELOAD | buttons::ATTACK2;
         if self.weapon as usize >= weapons {
             self.weapon = 0;
         }
@@ -117,6 +119,7 @@ pub fn run_cmd(world: &dyn Collide, defs: &[WeaponDef], a: &mut Actor, cmd: &Pla
     }
     let inp = WeaponInput {
         attack: cmd.buttons & buttons::ATTACK != 0,
+        attack2: cmd.buttons & buttons::ATTACK2 != 0,
         reload: cmd.buttons & buttons::RELOAD != 0,
         stance: a.stance(),
         eye: a.state.eye(),
@@ -167,6 +170,6 @@ mod tests {
     fn sanitize_clamps_hostile_input() {
         let c = PlayerCmd { forward: 50.0, side: f32::NAN, yaw: -90.0, pitch: 400.0, buttons: 0xFF, weapon: 9 }.sanitized(4);
         assert_eq!((c.forward, c.side, c.yaw, c.pitch, c.weapon), (1.0, 0.0, 270.0, 89.0, 0));
-        assert_eq!(c.buttons, 31);
+        assert_eq!(c.buttons, 63);
     }
 }

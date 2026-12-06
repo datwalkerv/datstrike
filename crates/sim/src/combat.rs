@@ -3,7 +3,7 @@
 //! server (authority) and the client (prediction) compute the same shots.
 
 use crate::trace::{Collide, Hull};
-use crate::weapons::{Accuracy, Combat, Kick, Recoil, WeaponDef};
+use crate::weapons::{Accuracy, Combat, Kick, Recoil, Secondary, WeaponDef};
 use formats::mdl::Hitbox;
 use glam::{Mat4, Vec2, Vec3};
 
@@ -77,6 +77,8 @@ pub struct WeaponState {
     pub(crate) accuracy: f32,
     pub(crate) last_fire: f64,
     pub(crate) kick_right: bool,
+    /// Secondary mode is on (a silencer is attached).
+    pub alt: bool,
 }
 
 impl WeaponState {
@@ -108,6 +110,8 @@ pub struct Stance {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WeaponInput {
     pub attack: bool,
+    /// Right click: the weapon's secondary (silencer toggle or alternate attack).
+    pub attack2: bool,
     pub reload: bool,
     pub stance: Stance,
     pub eye: Vec3,
@@ -119,7 +123,10 @@ pub struct WeaponInput {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WeaponEvent {
-    Fire { weapon: usize, origin: Vec3, dir: Vec3 },
+    /// `alt`: fired in the secondary mode (silenced, or the alternate attack); see `WeaponDef::mode`.
+    Fire { weapon: usize, origin: Vec3, dir: Vec3, alt: bool },
+    /// The silencer was attached (`on`) or detached.
+    Silencer { weapon: usize, on: bool },
     Empty { weapon: usize },
     Reload { weapon: usize },
     Deploy { weapon: usize },
@@ -133,15 +140,21 @@ pub struct Loadout {
     pub punch: Vec2,
     pub(crate) next_attack: f64,
     pub(crate) prev_attack: bool,
+    pub(crate) prev_attack2: bool,
 }
 
 impl Loadout {
     pub fn new(defs: &[WeaponDef]) -> Loadout {
-        Loadout { weapons: defs.iter().map(|d| WeaponState::new(&d.combat)).collect(), current: 0, punch: Vec2::ZERO, next_attack: 0.0, prev_attack: false }
+        Loadout { weapons: defs.iter().map(|d| WeaponState::new(&d.combat)).collect(), current: 0, punch: Vec2::ZERO, next_attack: 0.0, prev_attack: false, prev_attack2: false }
+    }
+
+    /// The numbers of weapon `i` in its current mode (silenced or not).
+    pub fn combat<'a>(&self, defs: &'a [WeaponDef], i: usize) -> &'a Combat {
+        defs[i].mode(self.weapons[i].alt).combat
     }
 
     pub fn max_speed(&self, defs: &[WeaponDef]) -> f32 {
-        defs[self.current].combat.max_speed
+        self.combat(defs, self.current).max_speed
     }
 
     /// Switch weapons; an unfinished reload is cancelled (CS behaviour).
@@ -161,8 +174,12 @@ impl Loadout {
 
     /// Spread for the next shot of the current weapon (also drives the HUD crosshair).
     pub fn spread(&self, defs: &[WeaponDef], stance: Stance) -> f32 {
-        let c = &defs[self.current].combat;
-        let w = &self.weapons[self.current];
+        spread(self.combat(defs, self.current), &self.weapons[self.current], stance)
+    }
+}
+
+fn spread(c: &Combat, w: &WeaponState, stance: Stance) -> f32 {
+    {
         let s = &c.spread;
         let pair = if !stance.on_ground {
             s.air
@@ -187,7 +204,9 @@ impl Loadout {
         };
         pair[0] + pair[1] * f
     }
+}
 
+impl Loadout {
     /// One simulation tick at time `t` (seconds), `dt` long.
     pub fn tick(&mut self, defs: &[WeaponDef], inp: &WeaponInput, t: f64, dt: f32, events: &mut Vec<WeaponEvent>) {
         // GoldSrc PM_DropPunchAngle.
@@ -196,8 +215,10 @@ impl Loadout {
 
         let fresh = inp.attack && !self.prev_attack;
         self.prev_attack = inp.attack;
+        let fresh2 = inp.attack2 && !self.prev_attack2;
+        self.prev_attack2 = inp.attack2;
         let i = self.current;
-        let c = &defs[i].combat;
+        let c = self.combat(defs, i);
         let w = &mut self.weapons[i];
 
         if let (Some(done), Some(size)) = (w.reload_done, c.clip) {
@@ -237,8 +258,24 @@ impl Loadout {
                     self.next_attack = t + 0.2;
                 }
             } else {
-                self.fire(defs, inp, t, dt, events);
+                self.fire(defs, inp, t, dt, false, events);
                 return;
+            }
+        }
+        if inp.attack2 {
+            match &defs[i].secondary {
+                Some(Secondary::Silencer { toggle_time, .. }) if fresh2 => {
+                    w.alt = !w.alt;
+                    w.shots = 0;
+                    self.next_attack = t + *toggle_time as f64;
+                    events.push(WeaponEvent::Silencer { weapon: i, on: w.alt });
+                    return;
+                }
+                Some(Secondary::Attack { combat, .. }) if combat.automatic || fresh2 => {
+                    self.fire(defs, inp, t, dt, true, events);
+                    return;
+                }
+                _ => {}
             }
         }
         // Auto-reload once the magazine is empty and the weapon is ready.
@@ -250,15 +287,17 @@ impl Loadout {
         }
     }
 
-    fn fire(&mut self, defs: &[WeaponDef], inp: &WeaponInput, t: f64, dt: f32, events: &mut Vec<WeaponEvent>) {
+    /// Fire the current weapon; `attack2`: the secondary attack (otherwise the active mode).
+    fn fire(&mut self, defs: &[WeaponDef], inp: &WeaponInput, t: f64, dt: f32, attack2: bool, events: &mut Vec<WeaponEvent>) {
         let i = self.current;
-        let c = &defs[i].combat;
-        let spread = self.spread(defs, inp.stance);
+        let alt = attack2 || self.weapons[i].alt;
+        let c = defs[i].mode(alt).combat;
+        let spread = spread(c, &self.weapons[i], inp.stance);
         let (fwd, right, up) = angle_vectors(inp.pitch + self.punch.x, inp.yaw + self.punch.y);
         let r = |n| shared_random(inp.seed, n) - 0.5;
         let (x, y) = (r(0) + r(1), r(2) + r(3));
         let dir = (fwd + right * (x * spread) + up * (y * spread)).normalize();
-        events.push(WeaponEvent::Fire { weapon: i, origin: inp.eye, dir });
+        events.push(WeaponEvent::Fire { weapon: i, origin: inp.eye, dir, alt });
 
         let w = &mut self.weapons[i];
         if c.clip.is_some() {
@@ -509,6 +548,66 @@ mod tests {
             run(&mut l, &d, 0, 64, |_| true, false)
         };
         assert_eq!(go(), go());
+    }
+
+    /// Like `run`, with right click held on the ticks `attack2` returns true.
+    fn run2(l: &mut Loadout, d: &[WeaponDef], t0: u32, ticks: u32, attack2: impl Fn(u32) -> bool) -> Vec<WeaponEvent> {
+        let mut ev = Vec::new();
+        for k in t0..t0 + ticks {
+            let inp = WeaponInput { attack2: attack2(k), stance: standing(), seed: k, ..Default::default() };
+            l.tick(d, &inp, k as f64 * DT as f64, DT, &mut ev);
+        }
+        ev
+    }
+
+    #[test]
+    fn silencer_toggles_on_a_fresh_press_and_changes_the_numbers() {
+        let d = defs();
+        let mut l = Loadout::new(&d);
+        let m4 = idx(&d, "m4a1");
+        l.current = m4;
+        assert_eq!(l.combat(&d, m4).damage, 32.0, "spawns unsilenced");
+        // Held for 3 s: one toggle only.
+        let ev = run2(&mut l, &d, 0, 192, |_| true);
+        assert_eq!(ev, vec![WeaponEvent::Silencer { weapon: m4, on: true }]);
+        assert!(l.weapons[m4].alt);
+        let c = l.combat(&d, m4);
+        assert_eq!((c.damage, c.range_modifier), (33.0, 0.95));
+        // Release, toggle again at tick 200, then the 2 s attach time blocks firing.
+        run2(&mut l, &d, 192, 8, |_| false);
+        let ev = run2(&mut l, &d, 200, 1, |_| true);
+        assert_eq!(ev, vec![WeaponEvent::Silencer { weapon: m4, on: false }]);
+        assert_eq!(fires(&run(&mut l, &d, 201, 127, |_| true, false)), 0, "busy for 2 s");
+        let ev = run(&mut l, &d, 328, 2, |_| true, false);
+        assert!(matches!(ev[..], [WeaponEvent::Fire { alt: false, .. }]), "{ev:?}");
+        assert_eq!(l.weapons[m4].clip, 29, "ammo is shared across modes");
+        // Silenced shots say so (for sounds and animations).
+        run2(&mut l, &d, 400, 1, |_| true);
+        run(&mut l, &d, 401, 200, |_| false, false);
+        assert!(run(&mut l, &d, 601, 1, |_| true, false).iter().any(|e| matches!(e, WeaponEvent::Fire { alt: true, .. })));
+        // The AK has no secondary: right click does nothing.
+        l.current = idx(&d, "ak47");
+        assert!(run2(&mut l, &d, 700, 64, |_| true).is_empty());
+    }
+
+    #[test]
+    fn knife_stab_is_a_slower_stronger_secondary_attack() {
+        let d = defs();
+        let mut l = Loadout::new(&d);
+        let k = idx(&d, "knife");
+        l.current = k;
+        // Held for 3 s: not automatic, one stab.
+        let ev = run2(&mut l, &d, 0, 192, |_| true);
+        assert!(matches!(ev[..], [WeaponEvent::Fire { alt: true, .. }]), "{ev:?}");
+        // Pressed every 8 ticks for 3 s: one stab per 1.1 s cycle.
+        let ev = run2(&mut l, &d, 192, 192, |t| t % 8 < 4);
+        assert_eq!(fires(&ev), 3);
+        let stab = d[k].mode(true).combat;
+        assert_eq!((stab.damage, stab.range, stab.backstab), (65.0, 32.0, Some(3.0)));
+        // Left click still slashes, for 15.
+        let ev = run(&mut l, &d, 500, 1, |_| true, false);
+        assert!(matches!(ev[..], [WeaponEvent::Fire { alt: false, .. }]), "{ev:?}");
+        assert_eq!(l.combat(&d, k).damage, 15.0);
     }
 
     #[test]

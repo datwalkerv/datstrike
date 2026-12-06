@@ -3,7 +3,7 @@
 
 use crate::anim::{find_sequence, frame_at, sequence_duration};
 use formats::mdl::{Mdl, EVENT_CLIENT_SOUND};
-use sim::weapons::WeaponDef;
+use sim::weapons::{Sequences, WeaponDef};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -11,6 +11,8 @@ pub enum Action {
     Idle,
     Shoot,
     Reload,
+    /// A one-off sequence, e.g. attaching the silencer.
+    Special,
 }
 
 /// Sequence indices resolved once against the view model.
@@ -23,13 +25,13 @@ pub struct ViewSequences {
 }
 
 impl ViewSequences {
-    pub fn resolve(def: &WeaponDef, mdl: &Mdl) -> Result<ViewSequences, String> {
+    pub fn resolve(seqs: &Sequences, def: &WeaponDef, mdl: &Mdl) -> Result<ViewSequences, String> {
         let find = |n: &str| find_sequence(mdl, n).ok_or_else(|| format!("{}: sequence {n:?} not in {}", def.id, def.view_model));
         Ok(ViewSequences {
-            idle: find(&def.sequences.idle)?,
-            draw: find(&def.sequences.draw)?,
-            reload: def.sequences.reload.as_deref().map(find).transpose()?,
-            shoot: def.sequences.shoot.iter().map(|s| find(s)).collect::<Result<_, _>>()?,
+            idle: find(&seqs.idle)?,
+            draw: find(&seqs.draw)?,
+            reload: seqs.reload.as_deref().map(find).transpose()?,
+            shoot: seqs.shoot.iter().map(|s| find(s)).collect::<Result<_, _>>()?,
         })
     }
 }
@@ -52,13 +54,21 @@ impl ViewAnim {
         self.seq = match action {
             Action::Draw => seqs.draw,
             Action::Idle => seqs.idle,
-            Action::Reload => seqs.reload.unwrap_or(seqs.idle),
+            Action::Reload | Action::Special => seqs.reload.unwrap_or(seqs.idle),
             Action::Shoot => {
                 self.shot_counter += 1;
                 seqs.shoot[self.shot_counter % seqs.shoot.len()]
             }
         };
         self.action = action;
+        self.time = 0.0;
+        self.fired_through = -1;
+    }
+
+    /// Play a sequence that is not part of a mode's set (returns to the active set's idle).
+    pub fn play_seq(&mut self, seq: usize) {
+        self.seq = seq;
+        self.action = Action::Special;
         self.time = 0.0;
         self.fired_through = -1;
     }
@@ -89,7 +99,7 @@ impl ViewAnim {
     }
 
     pub fn busy(&self) -> bool {
-        matches!(self.action, Action::Draw | Action::Reload)
+        matches!(self.action, Action::Draw | Action::Reload | Action::Special)
     }
 }
 
@@ -108,7 +118,7 @@ mod tests {
         let mdl = Mdl::parse(&d).unwrap();
         let defs = WeaponDefs::from_json(include_str!("../../../data/weapons.json")).unwrap();
         let def = defs.weapons.iter().find(|w| w.id == "ak47").unwrap();
-        let seqs = ViewSequences::resolve(def, &mdl).unwrap();
+        let seqs = ViewSequences::resolve(&def.sequences, def, &mdl).unwrap();
         let mut a = ViewAnim::new(&seqs);
         a.play(&seqs, Action::Reload);
         let mut sounds = Vec::new();
@@ -120,5 +130,22 @@ mod tests {
         let inn = sounds.iter().position(|s| s.contains("clipin")).expect("clipin fired");
         assert!(out < inn, "{sounds:?}");
         assert_eq!(sounds.iter().filter(|s| s.contains("clipout")).count(), 1, "fired once: {sounds:?}");
+    }
+
+    #[test]
+    fn secondary_sequences_exist_in_the_view_models() {
+        let defs = WeaponDefs::from_json(include_str!("../../../data/weapons.json")).unwrap();
+        for def in defs.weapons.iter().filter(|d| d.secondary.is_some()) {
+            let p = format!("{}/../../assets/models/weapons/{}/{}", env!("CARGO_MANIFEST_DIR"), def.id, def.view_model);
+            let Ok(d) = std::fs::read(&p) else {
+                eprintln!("SKIP: {p}");
+                continue;
+            };
+            let mdl = Mdl::parse(&d).unwrap();
+            ViewSequences::resolve(def.mode(true).sequences, def, &mdl).unwrap();
+            if let Some(sim::weapons::Secondary::Silencer { attach, detach, .. }) = &def.secondary {
+                assert!(find_sequence(&mdl, attach).is_some() && find_sequence(&mdl, detach).is_some());
+            }
+        }
     }
 }

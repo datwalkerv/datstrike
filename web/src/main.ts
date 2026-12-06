@@ -345,7 +345,8 @@ function setText(el: HTMLElement, text: string) {
 
 /** Update the HUD from `Engine::hud()`: see crates/client/src/web/mod.rs for the layout. */
 function drawHud(h: Float32Array | number[], weapon: string) {
-  const [health, alive, clip, reserve, reloading, gapPx, kills, headshots, hit, respawnIn] = h;
+  const [health, alive, clip, reserve, reloading, gapPx, kills, headshots, hit, respawnIn, silenced] = h;
+  if (silenced) weapon += " (silenced)";
   setText(hud.health, `+ ${health}`);
   setText(hud.ammo, clip < 0 ? weapon : `${reloading ? "reloading" : clip} / ${reserve}  ${weapon}`);
   setText(hud.score, `kills ${kills}  (${headshots} hs)`);

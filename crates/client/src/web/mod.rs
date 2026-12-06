@@ -226,7 +226,8 @@ impl Engine {
         }
         self.movement_sounds();
         self.weapon_events();
-        self.scene.sync_weapon(self.player.actor.loadout.current);
+        let l = &self.player.actor.loadout;
+        self.scene.sync_weapon(l.current, l.weapons.get(l.current).is_some_and(|w| w.alt));
         lap(&mut self.phase_max, 2);
         self.scene.animate(dt, &mut self.audio);
         lap(&mut self.phase_max, 3);
@@ -386,6 +387,7 @@ impl Engine {
             self.headshots as f32,
             self.hit_marker / 0.2,
             p.respawn_in(),
+            w.alt as u32 as f32,
         ]
     }
 
@@ -469,7 +471,7 @@ impl Engine {
             let n = self.step_rng % 3 + 1;
             self.step_rng = self.step_rng.wrapping_add(1);
             match e {
-                GameEvent::Shot { player, weapon } if Some(player) != me => self.scene.remote_fire(player, weapon as usize, &mut self.audio),
+                GameEvent::Shot { player, weapon, alt } if Some(player) != me => self.scene.remote_fire(player, weapon as usize, alt, &mut self.audio),
                 GameEvent::Shot { .. } => {}
                 GameEvent::Hit { attacker, victim, group: g, .. } => {
                     let snd = if g as i32 == group::HEAD { format!("player/headshot{n}.wav") } else { format!("player/bhit_flesh-{n}.wav") };
@@ -506,11 +508,12 @@ impl Engine {
         let mut events = std::mem::take(&mut self.player.weapon_events);
         for e in &events {
             self.scene.weapon_event(e, &mut self.audio);
-            let WeaponEvent::Fire { weapon, origin, dir } = *e else { continue };
+            let WeaponEvent::Fire { weapon, origin, dir, alt } = *e else { continue };
             if self.net.is_some() {
                 continue;
             }
-            let c = &self.defs[weapon].combat;
+            // shortcut: offline dummies take no backstab bonus; online the server applies it.
+            let c = self.defs[weapon].mode(alt).combat;
             let melee = c.clip.is_none();
             let hit = hitscan(&self.collision, self.scene.targets(), origin, dir, c.range);
             if let Some((id, g)) = hit.target {
@@ -522,7 +525,7 @@ impl Engine {
                 }
             }
             if melee && (hit.target.is_some() || hit.world) {
-                self.scene.melee_sound(weapon, hit.target.is_some(), hit.point, &mut self.audio);
+                self.scene.melee_sound(weapon, alt, hit.target.is_some(), hit.point, &mut self.audio);
             }
         }
         events.clear();

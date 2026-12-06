@@ -71,7 +71,7 @@
         "empty": "weapons/dryfire_rifle.wav"
       },
       "combat": {
-        "damage": 33,
+        "damage": 32,
         "range": 8192,
         "range_modifier": 0.97,
         "cycle_time": 0.0875,
@@ -84,8 +84,8 @@
         "spread": {
           "air": [0.035, 0.4],
           "moving": [0.035, 0.07],
-          "ducked": [0, 0.025],
-          "standing": [0, 0.025],
+          "ducked": [0, 0.02],
+          "standing": [0, 0.02],
           "moving_speed": 140
         },
         "accuracy": {
@@ -101,6 +101,55 @@
           "air": [1.2, 0.5, 0.23, 0.15, 5.5, 3.5, 6],
           "ducked": [0.6, 0.3, 0.2, 0.0125, 3.25, 2, 7],
           "standing": [0.65, 0.35, 0.25, 0.015, 3.5, 2.25, 7]
+        }
+      },
+      "secondary": {
+        "kind": "silencer",
+        "toggle_time": 2.0,
+        "attach": "add_silencer",
+        "detach": "detach_silencer",
+        "sequences": {
+          "idle": "idle",
+          "draw": "draw",
+          "reload": "reload",
+          "shoot": ["shoot1", "shoot2", "shoot3"]
+        },
+        "sounds": {
+          "fire": ["weapons/m4a1-1.wav"],
+          "empty": "weapons/dryfire_rifle.wav"
+        },
+        "combat": {
+          "damage": 33,
+          "range": 8192,
+          "range_modifier": 0.95,
+          "cycle_time": 0.0875,
+          "automatic": true,
+          "clip": 30,
+          "reserve": 90,
+          "reload_time": 3.05,
+          "deploy_time": 0.75,
+          "max_speed": 230,
+          "spread": {
+            "air": [0.035, 0.4],
+            "moving": [0.035, 0.07],
+            "ducked": [0, 0.025],
+            "standing": [0, 0.025],
+            "moving_speed": 140
+          },
+          "accuracy": {
+            "kind": "spray",
+            "divisor": 220,
+            "offset": 0.3,
+            "max": 1.0,
+            "start": 0.2
+          },
+          "recoil": {
+            "kind": "kick",
+            "moving": [1.0, 0.45, 0.28, 0.045, 3.75, 3, 7],
+            "air": [1.2, 0.5, 0.23, 0.15, 5.5, 3.5, 6],
+            "ducked": [0.6, 0.3, 0.2, 0.0125, 3.25, 2, 7],
+            "standing": [0.65, 0.35, 0.25, 0.015, 3.5, 2.25, 7]
+          }
         }
       }
     },
@@ -192,6 +241,44 @@
         },
         "recoil": {
           "kind": "none"
+        }
+      },
+      "secondary": {
+        "kind": "attack",
+        "sequences": {
+          "idle": "idle",
+          "draw": "draw",
+          "reload": null,
+          "shoot": ["stab"]
+        },
+        "sounds": {
+          "fire": ["weapons/knife_slash1.wav", "weapons/knife_slash2.wav"],
+          "hit": ["weapons/knife_stab.wav"],
+          "hit_wall": ["weapons/knife_hitwall1.wav"]
+        },
+        "combat": {
+          "damage": 65,
+          "range": 32,
+          "range_modifier": 1,
+          "cycle_time": 1.1,
+          "automatic": false,
+          "clip": null,
+          "deploy_time": 0.75,
+          "max_speed": 250,
+          "spread": {
+            "air": [0, 0],
+            "moving": [0, 0],
+            "ducked": [0, 0],
+            "standing": [0, 0],
+            "moving_speed": 0
+          },
+          "accuracy": {
+            "kind": "none"
+          },
+          "recoil": {
+            "kind": "none"
+          },
+          "backstab": 3
         }
       }
     }

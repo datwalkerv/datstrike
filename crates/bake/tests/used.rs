@@ -37,7 +37,7 @@ fn common_pak_has_exactly_what_the_game_uses() {
                 assert!(pak.get(&format!("snd/{}", s.to_lowercase())).is_some(), "{m} event sound {s}");
             }
         }
-        for s in d.sounds.fire.iter().chain(&d.sounds.empty) {
+        for s in d.sounds.fire.iter().chain(&d.sounds.empty).chain(&d.mode(true).sounds.fire).chain(&d.mode(true).sounds.hit) {
             assert!(pak.get(&format!("snd/{s}")).is_some(), "{s}");
         }
     }

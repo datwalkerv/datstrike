@@ -22,6 +22,47 @@ pub struct WeaponDef {
     pub sequences: Sequences,
     pub sounds: Sounds,
     pub combat: Combat,
+    /// Right-click behaviour, if any.
+    #[serde(default)]
+    pub secondary: Option<Secondary>,
+}
+
+/// What right click does. Either variant carries a complete alternate mode.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, tag = "kind", rename_all = "lowercase")]
+pub enum Secondary {
+    /// Toggles a silencer (CS M4A1): while on, the weapon uses this mode. Takes `toggle_time`
+    /// seconds, playing `attach`/`detach` on the viewmodel.
+    Silencer { toggle_time: f32, attach: String, detach: String, sequences: Sequences, sounds: Sounds, combat: Combat },
+    /// A different attack (CS knife stab) with this mode's numbers.
+    Attack { sequences: Sequences, sounds: Sounds, combat: Combat },
+}
+
+/// The sequences, sounds and numbers of one weapon mode.
+#[derive(Clone, Copy)]
+pub struct Mode<'a> {
+    pub sequences: &'a Sequences,
+    pub sounds: &'a Sounds,
+    pub combat: &'a Combat,
+}
+
+impl WeaponDef {
+    /// The base mode, or (`alt`) the secondary one: silencer on, or the right-click attack.
+    /// Without a secondary, always the base.
+    pub fn mode(&self, alt: bool) -> Mode<'_> {
+        match (&self.secondary, alt) {
+            (Some(Secondary::Silencer { sequences, sounds, combat, .. } | Secondary::Attack { sequences, sounds, combat }), true) => Mode { sequences, sounds, combat },
+            _ => Mode { sequences: &self.sequences, sounds: &self.sounds, combat: &self.combat },
+        }
+    }
+
+    pub fn has_silencer(&self) -> bool {
+        matches!(self.secondary, Some(Secondary::Silencer { .. }))
+    }
+
+    pub fn has_secondary_attack(&self) -> bool {
+        matches!(self.secondary, Some(Secondary::Attack { .. }))
+    }
 }
 
 /// Gameplay numbers. Values in `data/weapons.json` follow Counter-Strike 1.6.
@@ -51,6 +92,9 @@ pub struct Combat {
     pub spread: Spread,
     pub accuracy: Accuracy,
     pub recoil: Recoil,
+    /// Melee: damage multiplier when hitting a player from behind (CS knife stab: 3).
+    #[serde(default)]
+    pub backstab: Option<f32>,
 }
 
 /// Spread (tangent of the cone half-angle-ish, as CS uses it) per movement state, each
@@ -130,21 +174,16 @@ impl WeaponDefs {
             return Err("weapons.json: no weapons".into());
         }
         for w in &defs.weapons {
-            if w.sequences.shoot.is_empty() || w.sounds.fire.is_empty() {
-                return Err(format!("weapons.json: {} needs at least one shoot sequence and fire sound", w.id));
-            }
-            let c = &w.combat;
-            let positive = [c.damage, c.range, c.cycle_time, c.max_speed, c.range_modifier];
-            if positive.iter().any(|v| !v.is_finite() || *v <= 0.0) || c.range_modifier > 1.0 || c.clip == Some(0) {
-                return Err(format!("weapons.json: {} has an out-of-range combat value", w.id));
-            }
-            if c.clip.is_some() && w.sequences.reload.is_none() {
-                return Err(format!("weapons.json: {} has ammo but no reload sequence", w.id));
-            }
-            if let Recoil::Kick { air, moving, ducked, standing } = c.recoil {
-                if [air, moving, ducked, standing].iter().flatten().any(|v| !v.is_finite() || *v < 0.0) {
-                    return Err(format!("weapons.json: {} has a negative kick value", w.id));
+            check_mode(&w.id, w.mode(false))?;
+            match &w.secondary {
+                None => {}
+                Some(Secondary::Silencer { toggle_time, combat, .. }) => {
+                    check_mode(&w.id, w.mode(true))?;
+                    if !(toggle_time.is_finite() && *toggle_time > 0.0) || combat.clip != w.combat.clip || combat.reserve != w.combat.reserve {
+                        return Err(format!("weapons.json: {} silencer needs a positive toggle_time and the same clip/reserve (ammo is shared)", w.id));
+                    }
                 }
+                Some(Secondary::Attack { .. }) => check_mode(&w.id, w.mode(true))?,
             }
         }
         let mut ids: Vec<&str> = defs.weapons.iter().map(|w| w.id.as_str()).collect();
@@ -154,6 +193,26 @@ impl WeaponDefs {
         }
         Ok(defs)
     }
+}
+
+fn check_mode(id: &str, m: Mode) -> Result<(), String> {
+    if m.sequences.shoot.is_empty() || m.sounds.fire.is_empty() {
+        return Err(format!("weapons.json: {id} needs at least one shoot sequence and fire sound"));
+    }
+    let c = m.combat;
+    let positive = [c.damage, c.range, c.cycle_time, c.max_speed, c.range_modifier];
+    if positive.iter().any(|v| !v.is_finite() || *v <= 0.0) || c.range_modifier > 1.0 || c.clip == Some(0) || c.backstab.is_some_and(|b| !b.is_finite() || b < 1.0) {
+        return Err(format!("weapons.json: {id} has an out-of-range combat value"));
+    }
+    if c.clip.is_some() && m.sequences.reload.is_none() {
+        return Err(format!("weapons.json: {id} has ammo but no reload sequence"));
+    }
+    if let Recoil::Kick { air, moving, ducked, standing } = c.recoil {
+        if [air, moving, ducked, standing].iter().flatten().any(|v| !v.is_finite() || *v < 0.0) {
+            return Err(format!("weapons.json: {id} has a negative kick value"));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -172,5 +231,21 @@ mod tests {
         assert!(WeaponDefs::from_json("{\"weapons\": [], \"extra\": 1}").is_err());
         let dup = include_str!("../../../data/weapons.json").replace("\"m4a1\"", "\"ak47\"");
         assert!(WeaponDefs::from_json(&dup).is_err());
+        let json = include_str!("../../../data/weapons.json");
+        let bad_toggle = json.replace("\"toggle_time\": 2.0", "\"toggle_time\": 0");
+        assert!(bad_toggle != json && WeaponDefs::from_json(&bad_toggle).is_err());
+    }
+
+    #[test]
+    fn modes() {
+        let d = WeaponDefs::from_json(include_str!("../../../data/weapons.json")).unwrap().weapons;
+        let m4 = d.iter().find(|w| w.id == "m4a1").unwrap();
+        assert!(m4.has_silencer());
+        assert_eq!((m4.mode(false).combat.damage, m4.mode(true).combat.damage), (32.0, 33.0));
+        let knife = d.iter().find(|w| w.id == "knife").unwrap();
+        assert!(knife.has_secondary_attack());
+        assert_eq!(knife.mode(true).combat.backstab, Some(3.0));
+        let ak = d.iter().find(|w| w.id == "ak47").unwrap();
+        assert_eq!(ak.mode(true).combat.damage, ak.combat.damage, "no secondary: base mode");
     }
 }

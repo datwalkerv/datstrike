@@ -1,4 +1,4 @@
-# DatStrike network protocol (version 2)
+# DatStrike network protocol (version 3)
 
 The code is in `crates/sim/src/protocol.rs`, the server in `crates/server`, and the client in `crates/client/src/net.rs` (the page owns the socket).
 
@@ -34,7 +34,7 @@ The code is in `crates/sim/src/protocol.rs`, the server in `crates/server`, and 
 | 2 | Input | `view_tick f64, first_seq u32, count u8 (≤64), count × cmd` |
 | 3 | Ping | `client_time f64, rtt_ms u16` |
 
-`cmd` = `forward i8, side i8` (move intent ×127), `yaw f32, pitch f32` (degrees), `buttons u8` (1 jump, 2 duck, 4 walk, 8 attack, 16 reload) and `weapon u8` (the weapon the player wants out). That's 12 bytes.
+`cmd` = `forward i8, side i8` (move intent ×127), `yaw f32, pitch f32` (degrees), `buttons u8` (1 jump, 2 duck, 4 walk, 8 attack, 16 reload, 32 attack2: right click, the silencer toggle or knife stab) and `weapon u8` (the weapon the player wants out). That's 12 bytes.
 
 Commands are numbered: the commands in one Input have sequence numbers `first_seq, first_seq+1, …`. A command's sequence number is also the player's clock (`t = seq / 64` s) for weapon timers, so client and server agree on them. The client sends each frame's new commands, usually one per tick.
 
@@ -53,10 +53,10 @@ Commands are numbered: the commands in one Input have sequence numbers `first_se
 - `actor` is the receiver's full authoritative state after command `ack_seq`:
   - Movement: origin, velocity, flags (on ground, ducked), previous buttons.
   - Health and alive.
-  - The whole weapon loadout: current weapon, punch, timers, and per weapon the clip, reserve, spray count, reload end, accuracy state and kick direction.
+  - The whole weapon loadout: current weapon, punch, timers, the previous attack/attack2 buttons, and per weapon the clip, reserve, spray count, reload end, accuracy state, kick direction and `alt` (silencer on).
 - `player` (38 bytes): `id, team, model, origin vec3, velocity vec3, yaw f32, pitch f32, flags u8 (1 ducked, 2 alive), weapon u8, death_seq u8`.
 - `event`:
-  - `1 Shot(player, weapon)`
+  - `1 Shot(player, weapon, alt u8)`. `alt` is a silenced M4A1 shot or a knife stab, so others hear the right sound.
   - `2 Hit(attacker, victim, group i8, damage f32)`
   - `3 Kill(killer, victim, weapon, headshot)`. For a fall, `killer == victim` and `weapon = 255`.
 
