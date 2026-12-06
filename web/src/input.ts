@@ -19,7 +19,9 @@ export class Input {
   constructor(private canvas: HTMLCanvasElement) {
     addEventListener("keydown", (e) => this.key(e, true));
     addEventListener("keyup", (e) => this.key(e, false));
-    addEventListener("blur", () => (this.held = this.tapped = 0));
+    addEventListener("blur", () => this.release());
+    // Esc drops the lock before the user lets go of the keys: drop everything they held with it.
+    document.addEventListener("pointerlockchange", () => this.locked || this.release());
     const mouse = (e: MouseEvent) => (e.button === 0 ? Buttons.ATTACK : e.button === 2 ? Buttons.ATTACK2 : 0);
     addEventListener("mousedown", (e) => mouse(e) && this.set(mouse(e), true));
     addEventListener("mouseup", (e) => mouse(e) && this.set(mouse(e), false));
@@ -62,13 +64,19 @@ export class Input {
 
   private key(e: KeyboardEvent, down: boolean) {
     const bit = this.binds[e.code];
-    if (bit === undefined || !this.locked) return;
+    if (bit === undefined || (down && !this.locked)) return;
     e.preventDefault();
     this.set(bit, down);
   }
 
+  /** Let go of every key, button and pending mouse movement. */
+  private release() {
+    this.held = this.tapped = this.dx = this.dy = 0;
+  }
+
+  /** Presses count only while locked; releases always do. */
   private set(bit: number, down: boolean) {
-    if (!this.locked) return;
+    if (down && !this.locked) return;
     if (down) {
       this.held |= bit;
       this.tapped |= bit;
