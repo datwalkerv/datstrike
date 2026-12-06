@@ -3,11 +3,11 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>DatStrike</title>
+    <title>datstrike</title>
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
-    <canvas id="game" aria-label="DatStrike game view"></canvas>
+    <canvas id="game" aria-label="datstrike game view"></canvas>
     <div id="perf" aria-live="off" hidden></div>
     <div id="hud" hidden>
       <div id="crosshair" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
@@ -26,23 +26,38 @@
       </div>
     </div>
     <div id="overlay">
-      <section data-screen="main" aria-labelledby="title">
-        <h1 id="title">DatStrike</h1>
-        <label class="field">Name <input id="name" maxlength="24" autocomplete="nickname" /></label>
-        <label class="field" id="region-field" hidden>Region <select id="region"></select></label>
-        <div class="buttons">
-          <button id="create-room" type="button">Create room</button>
-          <button id="open-settings" type="button" class="secondary">Settings</button>
-        </div>
-        <form id="join-room" class="field">
-          <input id="room-code" placeholder="Room code or invite link" aria-label="Room code or invite link" autocomplete="off" spellcheck="false" required />
-          <button type="submit">Join room</button>
-        </form>
+      <section data-screen="main" class="main" aria-labelledby="title">
+        <nav class="menu" aria-label="Main menu">
+          <button id="create-room" type="button">Create Room</button>
+          <button id="menu-join" type="button">Join Room</button>
+          <button id="open-settings" type="button">Options</button>
+        </nav>
+        <h1 id="title">datstrike</h1>
+        <a class="github" href="https://github.com/datwalkerv/datstrike" target="_blank" rel="noopener" aria-label="datstrike on GitHub">
+          <svg viewBox="0 0 16 16" width="32" height="32" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+        </a>
         <p id="data-status" role="status">Loading…</p>
+        <div class="window join" id="join-window" role="dialog" aria-labelledby="join-title" hidden>
+          <h2 id="join-title">Join Room</h2>
+          <form id="join-room" class="pane">
+            <label class="field"><span>Room code</span>
+              <input id="room-code" placeholder="Code or invite link" autocomplete="off" spellcheck="false" required />
+            </label>
+            <p class="hint">Ask a friend for their room code or invite link.</p>
+            <div class="buttons">
+              <button type="submit" class="default">Join</button>
+              <button type="button" id="join-cancel">Cancel</button>
+            </div>
+          </form>
+        </div>
       </section>
 
-      <section data-screen="settings" aria-labelledby="settings-title" hidden>
-        <h2 id="settings-title">Settings</h2>
+      <section data-screen="settings" class="window" aria-labelledby="settings-title" hidden>
+        <h2 id="settings-title">Options</h2>
+        <div class="pane">
+          <label class="field"><span>Player name</span> <input id="name" maxlength="24" autocomplete="nickname" /></label>
+          <label class="field" id="region-field" hidden><span>Region</span> <select id="region"></select></label>
+        </div>
         <form id="settings" class="grid">
           <label>Mouse sensitivity <input name="sensitivity" type="number" min="0.1" max="20" step="0.1" /></label>
           <label>Invert mouse <input name="invertY" type="checkbox" /></label>
@@ -59,11 +74,11 @@
         <div class="buttons">
           <button id="fullscreen" type="button" class="secondary">Fullscreen</button>
           <button id="reset-settings" type="button" class="secondary">Defaults</button>
-          <button type="button" data-back>Done</button>
+          <button type="button" class="default" data-back>OK</button>
         </div>
       </section>
 
-      <section data-screen="loading" aria-labelledby="loading-title" hidden>
+      <section data-screen="loading" class="window" aria-labelledby="loading-title" hidden>
         <h2 id="loading-title">Loading</h2>
         <p id="status" role="status">Loading…</p>
         <progress id="progress" max="1" value="0"></progress>
@@ -71,22 +86,22 @@
           <p>Room <b class="room-code"></b> · invite friends with the link</p>
           <button type="button" class="secondary copy-invite">Copy invite link</button>
         </div>
-        <button id="play" type="button" hidden>Click to play</button>
+        <button id="play" type="button" class="default" hidden>Click to play</button>
         <div class="buttons"><button type="button" class="secondary" id="loading-back" hidden>Back to menu</button></div>
       </section>
 
-      <section data-screen="pause" aria-labelledby="pause-title" hidden>
+      <section data-screen="pause" class="window" aria-labelledby="pause-title" hidden>
         <h2 id="pause-title">Paused</h2>
         <div class="invite" hidden>
           <p>Room <b class="room-code"></b></p>
           <button type="button" class="secondary copy-invite">Copy invite link</button>
         </div>
         <div class="buttons column">
-          <button id="resume" type="button">Resume</button>
-          <button id="pause-settings" type="button" class="secondary">Settings</button>
+          <button id="resume" type="button" class="default">Resume</button>
+          <button id="pause-settings" type="button">Options</button>
           <button id="quit" type="button" class="secondary">Quit to menu</button>
         </div>
-        <p class="hint">WASD move · Mouse look · Click fire · R reload · 1–4 weapons · Space jump · Ctrl crouch · Shift walk · Tab scores · P PVS · ` perf · Esc menu</p>
+        <p class="hint">WASD move · Mouse look · Click fire · Right click silencer/stab · R reload · 1–4 weapons · Space jump · Ctrl crouch · Shift walk · Tab scores · P PVS · ` perf · Esc menu</p>
       </section>
     </div>
     <script type="module" src="/src/main.ts"></script>

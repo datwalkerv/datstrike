@@ -70,8 +70,10 @@ function devApi(): Plugin {
 
 export default defineConfig({
   plugins: [gameData(), devAssets(), devApi()],
+  // Menu art (gitignored like the other assets; the build fails if it is missing).
+  resolve: { alias: { "@ui": fileURLToPath(new URL("../assets/ui", import.meta.url)) } },
   build: { target: "es2022" },
-  // weapons.json lives in /data (shared with the server). Allow only that folder, not the repo
-  // root: raw assets/ are served only as baked paks.
-  server: { fs: { allow: [".", "../data"] } },
+  // weapons.json lives in /data (shared with the server). Allow only that folder and the menu art,
+  // not the repo root: raw game assets are served only as baked paks.
+  server: { fs: { allow: [".", "../data", "../assets/ui"] } },
 });

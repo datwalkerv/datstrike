@@ -1,9 +1,15 @@
 :root {
-  --bg: #0d0f0c;
-  --fg: #e6e2d3;
-  --accent: #d8a434;
-  --muted: #8b8778;
-  font-family: "Trebuchet MS", Verdana, sans-serif;
+  /* VGUI palette (the classic olive Steam/GoldSrc windows). */
+  --win: #4c5844;
+  --pane: #3e4637;
+  --hi: #889180;
+  --lo: #292c21;
+  --fg: #d8ded3;
+  --label: #c4b550;
+  --muted: #a0aa95;
+  --accent: #d8a434; /* HUD */
+  --bg: #0b1630;
+  font-family: Tahoma, Verdana, "Segoe UI", sans-serif;
   color: var(--fg);
   background: var(--bg);
 }
@@ -11,39 +17,76 @@ html, body { margin: 0; height: 100%; overflow: hidden; }
 #game { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
 #overlay {
   position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; overflow: auto;
-  background: radial-gradient(ellipse at 50% 30%, rgba(40, 34, 20, 0.7), rgba(8, 9, 7, 0.92));
+  font-size: 13px; background: rgba(5, 8, 14, 0.55);
+}
+#overlay[data-screen="main"], #overlay[data-screen="settings"] {
+  background: var(--bg) url("@ui/background.jpg") right center / cover no-repeat;
 }
 #overlay[hidden], #overlay [hidden] { display: none !important; }
-#overlay section { display: flex; flex-direction: column; align-items: center; gap: 0.9rem; max-width: 46rem; padding: 2rem; }
-#overlay h1 { margin: 0 0 0.5rem; font-size: 3rem; letter-spacing: 0.3em; color: var(--accent); text-transform: uppercase; }
-#overlay h2 { margin: 0; font-size: 1.6rem; letter-spacing: 0.2em; color: var(--accent); text-transform: uppercase; }
-#overlay h3 { margin: 0.5rem 0 0; font-size: 1rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.15em; }
-#overlay .hint { color: var(--muted); font-size: 0.85rem; max-width: 40rem; text-align: center; line-height: 1.4; }
+/* Menus behave like game UI: no text selection, except fields and error messages (to copy them). */
+#overlay, #hud { -webkit-user-select: none; user-select: none; }
+#overlay input, #status.error, #data-status.error { -webkit-user-select: text; user-select: text; }
+
+/* A window: olive panel with a bevel; its h2 is the title bar. */
+.window {
+  display: flex; flex-direction: column; gap: 0.7rem; max-width: 46rem; padding: 0.5rem 0.9rem 0.8rem;
+  background: var(--win); border: 1px solid; border-color: var(--hi) var(--lo) var(--lo) var(--hi);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.55);
+}
+.window h2 { margin: -0.1rem 0 0.2rem; font-size: 13px; font-weight: normal; color: var(--fg); }
+.window h2::before { content: "▪ "; color: var(--hi); }
+.window h3 { margin: 0.3rem 0 0; font-size: 13px; font-weight: normal; color: var(--label); }
+.pane { display: flex; flex-direction: column; gap: 0.6rem; padding: 0.8rem; background: var(--pane);
+  border: 1px solid; border-color: var(--lo) var(--hi) var(--hi) var(--lo); }
+#overlay .hint { color: var(--muted); font-size: 12px; max-width: 40rem; line-height: 1.4; margin: 0; }
 #overlay code { color: var(--fg); }
-.buttons { display: flex; gap: 0.6rem; flex-wrap: wrap; justify-content: center; }
+.buttons { display: flex; gap: 0.4rem; flex-wrap: wrap; justify-content: flex-end; }
 .buttons.column { flex-direction: column; align-items: stretch; min-width: 16rem; }
-#overlay button, #overlay .button {
-  font: inherit; font-size: 1rem; padding: 0.55rem 1.6rem; cursor: pointer; color: var(--bg);
-  background: var(--accent); border: 1px solid var(--accent); text-transform: uppercase; letter-spacing: 0.12em;
+
+/* VGUI buttons and fields. */
+#overlay button {
+  font: inherit; min-width: 5.5rem; padding: 0.25rem 0.8rem; cursor: pointer; color: var(--fg); text-align: left;
+  background: var(--win); border: 1px solid; border-color: var(--hi) var(--lo) var(--lo) var(--hi);
 }
-#overlay .secondary { background: transparent; color: var(--accent); }
-#overlay button:disabled { opacity: 0.35; cursor: not-allowed; }
-#overlay button:focus-visible, #overlay .button:focus-within, #overlay input:focus-visible, #overlay select:focus-visible {
-  outline: 2px solid var(--fg); outline-offset: 2px;
-}
-#overlay button.key { text-transform: none; letter-spacing: 0; padding: 0.3rem 0.8rem; min-width: 9rem; }
-#overlay input, #overlay select { font: inherit; color: var(--fg); background: #1b1d18; border: 1px solid #3a3a30; padding: 0.4rem 0.6rem; }
+#overlay button:hover:not(:disabled) { color: #fff; }
+#overlay button:active:not(:disabled) { border-color: var(--lo) var(--hi) var(--hi) var(--lo); }
+#overlay button.default { color: var(--label); }
+#overlay button:disabled { color: var(--muted); opacity: 0.6; cursor: not-allowed; }
+#overlay button:focus-visible, #overlay input:focus-visible, #overlay select:focus-visible { outline: 1px dotted var(--fg); outline-offset: 1px; }
+#overlay button.key { padding: 0.2rem 0.6rem; min-width: 9rem; }
+#overlay input, #overlay select { font: inherit; color: var(--fg); background: var(--pane); padding: 0.2rem 0.4rem;
+  border: 1px solid; border-color: var(--lo) var(--hi) var(--hi) var(--lo); }
+#overlay input[type="range"], #overlay input[type="checkbox"] { accent-color: var(--label); border: 0; padding: 0; }
 .field { display: flex; gap: 0.6rem; align-items: center; }
-.grid { display: grid; grid-template-columns: 1fr; gap: 0.6rem; min-width: 24rem; }
+.field > span { color: var(--label); min-width: 6rem; }
+.grid { display: grid; grid-template-columns: 1fr; gap: 0.5rem; min-width: 24rem; padding: 0.8rem; background: var(--pane);
+  border: 1px solid; border-color: var(--lo) var(--hi) var(--hi) var(--lo); }
 .grid label { display: grid; grid-template-columns: 10rem 1fr 3rem; gap: 0.8rem; align-items: center; }
 .grid input[type="checkbox"] { justify-self: start; }
 output { color: var(--muted); font-variant-numeric: tabular-nums; }
-#overlay table { border-collapse: collapse; min-width: 24rem; }
-#overlay td { padding: 0.3rem 0.6rem; }
-#overlay td.muted { color: var(--muted); font-size: 0.85rem; }
-#data-status { color: var(--muted); min-height: 1.2em; }
-#status.error, #data-status.error { color: #ff7b6b; white-space: pre-wrap; max-width: 50rem; }
-progress { width: 20rem; accent-color: var(--accent); }
+#overlay table { border-collapse: collapse; min-width: 24rem; background: var(--pane); }
+#overlay td { padding: 0.2rem 0.6rem; }
+#overlay td.muted { color: var(--muted); font-size: 12px; }
+#status { margin: 0; }
+#status.error, #data-status.error { color: #ff8a70; white-space: pre-wrap; max-width: 50rem; }
+progress { width: 20rem; height: 12px; accent-color: var(--label); }
+
+/* Main screen: text menu and wordmark bottom-left, the play window top-left. */
+.main { position: absolute; inset: 0; }
+.main .menu { position: absolute; left: 2.2rem; bottom: 6rem; display: flex; flex-direction: column; gap: 0.35rem; }
+#overlay .menu button { font-size: 16px; min-width: 0; padding: 0.1rem 0; background: none; border: 0; color: #e8e8e8;
+  text-shadow: 0 1px 2px #000; }
+#overlay .menu button:hover:not(:disabled) { color: var(--label); }
+#overlay .menu button:disabled { color: #8c8c8c; opacity: 1; }
+.main h1 { position: absolute; left: 2.2rem; bottom: 1.6rem; margin: 0; font: italic bold 34px/1 Verdana, Tahoma, sans-serif;
+  letter-spacing: 0.02em; color: #e3c050; text-shadow: 0 2px 0 #3a2a00, 0 0 10px rgba(0, 0, 0, 0.6); }
+.main .join { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(26rem, calc(100vw - 2rem)); box-sizing: border-box; }
+.main .github { position: absolute; top: 1.2rem; right: 1.2rem; color: #fff; opacity: 0.35; transition: opacity 0.15s; line-height: 0; }
+.main .github:hover, .main .github:focus-visible { opacity: 0.85; }
+#room-code { text-transform: uppercase; flex: 1; min-width: 0; }
+#room-code::placeholder { text-transform: none; }
+#data-status { position: absolute; right: 1rem; bottom: 0.8rem; margin: 0; color: var(--fg); font-size: 12px; text-shadow: 0 1px 2px #000; }
+
 #perf {
   position: fixed; top: 0.5rem; left: 0.5rem; padding: 0.4rem 0.6rem; background: rgba(0, 0, 0, 0.55);
   font: 12px/1.4 ui-monospace, Menlo, monospace; white-space: pre; pointer-events: none;
@@ -79,8 +122,7 @@ progress { width: 20rem; accent-color: var(--accent); }
 #scoreboard tr.ct td:first-child { color: #7fb6ff; }
 #scoreboard tr.me { background: rgba(255, 255, 255, 0.08); }
 
-.invite { display: flex; flex-direction: column; align-items: center; gap: 0.4rem; }
+.invite { display: flex; flex-direction: column; align-items: flex-start; gap: 0.4rem; }
 .invite p { margin: 0; }
-.room-code { color: var(--accent); letter-spacing: 0.2em; font-size: 1.3rem; }
-#room-code { text-transform: uppercase; width: 16rem; }
+.room-code { color: var(--label); letter-spacing: 0.2em; font-size: 1.2rem; }
 #scoreboard-room { margin: 0 0 0.5rem; color: var(--muted); text-align: center; letter-spacing: 0.1em; }

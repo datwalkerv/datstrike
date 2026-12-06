@@ -3,6 +3,7 @@ import { Input } from "./input";
 import { Perf, jsHeapMB } from "./perf";
 import * as assets from "./assets";
 import * as config from "./settings";
+import { menuSounds } from "./menu-sounds";
 import type { ServerEntry } from "../api/servers";
 import weaponsJson from "../../data/weapons.json?raw";
 
@@ -42,6 +43,7 @@ let current: Screen | "game" = "main";
 let backTo: Screen = "main";
 function show(screen: Screen | null) {
   overlay.hidden = screen === null;
+  overlay.dataset.screen = screen ?? ""; // the menu art shows behind the main screen and options
   for (const s of overlay.querySelectorAll<HTMLElement>("[data-screen]")) s.hidden = s.dataset.screen !== screen;
   current = screen ?? "game";
   if (screen) {
@@ -73,7 +75,7 @@ $("quit").onclick = toMenu;
 
 // ---- game data ----
 // Downloads and builds the world while the menu shows, so Play is instant.
-const playButtons = [$<HTMLButtonElement>("create-room"), ...$<HTMLFormElement>("join-room").querySelectorAll("button")];
+const playButtons = [$<HTMLButtonElement>("create-room"), ...$<HTMLFormElement>("join-room").querySelectorAll<HTMLButtonElement>("button[type=submit]")];
 const dataStatus = $("data-status");
 let engineReady: Promise<Engine>;
 /** Startup timings (ms since navigation start), for the perf overlay and README measurements. */
@@ -272,6 +274,18 @@ const openSettings = (from: Screen) => () => {
   show("settings");
 };
 $("open-settings").onclick = openSettings("main");
+const joinWindow = $("join-window");
+const closeJoin = () => {
+  joinWindow.hidden = true;
+  $("menu-join").focus();
+};
+menuSounds(overlay, () => settings.volume);
+$("menu-join").onclick = () => {
+  joinWindow.hidden = false;
+  $("room-code").focus();
+};
+$("join-cancel").onclick = closeJoin;
+joinWindow.onkeydown = (e) => e.key === "Escape" && closeJoin();
 $("pause-settings").onclick = openSettings("pause");
 $("reset-settings").onclick = () => {
   settings = { ...config.defaults(), name: settings.name };
