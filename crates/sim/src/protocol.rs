@@ -64,7 +64,8 @@ pub struct PlayerSnap {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GameEvent {
     /// `alt`: fired in the weapon's secondary mode (silenced shot, knife stab).
-    Shot { player: u8, weapon: u8, alt: bool },
+    /// `origin`/`dir`: the bullet's eye position and spread-applied direction (for effects).
+    Shot { player: u8, weapon: u8, alt: bool, origin: Vec3, dir: Vec3 },
     Hit { attacker: u8, victim: u8, group: i8, damage: f32 },
     /// `killer == victim` for falls.
     Kill { killer: u8, victim: u8, weapon: u8, headshot: bool },
@@ -408,11 +409,13 @@ impl ServerMsg {
                 w.count(s.events.len());
                 for e in s.events.iter().take(255) {
                     match *e {
-                        GameEvent::Shot { player, weapon, alt } => {
+                        GameEvent::Shot { player, weapon, alt, origin, dir } => {
                             w.u8(1);
                             w.u8(player);
                             w.u8(weapon);
                             w.bool(alt);
+                            w.vec3(origin);
+                            w.vec3(dir);
                         }
                         GameEvent::Hit { attacker, victim, group, damage } => {
                             w.u8(2);
@@ -473,7 +476,7 @@ impl ServerMsg {
                 let mut events = Vec::with_capacity(n);
                 for _ in 0..n {
                     events.push(match r.u8()? {
-                        1 => GameEvent::Shot { player: r.u8()?, weapon: r.u8()?, alt: r.bool()? },
+                        1 => GameEvent::Shot { player: r.u8()?, weapon: r.u8()?, alt: r.bool()?, origin: r.vec3()?, dir: r.vec3()? },
                         2 => GameEvent::Hit { attacker: r.u8()?, victim: r.u8()?, group: r.u8()? as i8, damage: r.f32()? },
                         3 => GameEvent::Kill { killer: r.u8()?, victim: r.u8()?, weapon: r.u8()?, headshot: r.bool()? },
                         t => return Err(format!("unknown event {t}")),
@@ -534,7 +537,7 @@ mod tests {
             you: Some(actor()),
             players: vec![PlayerSnap { id: 3, team: team::CT, model: 2, origin: Vec3::new(1.0, 2.0, 3.0), velocity: Vec3::X * 250.0, yaw: 90.0, pitch: -10.0, ducked: true, alive: false, on_ground: false, reloading: true, weapon: 1, death_seq: 4 }],
             events: vec![
-                GameEvent::Shot { player: 3, weapon: 0, alt: true },
+                GameEvent::Shot { player: 3, weapon: 0, alt: true, origin: Vec3::new(1.0, 2.0, 3.0), dir: Vec3::X },
                 GameEvent::Hit { attacker: 3, victim: 1, group: 1, damage: 143.5 },
                 GameEvent::Kill { killer: 3, victim: 1, weapon: 0, headshot: true },
             ],
@@ -595,7 +598,7 @@ mod tests {
     #[test]
     fn ten_player_snapshot_size() {
         let p = PlayerSnap { id: 0, team: 0, model: 0, origin: Vec3::ZERO, velocity: Vec3::ZERO, yaw: 0.0, pitch: 0.0, ducked: false, alive: true, on_ground: true, reloading: false, weapon: 0, death_seq: 0 };
-        let s = ServerMsg::Snapshot(Snapshot { tick: 1, ack_seq: 1, you: Some(actor()), players: vec![p; 9], events: vec![GameEvent::Shot { player: 1, weapon: 0, alt: false }; 4] });
+        let s = ServerMsg::Snapshot(Snapshot { tick: 1, ack_seq: 1, you: Some(actor()), players: vec![p; 9], events: vec![GameEvent::Shot { player: 1, weapon: 0, alt: false, origin: Vec3::ZERO, dir: Vec3::X }; 4] });
         let n = s.encode().len();
         println!("10-player snapshot: {n} bytes, {:.1} KB/s per client at 32 Hz", n as f32 * 32.0 / 1024.0);
         assert!(n < 700, "{n} bytes");

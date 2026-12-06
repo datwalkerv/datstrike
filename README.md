@@ -25,6 +25,8 @@ assets/gfx/env/des{up,dn,lf,rt,ft,bk}.tga    skybox
 assets/maps/dust2/de_dust2.{bsp,nav,res,txt}
 assets/models/{players,weapons}/**.mdl
 assets/sound/{player,weapons}/*.wav
+assets/decals.wad                            bullet holes ({shot1-5})
+assets/sprites/muzzleflash{1,2,3}.spr, assets/sprites/wall_puff1.spr   shot effects
 ```
 
 The tools find WADs and TGAs anywhere under `assets/` by file name, and sounds by their path below a `sound/` or `sounds/` folder.

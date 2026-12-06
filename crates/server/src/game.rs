@@ -355,7 +355,7 @@ impl Game {
             if let Some(p) = self.players.get_mut(&id) {
                 p.anim.fire();
             }
-            self.events.push(GameEvent::Shot { player: id, weapon: weapon as u8, alt });
+            self.events.push(GameEvent::Shot { player: id, weapon: weapon as u8, alt, origin, dir });
             self.shoot(id, team, weapon, alt, origin, dir, view_tick);
         }
         if fell {

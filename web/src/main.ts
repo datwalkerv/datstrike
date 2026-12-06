@@ -202,7 +202,7 @@ function applySettings() {
   input.invertY = settings.invertY;
   input.binds = config.bindBits(settings.binds);
   hud.fps.hidden = !settings.showFps;
-  styleCrosshair(xhPreview, settings.xhGap * devicePixelRatio, devicePixelRatio);
+  styleCrosshair(xhPreview, settings.xhGap, devicePixelRatio);
   if (game) {
     game.engine.set_fov(settings.fov);
     game.engine.set_volume(settings.volume);
@@ -378,36 +378,68 @@ function setText(el: HTMLElement, text: string) {
   if (el.textContent !== text) el.textContent = text;
 }
 
-/** Style a crosshair (`.xh`) from the settings, `gap` in device px; every size snaps to whole device pixels. */
-function styleCrosshair(el: HTMLElement, gap: number, dpr: number) {
+/** Style a crosshair (`.xh`) from the settings, `gap` and `len` in CSS px; every size snaps to whole device pixels. */
+function styleCrosshair(el: HTMLElement, gap: number, dpr: number, len = settings.xhSize, alpha = 1) {
   const t = Math.max(1, Math.round(settings.xhThick * dpr));
-  const g = Math.round(gap);
+  const g = Math.round(gap * dpr);
   const px = (v: number) => `${v / dpr}px`;
+  if (el.style.opacity !== String(alpha)) el.style.opacity = String(alpha);
   const vars: [string, string][] = [
-    ["--t", px(t)], ["--o", px(Math.floor(t / 2))], ["--len", px(Math.max(1, Math.round(settings.xhSize * dpr)))],
+    ["--t", px(t)], ["--o", px(Math.floor(t / 2))], ["--len", px(Math.max(1, Math.round(len * dpr)))],
     ["--gap", px(g)], ["--gap2", px(g + (t % 2))], ["--color", settings.xhColor],
   ];
   for (const [k, v] of vars) if (el.style.getPropertyValue(k) !== v) el.style.setProperty(k, v);
   el.classList.toggle("dot", settings.xhDot);
 }
 
-// Smoothed crosshair gap (device px): opens fast on a shot, settles back slowly, like CS 1.6.
-let xhGap = 0;
-let xhLast = 0;
+// CS 1.6's client crosshair (ammo.cpp): a per-weapon distance that each shot pushes open and that
+// shrinks back every frame, widened by a fixed factor in the air, running or ducked. It ignores the
+// real spread, so running only adds x1.5. Distances are CS screen px; xhGap/4 and xhSize/5 scale them.
+const AIR = 1, SPEED = 2, DUCK = 4;
+const XH: Record<string, { dist: number; delta: number; flags: number }> = {
+  ak47: { dist: 4, delta: 4, flags: AIR | SPEED },
+  m4a1: { dist: 4, delta: 3, flags: AIR | SPEED },
+  glock18: { dist: 8, delta: 3, flags: AIR | SPEED | DUCK },
+  knife: { dist: 7, delta: 3, flags: 0 },
+};
+const xh = { dist: 0, alpha: 255, last: 0, clip: -1, weapon: "" };
+
+/** Advance the CS crosshair by `dt` seconds; returns [gap, bar length, alpha 0..1] in CS px. */
+function csCrosshair(weapon: string, clip: number, alt: number, speed: number, onGround: boolean, ducked: boolean, dt: number) {
+  const w = XH[weapon] ?? { dist: 4, delta: 3, flags: AIR | SPEED };
+  let base = w.dist;
+  if (w.flags & AIR && !onGround) base *= 2;
+  else if (w.flags & DUCK && ducked) base *= 0.5;
+  else if (w.flags & SPEED && speed > 140) base *= 1.5;
+  if (weapon === "m4a1" && !alt) base *= 1.4; // unsilenced
+  const shot = weapon === xh.weapon && clip >= 0 && clip < xh.clip;
+  xh.weapon = weapon;
+  xh.clip = clip;
+  const steps = dt * 100; // CS ran this per frame at ~100 fps
+  if (shot) {
+    xh.dist += w.delta;
+    xh.alpha = Math.max(120, xh.alpha - 40);
+  } else {
+    xh.dist -= (xh.dist * 0.013 + 0.1) * steps;
+    xh.alpha = Math.min(255, xh.alpha + 2 * steps);
+  }
+  xh.dist = Math.min(15, Math.max(base, xh.dist));
+  return [xh.dist, (xh.dist - base) * 0.5 + 5, xh.alpha / 255];
+}
 
 /** Update the HUD from `Engine::hud()`: see crates/client/src/web/mod.rs for the layout. */
 function drawHud(view: Hud, h: Float32Array | number[], weapon: string, now: number) {
-  const [health, alive, clip, reserve, , gapPx, , , hit, respawnIn] = h;
+  const [health, alive, clip, reserve, , , , , hit, respawnIn, alt, speed, onGround, ducked] = h;
   view.draw({ health, alive: alive > 0, clip, reserve, weapon }, now);
   hud.dead.hidden = alive > 0;
   if (!alive) setText(hud.dead, `You died · respawning in ${Math.ceil(respawnIn)}`);
   hud.crosshair.hidden = !alive;
   const dpr = canvas.width / canvas.clientWidth;
-  const target = Math.max(settings.xhGap * dpr, settings.xhDynamic ? gapPx : 0);
-  const dt = Math.min(0.1, (now - xhLast) / 1000);
-  xhLast = now;
-  xhGap += (target - xhGap) * (1 - Math.exp(-dt / (target > xhGap ? 0.03 : 0.15)));
-  styleCrosshair(hud.crosshair, xhGap, dpr);
+  const dt = Math.min(0.1, Math.max(0, (now - xh.last) / 1000));
+  xh.last = now;
+  const [d, bar, a] = csCrosshair(weapon, clip, alt, speed, onGround > 0, ducked > 0, dt);
+  if (settings.xhDynamic) styleCrosshair(hud.crosshair, (d * settings.xhGap) / 4, dpr, (bar * settings.xhSize) / 5, a);
+  else styleCrosshair(hud.crosshair, settings.xhGap, dpr);
   hud.hit.style.opacity = String(hit);
 }
 

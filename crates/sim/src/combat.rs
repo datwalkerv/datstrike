@@ -251,7 +251,9 @@ impl Loadout {
             events.push(WeaponEvent::Reload { weapon: i });
             return;
         }
-        if inp.attack && (c.automatic || fresh) {
+        // Semi-automatic (CS m_iShotsFired): one shot per trigger pull, fired as soon as the weapon is
+        // ready, so a press during the cycle time is not lost.
+        if inp.attack && (c.automatic || !w.spraying) {
             if c.clip.is_some() && w.clip == 0 {
                 if fresh {
                     events.push(WeaponEvent::Empty { weapon: i });
@@ -457,6 +459,16 @@ mod tests {
         assert_eq!(fires(&run(&mut l, &d, 0, 128, |_| true, false)), 1);
         // Release, then press every 16 ticks (0.25 s > 0.2 s cycle): one shot per press.
         assert_eq!(fires(&run(&mut l, &d, 128, 128, |k| k % 16 >= 8, false)), 8);
+    }
+
+    #[test]
+    fn semi_automatic_press_during_cycle_fires_when_ready() {
+        let d = defs();
+        let mut l = Loadout::new(&d);
+        l.current = idx(&d, "glock18");
+        // Shoot at tick 0, release, press again at tick 4 (0.06 s, inside the 0.2 s cycle) and hold.
+        let ev = run(&mut l, &d, 0, 32, |k| !(2..4).contains(&k), false);
+        assert_eq!(fires(&ev), 2);
     }
 
     #[test]

@@ -87,3 +87,23 @@ fn drunk_walk_stays_in_map() {
         }
     }
 }
+
+/// Bullets into the sky stop in the void behind it, next to a sky leaf (the client skips holes there);
+/// bullets into a wall do not.
+#[test]
+fn shots_into_the_sky_end_next_to_sky() {
+    use formats::bsp::contents::SKY;
+    let Some((_bsp, w)) = load() else { return };
+    let s = Vec3::new(544.0, 2240.0, -8.0); // outdoor spawn (most spawns are under a roof)
+    let near_sky = |dir: Vec3| {
+        let t = w.trace(s, s + dir * 8192.0, Hull::Point);
+        assert!(t.fraction < 1.0);
+        w.contents(t.end - dir) == SKY || w.contents(t.end + dir) == SKY
+    };
+    assert!(near_sky(Vec3::Z), "straight up is sky");
+    let roof = Vec3::new(448.0, 2464.0, -32.0);
+    let t = w.trace(roof, roof + Vec3::Z * 8192.0, Hull::Point);
+    assert!(w.contents(t.end - Vec3::Z) != SKY && w.contents(t.end + Vec3::Z) != SKY, "a roof is not sky");
+    assert!(!near_sky(Vec3::NEG_Z), "the floor is not sky");
+    assert!(!near_sky(Vec3::X) || !near_sky(Vec3::NEG_X), "some wall is not sky");
+}

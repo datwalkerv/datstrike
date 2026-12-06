@@ -38,6 +38,8 @@ struct Weapon {
     /// Secondary mode's set (silenced M4, knife stab) and the silencer on/off sequences.
     alt_seqs: Option<ViewSequences>,
     attach: Option<(usize, usize)>,
+    /// The held (p_) model's `flash` bone: where third-person muzzle flashes and tracers start.
+    held_flash: Option<usize>,
 }
 
 impl Weapon {
@@ -73,6 +75,8 @@ struct Puppet {
     respawn_at: Option<f32>,
     /// Pose from the last animated frame (drawing; dummy hit tests).
     bones: Vec<Mat4>,
+    /// World position of the held weapon's muzzle when last drawn.
+    muzzle: Option<Vec3>,
 }
 
 pub struct Scene {
@@ -131,7 +135,8 @@ impl Scene {
                 }
                 _ => None,
             };
-            weapons.push(Weapon { def, view, held, seqs, alt_seqs, attach });
+            let held_flash = models[held].mdl.bones.iter().position(|b| b.name.eq_ignore_ascii_case("flash"));
+            weapons.push(Weapon { def, view, held, seqs, alt_seqs, attach, held_flash });
         }
         let view_anim = ViewAnim::new(&weapons[0].seqs);
         Ok(Scene {
@@ -201,6 +206,7 @@ impl Scene {
             health: MAX_HEALTH,
             respawn_at: None,
             bones: Vec::new(),
+            muzzle: None,
         }
     }
 
@@ -324,6 +330,27 @@ impl Scene {
         }
     }
 
+    /// Where the first-person weapon's muzzle is (attachment 0 of the v_ model, as last drawn).
+    pub fn view_muzzle(&self) -> Option<Vec3> {
+        let mdl = &self.models[self.weapons[self.current].view].mdl;
+        let a = mdl.attachments.first()?;
+        Some(self.bones.get(a.bone as usize)?.transform_point3(Vec3::from(a.org)))
+    }
+
+    /// Where a networked player's muzzle is (as last drawn).
+    pub fn remote_muzzle(&self, id: u8) -> Option<Vec3> {
+        self.remotes.iter().find(|r| r.id == id).and_then(|r| r.muzzle)
+    }
+
+    /// Living networked players except `except` as targets, for where effects stop (not damage).
+    pub fn remote_targets(&self, except: Option<u8>) -> impl Iterator<Item = Target<'_>> {
+        self.remotes.iter().filter(move |r| r.alive && !r.bones.is_empty() && Some(r.id) != except).map(|r| Target {
+            id: r.id as usize,
+            hitboxes: &self.models[r.model].mdl.hitboxes,
+            bones: &r.bones,
+        })
+    }
+
     /// Living dummies as hitscan targets (posed as last drawn).
     pub fn targets(&self) -> impl Iterator<Item = Target<'_>> {
         self.dummies.iter().enumerate().filter(|(_, d)| d.alive && !d.bones.is_empty()).map(|(id, d)| Target {
@@ -409,6 +436,7 @@ impl Scene {
                 sp.merge_weapon = sp.weapon;
             }
             sp.merge.update(&wm.mdl, &sp.bones, Mat4::IDENTITY, &mut self.held_bones);
+            sp.muzzle = self.weapons[sp.weapon].held_flash.and_then(|i| self.held_bones.get(i)).map(|m| m.w_axis.truncate());
             pass.push(wm.gpu, &vp, &light, &self.held_bones, false);
         }
         if !viewmodel {

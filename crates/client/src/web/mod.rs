@@ -3,6 +3,7 @@
 //! folded into a few numbers, so the JS<->WASM boundary is crossed once per frame.
 
 mod audio;
+mod effects_pass;
 mod gpu;
 mod model_pass;
 mod scene;
@@ -10,12 +11,13 @@ mod sky_pass;
 mod world_pass;
 
 use crate::camera::Camera;
+use crate::effects::{Atlas, EffectVertex, Effects, TRACER_OFFSET};
 use crate::net::{Net, Status};
 use crate::player::{LocalPlayer, MoveEvent};
 use sim::combat::{fall_damage, group, hit_damage, hitscan, WeaponEvent};
 use sim::protocol::{GameEvent, PlayerSnap};
 use sim::solids::WithPlayers;
-use sim::trace::BspWorld;
+use sim::trace::{BspWorld, Collide, Hull};
 use sim::weapons::WeaponDef;
 use crate::vis::{Frustum, VisState};
 use crate::world::WorldMesh;
@@ -50,6 +52,10 @@ pub struct Engine {
     player: LocalPlayer,
     models: model_pass::ModelPass,
     scene: scene::Scene,
+    effects: Effects,
+    atlas: Atlas,
+    effects_pass: effects_pass::EffectsPass,
+    effect_vertices: Vec<EffectVertex>,
     audio: Option<audio::Audio>,
     defs: Vec<WeaponDef>,
     /// Kept for the network handshake (content hashes).
@@ -108,6 +114,8 @@ impl Engine {
         let mut models = model_pass::ModelPass::new(&gpu);
         let scene = scene::Scene::load(&gpu, &mut models, &common, &weapons_json).map_err(|e| JsError::new(&e))?;
         lap("models");
+        let atlas = effect_atlas(&common).map_err(|e| JsError::new(&e))?;
+        let effects_pass = effects_pass::EffectsPass::new(&gpu, &atlas);
         // Audio failing (no WebAudio) must not stop the game; it is reported once.
         let audio = audio::Audio::new(common)
             .map_err(|e| web_sys::console::warn_1(&format!("audio disabled: {e}").into()))
@@ -138,6 +146,10 @@ impl Engine {
             player,
             models,
             scene,
+            effects: Effects::default(),
+            atlas,
+            effects_pass,
+            effect_vertices: Vec::new(),
             audio,
             defs,
             map_bsp,
@@ -255,6 +267,12 @@ impl Engine {
         self.models.begin_frame();
         self.scene.queue(&mut self.models, &self.bsp, &view, aspect, self.brightness, self.player.alive());
         self.models.upload(&self.gpu);
+        self.effects.advance(dt);
+        let up = view.right().cross(view.forward());
+        let batches = self.effects.build(&self.atlas, view.origin, view.right(), up, self.scene.view_muzzle(), &mut self.effect_vertices);
+        // Same projection as the viewmodel (fixed 90° FOV, near plane 1), for its muzzle flash.
+        let view_vp = Camera { fov_x: 90.0, ..view }.view_proj_near(aspect, 1.0);
+        self.effects_pass.prepare(&self.gpu, &vp, &view_vp, &self.effect_vertices, batches);
         lap(&mut self.phase_max, 5);
         self.render();
         lap(&mut self.phase_max, 6);
@@ -374,7 +392,7 @@ impl Engine {
     }
 
     /// [health, alive, clip (-1: no ammo), reserve, reloading, crosshair gap (canvas px), kills, headshots,
-    ///  hit marker 0..1, seconds to respawn]
+    ///  hit marker 0..1, seconds to respawn, alt mode, horizontal speed, on ground, ducked]
     pub fn hud(&self) -> Vec<f32> {
         let p = &self.player;
         let l = &p.actor.loadout;
@@ -396,6 +414,9 @@ impl Engine {
             self.hit_marker / 0.2,
             p.respawn_in(),
             w.alt as u32 as f32,
+            p.state().velocity.truncate().length(),
+            p.state().on_ground as u32 as f32,
+            p.state().ducked as u32 as f32,
         ]
     }
 
@@ -415,7 +436,8 @@ impl Engine {
     }
 
     /// [leaves visible, faces drawn, draw calls, indices, eye x, y, z, yaw, horizontal speed, on ground, ducked, sim ticks,
-    ///  model instances drawn, sounds decoded, online, rtt ms, snapshots received, snapshot gaps, last prediction error]
+    ///  model instances drawn, sounds decoded, online, rtt ms, snapshots received, snapshot gaps, last prediction error,
+    ///  effect vertices, bullet holes]
     pub fn stats(&self) -> Vec<f32> {
         let s = &self.vis.stats;
         let o = self.cam.origin;
@@ -440,6 +462,8 @@ impl Engine {
             self.net.as_ref().map_or(0, |n| n.snapshots_received) as f32,
             self.net.as_ref().map_or(0, |n| n.snapshot_gaps) as f32,
             self.player.last_error,
+            self.effect_vertices.len() as f32,
+            self.effects.decal_count() as f32,
         ]
     }
 }
@@ -475,11 +499,15 @@ impl Engine {
         net.interpolate(&mut self.remote_snaps);
         self.scene.sync_remotes(&self.remote_snaps);
         let me = net.id();
+        let mut shots = Vec::new();
         for e in net.take_events() {
             let n = self.step_rng % 3 + 1;
             self.step_rng = self.step_rng.wrapping_add(1);
             match e {
-                GameEvent::Shot { player, weapon, alt } if Some(player) != me => self.scene.remote_fire(player, weapon as usize, alt, &mut self.audio),
+                GameEvent::Shot { player, weapon, alt, origin, dir } if Some(player) != me => {
+                    self.scene.remote_fire(player, weapon as usize, alt, &mut self.audio);
+                    shots.push((player, weapon as usize, alt, origin, dir));
+                }
                 GameEvent::Shot { .. } => {}
                 GameEvent::Hit { attacker, victim, group: g, .. } => {
                     let snd = if g as i32 == group::HEAD { format!("player/headshot{n}.wav") } else { format!("player/bhit_flesh-{n}.wav") };
@@ -512,6 +540,10 @@ impl Engine {
                 }
             }
         }
+        for (player, weapon, alt, origin, dir) in shots {
+            let muzzle = self.scene.remote_muzzle(player);
+            self.shot_effects(weapon, alt, origin, dir, muzzle, false, Some(player));
+        }
     }
 
     /// Resolve this frame's weapon events: viewmodel/sounds, then (offline) bullets against the
@@ -521,6 +553,8 @@ impl Engine {
         for e in &events {
             self.scene.weapon_event(e, &mut self.audio);
             let WeaponEvent::Fire { weapon, origin, dir, alt } = *e else { continue };
+            let muzzle = self.scene.view_muzzle();
+            self.shot_effects(weapon, alt, origin, dir, muzzle, true, None);
             if self.net.is_some() {
                 continue;
             }
@@ -542,6 +576,34 @@ impl Engine {
         }
         events.clear();
         self.player.weapon_events = events; // keep the allocation
+    }
+
+    /// Muzzle flash, tracer, and (on a wall) a bullet hole and puff for one bullet from `origin`
+    /// along `dir`. `muzzle`: where the flash/tracer start; `view`: the flash is on the
+    /// first-person weapon; `shooter`: a networked player, whose own hitboxes don't stop it.
+    #[allow(clippy::too_many_arguments)]
+    fn shot_effects(&mut self, weapon: usize, alt: bool, origin: Vec3, dir: Vec3, muzzle: Option<Vec3>, view: bool, shooter: Option<u8>) {
+        let Some(def) = self.defs.get(weapon) else { return };
+        let c = def.mode(alt).combat;
+        if c.clip.is_none() {
+            return; // melee
+        }
+        let range = c.range;
+        let hit = hitscan(&self.collision, self.scene.targets().chain(self.scene.remote_targets(shooter)), origin, dir, range);
+        // Sky is a non-solid leaf in hull 0, so the trace stops in the void behind it: no hole or puff there.
+        let sky = |p: Vec3| self.collision.contents(p) == formats::bsp::contents::SKY;
+        if hit.world && !sky(hit.point - dir) && !sky(hit.point + dir) {
+            let normal = self.collision.trace(origin, origin + dir * range, Hull::Point).normal;
+            self.effects.impact(&self.atlas, hit.point, normal);
+        }
+        // GoldSrc starts tracers `traceroffset` units along the bullet from the shooter's eye
+        // (not at the gun model, whose first-person projection differs from the world's).
+        let start = origin + dir * TRACER_OFFSET;
+        if hit.distance > TRACER_OFFSET {
+            self.effects.tracer(start, hit.point);
+        }
+        let flash_at = muzzle.unwrap_or(start);
+        self.effects.flash(&self.atlas, flash_at, if view { 12.0 } else { 22.0 }, view);
     }
 
     fn render(&mut self) {
@@ -578,6 +640,7 @@ impl Engine {
             if let Some(sky) = &self.sky {
                 sky.draw(&mut pass);
             }
+            self.effects_pass.draw_world(&mut pass);
         }
         {
             // First-person weapon over everything: keep colour, fresh depth.
@@ -599,10 +662,23 @@ impl Engine {
                 multiview_mask: None,
             });
             self.models.draw(&mut pass, true);
+            self.effects_pass.draw_view(&mut pass);
         }
         self.gpu.queue.submit([enc.finish()]);
         self.gpu.queue.present(frame);
     }
+}
+
+/// The shot effect images from the common pak (`spr/`, `dcl/`; see `sim::weapons`).
+fn effect_atlas(common: &[u8]) -> Result<Atlas, String> {
+    use sim::weapons::{DECALS, EFFECT_SPRITES};
+    let pak = Pak::parse(common).map_err(|e| e.to_string())?;
+    let get = |name: String| pak.get(&name).ok_or(format!("{name} is not in common.pak (re-bake it)"));
+    let sprites = EFFECT_SPRITES.iter().map(|s| get(format!("spr/{s}"))).collect::<Result<Vec<_>, _>>()?;
+    let decals = DECALS.iter().map(|d| get(format!("dcl/{d}"))).collect::<Result<Vec<_>, _>>()?;
+    // EFFECT_SPRITES lists the muzzle flashes, then the wall puff last.
+    let (puff, flashes) = sprites.split_last().ok_or("no effect sprites")?;
+    Atlas::build(flashes, puff, &decals)
 }
 
 /// Real time (monotonic) in seconds.

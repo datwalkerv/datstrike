@@ -275,11 +275,17 @@ impl BoneMerge {
 
     pub fn update(&mut self, weapon: &Mdl, player_bones: &[Mat4], root: Mat4, out: &mut Vec<Mat4>) {
         sample(weapon, 0, 0.0, 0.0, &mut self.poses);
-        build_matrices(weapon, &self.poses, root, out);
-        for (i, m) in self.map.iter().enumerate() {
-            if let Some(p) = m {
-                out[i] = player_bones[*p];
-            }
+        out.clear();
+        // One pass, so the weapon's own bones (the gun mesh under `Bip01 R Hand`) follow the player's hand.
+        for (i, b) in weapon.bones.iter().enumerate() {
+            let m = match self.map[i].and_then(|p| player_bones.get(p)) {
+                Some(&m) => m,
+                None => {
+                    let local = Mat4::from_rotation_translation(self.poses[i].rot, self.poses[i].pos);
+                    if b.parent < 0 { root * local } else { out[b.parent as usize] * local }
+                }
+            };
+            out.push(m);
         }
     }
 }
@@ -303,7 +309,8 @@ mod tests {
         assert!(merge.map.iter().flatten().count() >= 3, "p_ak47 shares skeleton bones with the player");
         let mut anim = PlayerAnim::default();
         let (mut scratch, mut bones) = (AnimScratch::default(), Vec::new());
-        let input = AnimInput { origin: Vec3::ZERO, yaw: 0.0, pitch: 0.0, velocity: Vec3::new(250.0, 0.0, 0.0), ducked: false, on_ground: true, reloading: false, anim_ext: "ak47" };
+        // Far from the world origin, where an unmerged gun would be drawn.
+        let input = AnimInput { origin: Vec3::new(1000.0, 0.0, 0.0), yaw: 0.0, pitch: 0.0, velocity: Vec3::new(250.0, 0.0, 0.0), ducked: false, on_ground: true, reloading: false, anim_ext: "ak47" };
         for _ in 0..30 {
             anim.update(&pl, &input, 1.0 / 30.0, &mut scratch, &mut bones);
         }
@@ -312,6 +319,11 @@ mod tests {
         let mut merge = merge;
         merge.update(&w, &bones, Mat4::IDENTITY, &mut wb);
         assert_eq!(wb.len(), w.bones.len());
+        // The gun mesh bone hangs off the player's hand, not the weapon's own rest pose.
+        let hand = pl.bones.iter().position(|b| b.name == "Bip01 R Hand").unwrap();
+        let gun = w.bones.iter().position(|b| b.name == "Line02").unwrap();
+        let d = wb[gun].w_axis.truncate().distance(bones[hand].w_axis.truncate());
+        assert!(d < 40.0, "gun {d} units from the hand");
     }
 
     fn input(velocity: Vec3) -> AnimInput<'static> {

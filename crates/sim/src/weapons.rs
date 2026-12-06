@@ -161,6 +161,11 @@ pub struct Sounds {
     pub hit_wall: Vec<String>,
 }
 
+/// Shot effect sprites shipped in the common pak as `spr/<name>`: muzzle flashes, then the wall puff.
+pub const EFFECT_SPRITES: [&str; 4] = ["muzzleflash1.spr", "muzzleflash2.spr", "muzzleflash3.spr", "wall_puff1.spr"];
+/// Bullet hole decals from `decals.wad`, shipped as `dcl/<name>` (raw miptex).
+pub const DECALS: [&str; 5] = ["{shot1", "{shot2", "{shot3", "{shot4", "{shot5"];
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WeaponDefs {

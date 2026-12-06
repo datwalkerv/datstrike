@@ -4,13 +4,13 @@
 use formats::pak::Pak;
 use std::path::{Path, PathBuf};
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+fn walk(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = e.path();
         if p.is_dir() {
-            walk(&p, out);
-        } else if p.extension().is_some_and(|e| e == "mdl" || e == "wav") {
+            walk(&p, exts, out);
+        } else if p.extension().and_then(|e| e.to_str()).is_some_and(|e| exts.contains(&e)) {
             out.push(p);
         }
     }
@@ -20,14 +20,17 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 fn common_pak_has_exactly_what_the_game_uses() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
     let mut paths = Vec::new();
-    walk(&root, &mut paths);
+    walk(&root, &["mdl", "wav"], &mut paths);
     if paths.is_empty() {
         eprintln!("SKIP: no assets under {}", root.display());
         return;
     }
     let files: Vec<bake::SourceFile> = paths.iter().map(|p| (p.display().to_string(), std::fs::read(p).unwrap())).collect();
     let defs = sim::weapons::WeaponDefs::from_json(include_str!("../../../data/weapons.json")).unwrap().weapons;
-    let used = bake::used_files(&files, &defs).unwrap();
+    let mut used = bake::used_files(&files, &defs).unwrap();
+    let mut extra = Vec::new();
+    walk(&root, &["spr", "wad"], &mut extra);
+    used.extend(bake::effect_files(extra.iter().map(|p| (p.display().to_string(), std::fs::read(p).unwrap())).collect()));
     let (raw, _) = bake::common::build(&used).unwrap();
     let pak = Pak::parse(&raw).unwrap();
     for d in &defs {
@@ -41,10 +44,10 @@ fn common_pak_has_exactly_what_the_game_uses() {
             assert!(pak.get(&format!("snd/{s}")).is_some(), "{s}");
         }
     }
-    for n in ["snd/player/pl_step1.wav", "snd/player/die1.wav", "snd/player/headshot1.wav", "mdl/gign.mdl"] {
+    for n in ["snd/player/pl_step1.wav", "snd/player/die1.wav", "snd/player/headshot1.wav", "mdl/gign.mdl", "spr/wall_puff1.spr", "dcl/{shot1"] {
         assert!(pak.get(n).is_some(), "{n}");
     }
-    for n in ["mdl/w_c4.mdl", "mdl/v_c4.mdl", "snd/weapons/awp1.wav"] {
+    for n in ["mdl/w_c4.mdl", "mdl/v_c4.mdl", "snd/weapons/awp1.wav", "spr/wall_puff2.spr"] {
         assert!(pak.get(n).is_none(), "{n} is unused");
     }
     eprintln!("common pak {} KiB, {} entries (of {} files)", raw.len() / 1024, pak.entries.len(), files.len());

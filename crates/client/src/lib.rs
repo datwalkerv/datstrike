@@ -4,6 +4,7 @@
 //! tested natively; the GPU and browser layer (`web`) is wasm32-only.
 
 pub mod camera;
+pub mod effects;
 pub mod lightpoint;
 pub mod model;
 pub mod net;

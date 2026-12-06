@@ -165,7 +165,7 @@
         "idle": "idle1",
         "draw": "draw",
         "reload": "reload",
-        "shoot": ["shoot", "shoot2", "shoot3"]
+        "shoot": ["shoot3"]
       },
       "sounds": {
         "fire": ["weapons/glock18-2.wav"],

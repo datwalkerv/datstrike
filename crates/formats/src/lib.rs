@@ -11,6 +11,7 @@ pub mod nav;
 pub mod pak;
 pub mod reader;
 pub mod res;
+pub mod spr;
 pub mod tga;
 pub mod wad;
 pub mod wav;

@@ -35,6 +35,17 @@ pub const SOUND_PREFIXES: [&str; 6] = ["player/pl_step", "player/pl_jump", "play
 /// the player models, every weapon's view and player model, the sounds matching [`SOUND_PREFIXES`],
 /// the weapons' sounds and the sounds the included models' animation events play.
 /// Fails, naming everything missing, if any is absent.
+/// The shot effect files among `files`: `decals.wad` and the `EFFECT_SPRITES`.
+pub fn effect_files(files: Vec<SourceFile>) -> Vec<SourceFile> {
+    files
+        .into_iter()
+        .filter(|(p, _)| {
+            let n = basename(p);
+            n == "decals.wad" || sim::weapons::EFFECT_SPRITES.contains(&n.as_str())
+        })
+        .collect()
+}
+
 pub fn used_files(files: &[SourceFile], weapons: &[WeaponDef]) -> Result<Vec<SourceFile>, String> {
     let mut sorted: Vec<&SourceFile> = files.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));

@@ -57,7 +57,7 @@ Commands are numbered: the commands in one Input have sequence numbers `first_se
   - The whole weapon loadout: current weapon, punch, timers, the previous attack/attack2 buttons, and per weapon the clip, reserve, spray count, reload end, accuracy state, kick direction and `alt` (silencer on).
 - `player` (38 bytes): `id, team, model, origin vec3, velocity vec3, yaw f32, pitch f32, flags u8 (1 ducked, 2 alive, 4 on ground, 8 reloading), weapon u8, death_seq u8`.
 - `event`:
-  - `1 Shot(player, weapon, alt u8)`. `alt` is a silenced M4A1 shot or a knife stab, so others hear the right sound.
+  - `1 Shot(player, weapon, alt u8, origin vec3, dir vec3)`. `alt` is a silenced M4A1 shot or a knife stab, so others hear the right sound; `origin`/`dir` are the bullet ray (eye and spread-applied direction), so others draw its tracer, hole and puff.
   - `2 Hit(attacker, victim, group i8, damage f32)`
   - `3 Kill(killer, victim, weapon, headshot)`. For a fall, `killer == victim` and `weapon = 255`.
 
