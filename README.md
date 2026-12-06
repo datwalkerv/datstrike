@@ -65,7 +65,7 @@ The Vite dev server serves `assets/baked/` at `/dev-assets/`; `pnpm build` ships
 | `crates/client` | Client. `world`, `vis` and `camera` are portable and tested natively; `web/` is the wasm32-only wgpu renderer and the `Engine` API |
 | `crates/sim` | Deterministic simulation shared by client and server: `trace` (box sweeps through BSP clip hulls), `pmove` (player movement), `combat` (weapons, hitscan, damage), `player` (one command step), `anim`/`playeranim` (skeletal animation, also used by the server for hitboxes), `protocol` (wire format), `boxworld` (exact test geometry) |
 | `crates/server` | Authoritative game server: `game` (pure game logic, tested without network), `main` (tokio WebSocket transport, tick loop, metrics) |
-| `web/` | Vite + TypeScript page: `main.ts` (screens, HUD, game loop), `assets.ts` (dev assets / folder bake / IndexedDB), `settings.ts`, `input.ts`, `perf.ts`; `api/servers.ts` is the Vercel function |
+| `web/` | Vite + TypeScript page: `main.ts` (screens, game loop), `hud.ts` (CS sprite HUD), `menu-sounds.ts`, `assets.ts` (dev assets / folder bake / IndexedDB), `settings.ts`, `input.ts`, `perf.ts`; `api/servers.ts` is the Vercel function |
 
 ## Format notes and known limitations
 
@@ -112,7 +112,7 @@ The Vite dev server serves `assets/baked/` at `/dev-assets/`; `pnpm build` ships
   - The punch decays with GoldSrc's `PM_DropPunchAngle`. It moves both the view and the bullets.
 - **Hits:** each bullet is traced through the BSP (hull 0, brush entities included). It then tests the oriented hitboxes of every player, posed by their bone matrices. Damage = base × range_modifier^(distance/500) × hitgroup multiplier (head 4, stomach 1.25, legs 0.75). The knife is a 48-unit hitscan. CS's tactical-shield hitbox (group 8, a large invisible box on the left hand) is ignored, since nobody carries a shield.
 - **Health:** you have 100 health. Fall damage follows GoldSrc: free up to 580 u/s, ×1.25 as in CS. When you die the view drops and you respawn 3 s later with a full loadout. The dummies die with a hit-specific animation (`head`, `gutshot`, `crouch_die`, `death1-3`) and stand up again after 3 s. In the dev console, `engine.hurt(n)` damages you.
-- **HUD:** health, ammo or reload state, a crosshair whose gap is the actual current spread in pixels, a hit marker, and kills with headshots.
+- **HUD:** the CS 1.6 HUD drawn from the game's own sprite sheets (`web/src/hud.ts` decodes `640hud1.spr`/`640hud7.spr` from `assets/ui/sprites/`, rects from `hud.txt`). Health and ammo are additive orange sprite digits that brighten on change and fade back; the kill feed shows weapon and headshot icons with team-coloured names; the scoreboard groups teams. Also a crosshair whose gap is the actual current spread in pixels, and a hit marker.
 - **Not in the MVP:** armor, wall penetration, bullet decals and impact effects (`decals.wad` isn't supplied), muzzle-flash sprites, the knife's secondary stab, burst fire, the knife's hull trace when its line misses, and AI for the dummies (bots are out of scope). Dummies are hit-tested on the pose they were last drawn in. Lag compensation arrives with the server in M6.
 
 ## Multiplayer notes (M6)

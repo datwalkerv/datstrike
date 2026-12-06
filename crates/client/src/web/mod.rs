@@ -360,7 +360,8 @@ impl Engine {
         serde_json::Value::Array(list).to_string()
     }
 
-    /// Kill-feed lines since the last call.
+    /// Kill-feed entries since the last call, each a JSON object:
+    /// `{killer: {name, team} | null (suicide/fall), victim: {name, team}, weapon: id | null, headshot}`.
     pub fn take_feed(&mut self) -> Vec<String> {
         std::mem::take(&mut self.feed)
     }
@@ -493,10 +494,14 @@ impl Engine {
                             a.play(&format!("player/die{n}.wav"), Some(at), 1.0);
                         }
                     }
-                    let how = self.defs.get(weapon as usize).map_or("fell".to_string(), |d| d.name.clone());
-                    let hs = if headshot { " (headshot)" } else { "" };
-                    let line = if killer == victim { format!("{} {how}", net.name_of(victim)) } else { format!("{}  [{how}{hs}]  {}", net.name_of(killer), net.name_of(victim)) };
-                    self.feed.push(line);
+                    let who = |id: u8| serde_json::json!({ "name": net.name_of(id), "team": net.team_of(id) });
+                    let entry = serde_json::json!({
+                        "killer": if killer == victim { serde_json::Value::Null } else { who(killer) },
+                        "victim": who(victim),
+                        "weapon": self.defs.get(weapon as usize).map(|d| d.id.clone()),
+                        "headshot": headshot,
+                    });
+                    self.feed.push(entry.to_string());
                 }
             }
         }

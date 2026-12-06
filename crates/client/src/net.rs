@@ -191,6 +191,10 @@ impl Net {
         }
     }
 
+    pub fn team_of(&self, id: u8) -> Option<u8> {
+        self.scores.iter().find(|s| s.id == id).map(|s| s.team)
+    }
+
     pub fn name_of(&self, id: u8) -> String {
         self.scores.iter().find(|s| s.id == id).map_or_else(|| format!("player {id}"), |s| s.name.clone())
     }

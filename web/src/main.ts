@@ -4,6 +4,7 @@ import { Perf, jsHeapMB } from "./perf";
 import * as assets from "./assets";
 import * as config from "./settings";
 import { menuSounds } from "./menu-sounds";
+import { Hud, TEAM_RGB, type KillEntry } from "./hud";
 import type { ServerEntry } from "../api/servers";
 import weaponsJson from "../../data/weapons.json?raw";
 
@@ -21,14 +22,14 @@ const hud = {
   root: $<HTMLDivElement>("hud"),
   crosshair: $<HTMLDivElement>("crosshair"),
   hit: $<HTMLDivElement>("hitmarker"),
-  health: $<HTMLDivElement>("health"),
-  ammo: $<HTMLDivElement>("ammo"),
-  score: $<HTMLDivElement>("score"),
+  sprites: $<HTMLCanvasElement>("hud-sprites"),
   dead: $<HTMLDivElement>("dead"),
   feed: $<HTMLOListElement>("feed"),
   scoreboard: $<HTMLDivElement>("scoreboard"),
 };
-const FEED_SECONDS = 5;
+const weaponIds = (JSON.parse(weaponsJson) as { weapons: { id: string }[] }).weapons.map((w) => w.id);
+// The HUD sprite sheets load at boot alongside the engine.
+const hudReady = Hud.load(hud.sprites, hud.feed);
 
 let settings = config.load();
 const input = new Input(canvas);
@@ -295,32 +296,41 @@ $("reset-settings").onclick = () => {
 };
 $("fullscreen").onclick = () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()).catch(() => {});
 
-/** Append kill-feed lines; each disappears after a few seconds. */
-function pushFeed(lines: string[]) {
-  for (const line of lines) {
-    const li = document.createElement("li");
-    li.textContent = line;
-    hud.feed.append(li);
-    setTimeout(() => li.remove(), FEED_SECONDS * 1000);
-    while (hud.feed.children.length > 6) hud.feed.firstElementChild?.remove();
-  }
-}
-
 interface ScoreRow { id: number; team: number; name: string; kills: number; deaths: number; ping: number; me: boolean }
 
 function drawScoreboard(json: string) {
   const rows = JSON.parse(json) as ScoreRow[];
   const body = hud.scoreboard.querySelector("tbody")!;
+  const cells = (tr: HTMLTableRowElement, values: (string | number)[]) => {
+    for (const v of values) {
+      const td = document.createElement("td");
+      td.textContent = String(v);
+      tr.append(td);
+    }
+    return tr;
+  };
+  // CS order: counter-terrorists, then terrorists; each team's header carries its totals.
   body.replaceChildren(
-    ...rows.map((r) => {
-      const tr = document.createElement("tr");
-      tr.className = `${r.team === 0 ? "t" : "ct"}${r.me ? " me" : ""}`;
-      for (const v of [r.name, r.kills, r.deaths, r.ping]) {
-        const td = document.createElement("td");
-        td.textContent = String(v);
-        tr.append(td);
-      }
-      return tr;
+    ...[1, 0].flatMap((team) => {
+      const members = rows.filter((r) => r.team === team);
+      if (!members.length) return [];
+      const head = cells(document.createElement("tr"), [
+        `${team === 1 ? "Counter-Terrorists" : "Terrorists"}  ·  ${members.length} player${members.length > 1 ? "s" : ""}`,
+        members.reduce((n, r) => n + r.kills, 0),
+        members.reduce((n, r) => n + r.deaths, 0),
+        "",
+      ]);
+      head.className = "team";
+      head.style.color = TEAM_RGB[team];
+      return [
+        head,
+        ...members.map((r) => {
+          const tr = cells(document.createElement("tr"), [r.name, r.kills, r.deaths, r.ping]);
+          tr.style.color = TEAM_RGB[team];
+          if (r.me) tr.className = "me";
+          return tr;
+        }),
+      ];
     }),
   );
 }
@@ -358,13 +368,9 @@ function setText(el: HTMLElement, text: string) {
 }
 
 /** Update the HUD from `Engine::hud()`: see crates/client/src/web/mod.rs for the layout. */
-function drawHud(h: Float32Array | number[], weapon: string) {
-  const [health, alive, clip, reserve, reloading, gapPx, kills, headshots, hit, respawnIn, silenced] = h;
-  if (silenced) weapon += " (silenced)";
-  setText(hud.health, `+ ${health}`);
-  setText(hud.ammo, clip < 0 ? weapon : `${reloading ? "reloading" : clip} / ${reserve}  ${weapon}`);
-  setText(hud.score, `kills ${kills}  (${headshots} hs)`);
-  hud.health.classList.toggle("low", health <= 25);
+function drawHud(view: Hud, h: Float32Array | number[], weapon: string, now: number) {
+  const [health, alive, clip, reserve, , gapPx, , , hit, respawnIn] = h;
+  view.draw({ health, alive: alive > 0, clip, reserve, weapon }, now);
   hud.dead.hidden = alive > 0;
   if (!alive) setText(hud.dead, `You died · respawning in ${Math.ceil(respawnIn)}`);
   hud.crosshair.hidden = !alive;
@@ -412,6 +418,13 @@ async function startGame(server: string | null, room = "") {
   }
   if (params.has("showcase")) engine.add_showcase();
   if (import.meta.env.DEV) Object.assign(window, { engine }); // console access for render checks
+  let hudView: Hud;
+  try {
+    hudView = await hudReady;
+  } catch (e) {
+    return fail(`Could not load the HUD: ${e instanceof Error ? e.message : e}`);
+  }
+  if (import.meta.env.DEV) Object.assign(window, { hudView });
   game = { engine, ws: null };
   applySettings();
   if (server) {
@@ -421,10 +434,10 @@ async function startGame(server: string | null, room = "") {
       fail(msg);
     });
   }
-  run(engine, server);
+  run(engine, server, hudView);
 }
 
-function run(engine: Engine, server: string | null) {
+function run(engine: Engine, server: string | null, hudView: Hud) {
   const wasm = { memory: wasmMemory! };
   const ws = game!.ws;
   const weaponNames = engine.weapon_names();
@@ -473,8 +486,8 @@ function run(engine: Engine, server: string | null) {
     const t0 = performance.now();
     engine.frame(dt, input.takeButtons(), yaw, pitch);
     perf.record(dt * 1000, performance.now() - t0);
-    drawHud(engine.hud(), weaponNames[engine.current_weapon()]);
-    pushFeed(engine.take_feed());
+    drawHud(hudView, engine.hud(), weaponIds[engine.current_weapon()] ?? "", now);
+    for (const k of engine.take_feed()) hudView.pushKill(JSON.parse(k) as KillEntry);
     if (ws?.readyState === WebSocket.OPEN) for (const m of engine.net_take()) ws.send(m);
     if (!roomShown && server && engine.net_room()) {
       roomShown = true;

@@ -12,15 +12,13 @@
     <div id="hud" hidden>
       <div id="crosshair" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
       <div id="hitmarker" aria-hidden="true"></div>
-      <div id="health" aria-label="Health"></div>
-      <div id="ammo" aria-label="Ammo"></div>
-      <div id="score"></div>
+      <canvas id="hud-sprites" aria-hidden="true"></canvas>
       <div id="dead" role="status" hidden></div>
       <ol id="feed" aria-live="polite" aria-label="Kill feed"></ol>
       <div id="scoreboard" hidden>
         <p id="scoreboard-room"></p>
         <table aria-label="Scoreboard">
-          <thead><tr><th>Name</th><th>Kills</th><th>Deaths</th><th>Ping</th></tr></thead>
+          <thead><tr><th>Name</th><th>Score</th><th>Deaths</th><th>Latency</th></tr></thead>
           <tbody></tbody>
         </table>
       </div>

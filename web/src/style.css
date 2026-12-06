@@ -92,37 +92,38 @@ progress { width: 20rem; height: 12px; accent-color: var(--label); }
   font: 12px/1.4 ui-monospace, Menlo, monospace; white-space: pre; pointer-events: none;
 }
 
-#hud { position: fixed; inset: 0; pointer-events: none; font: bold 22px/1 "Trebuchet MS", Verdana, sans-serif; }
+#hud { position: fixed; inset: 0; pointer-events: none; font: bold 13px/1.2 Tahoma, Verdana, sans-serif; }
 #hud[hidden], #hud [hidden] { display: none; }
+/* GoldSrc draws HUD sprites additively; plus-lighter does the same over the game view. */
+#hud-sprites { position: absolute; inset: 0; width: 100%; height: 100%; mix-blend-mode: plus-lighter; }
 #crosshair { --gap: 4px; --len: 7px; position: absolute; left: 50%; top: 50%; }
-#crosshair i { position: absolute; background: #5cff5c; box-shadow: 0 0 1px #000; }
-#crosshair i:nth-child(1) { width: 2px; height: var(--len); left: -1px; bottom: var(--gap); }
-#crosshair i:nth-child(2) { width: 2px; height: var(--len); left: -1px; top: var(--gap); }
-#crosshair i:nth-child(3) { height: 2px; width: var(--len); top: -1px; right: var(--gap); }
-#crosshair i:nth-child(4) { height: 2px; width: var(--len); top: -1px; left: var(--gap); }
+#crosshair i { position: absolute; background: rgb(50 250 50); }
+#crosshair i:nth-child(1) { width: 1px; height: var(--len); left: 0; bottom: var(--gap); }
+#crosshair i:nth-child(2) { width: 1px; height: var(--len); left: 0; top: var(--gap); }
+#crosshair i:nth-child(3) { height: 1px; width: var(--len); top: 0; right: var(--gap); }
+#crosshair i:nth-child(4) { height: 1px; width: var(--len); top: 0; left: var(--gap); }
 #hitmarker { position: absolute; left: 50%; top: 50%; width: 18px; height: 18px; margin: -9px 0 0 -9px; opacity: 0;
   background: linear-gradient(45deg, transparent 45%, #fff 45% 55%, transparent 55%), linear-gradient(-45deg, transparent 45%, #fff 45% 55%, transparent 55%);
   -webkit-mask: radial-gradient(circle, transparent 4px, #000 4px); mask: radial-gradient(circle, transparent 4px, #000 4px); }
-#health, #ammo { position: absolute; bottom: 1rem; color: var(--accent); text-shadow: 0 1px 2px #000; }
-#health { left: 1.25rem; }
-#health.low { color: #ff5b4b; }
-#ammo { right: 1.25rem; }
-#score { position: absolute; top: 0.75rem; right: 1rem; font-size: 14px; color: var(--fg); text-shadow: 0 1px 2px #000; }
-#dead { position: absolute; top: 30%; width: 100%; text-align: center; font-size: 28px; color: #ff7b6b; text-shadow: 0 1px 3px #000; }
+#dead { position: absolute; top: 30%; width: 100%; text-align: center; font-size: 16px; color: rgb(255 160 0); text-shadow: 0 1px 2px #000; }
 
-#feed { position: absolute; top: 2.25rem; right: 1rem; margin: 0; padding: 0; list-style: none; text-align: right; font-size: 14px; }
-#feed li { margin-bottom: 0.2rem; padding: 0.15rem 0.5rem; background: rgba(0, 0, 0, 0.45); color: var(--fg); }
-#scoreboard { position: absolute; top: 15%; left: 50%; transform: translateX(-50%); min-width: 26rem; padding: 0.75rem 1rem;
-  background: rgba(8, 9, 7, 0.85); font-size: 15px; }
+/* Death notices (deathmsg.cpp): top right, names in team colours around the weapon icon. */
+#feed { position: absolute; top: 34px; right: 12px; margin: 0; padding: 0; list-style: none;
+  display: flex; flex-direction: column; align-items: flex-end; gap: 4px; font-size: 13px; }
+#feed li { display: flex; align-items: center; gap: 6px; text-shadow: 0 1px 1px #000; }
+#feed img { mix-blend-mode: plus-lighter; image-rendering: auto; }
+
+/* Scoreboard: translucent black, rows in team colours. */
+#scoreboard { position: absolute; top: 12%; left: 50%; transform: translateX(-50%); width: min(40rem, 90vw); padding: 0.8rem 1rem 1rem;
+  background: rgba(0, 0, 0, 0.7); border: 1px solid rgba(255, 160, 0, 0.35); border-radius: 6px; font-weight: normal; }
 #scoreboard table { width: 100%; border-collapse: collapse; }
-#scoreboard th { text-align: left; color: var(--muted); font-weight: normal; padding-bottom: 0.4rem; }
+#scoreboard th { text-align: left; color: rgb(255 160 0); font-weight: normal; padding-bottom: 0.4rem; border-bottom: 1px solid rgba(255, 160, 0, 0.35); }
 #scoreboard td, #scoreboard th { padding: 0.2rem 0.6rem; }
-#scoreboard td:not(:first-child), #scoreboard th:not(:first-child) { text-align: right; }
-#scoreboard tr.t td:first-child { color: #e8a44a; }
-#scoreboard tr.ct td:first-child { color: #7fb6ff; }
-#scoreboard tr.me { background: rgba(255, 255, 255, 0.08); }
+#scoreboard td:not(:first-child), #scoreboard th:not(:first-child) { text-align: right; width: 4.5rem; }
+#scoreboard tr.team td { padding-top: 0.8rem; font-weight: bold; border-bottom: 1px solid currentColor; }
+#scoreboard tr.me { background: rgba(255, 255, 255, 0.1); }
 
 .invite { display: flex; flex-direction: column; align-items: flex-start; gap: 0.4rem; }
 .invite p { margin: 0; }
 .room-code { color: var(--label); letter-spacing: 0.2em; font-size: 1.2rem; }
-#scoreboard-room { margin: 0 0 0.5rem; color: var(--muted); text-align: center; letter-spacing: 0.1em; }
+#scoreboard-room { margin: 0 0 0.5rem; color: rgb(255 160 0); }
