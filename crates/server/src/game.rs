@@ -8,10 +8,10 @@ use sim::player::{run_cmd, time_of, Actor, PlayerCmd};
 use sim::playeranim::{death_sequence, AnimInput, AnimScratch, PlayerAnim, DEATH_SEQUENCES};
 use sim::pmove::{TICK_DT, TICK_RATE};
 use sim::solids::WithPlayers;
-use crate::rules::{Action, Rules, KILL_REWARD, MAX_MONEY, START_MONEY};
-use sim::protocol::{phase, team, ClientMsg, GameEvent, PlayerSnap, RoundInfo, ScoreEntry, ServerMsg, Snapshot, MAX_NAME, MAX_PLAYERS, SKINS, SNAPSHOT_EVERY, VERSION};
+use crate::rules::{Action, Rules, BUY_TICKS, KILL_REWARD, MAX_MONEY, START_MONEY};
+use sim::protocol::{buy, item_sound, phase, team, ClientMsg, GameEvent, PlayerSnap, RoundInfo, ScoreEntry, ServerMsg, Snapshot, MAX_NAME, MAX_PLAYERS, SKINS, SNAPSHOT_EVERY, VERSION};
 use sim::trace::Collide;
-use sim::weapons::WeaponDef;
+use sim::weapons::{slot, Ammo, WeaponDef};
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
@@ -31,10 +31,14 @@ const LIMIT_TEAMS: usize = 2;
 pub struct Assets {
     pub world: Box<dyn Collide + Send>,
     pub defs: Vec<WeaponDef>,
+    /// Ammo types (`WeaponDef::ammo_index` indexes it): carry limits and prices.
+    pub ammo: Vec<Ammo>,
     /// Indexed by the model number sent to clients (`sim::player::PLAYER_MODELS`).
     pub models: Vec<Mdl>,
     /// Spawn points per team.
     pub spawns: [Vec<Vec3>; 2],
+    /// CS buy zones: (team or `team::AUTO` for both, mins, maxs).
+    pub buyzones: Vec<(u8, Vec3, Vec3)>,
     pub map_hash: u64,
     pub weapons_hash: u64,
 }
@@ -239,9 +243,12 @@ impl Game {
         if let ClientMsg::JoinTeam { team, skin } = m {
             return self.join_team(id, team, skin);
         }
+        if let ClientMsg::Buy { item } = m {
+            return self.buy(id, item).map(|text| ServerMsg::Notice { text });
+        }
         let p = self.players.get_mut(&id)?;
         match m {
-            ClientMsg::Hello { .. } | ClientMsg::Rename { .. } | ClientMsg::JoinTeam { .. } => None,
+            ClientMsg::Hello { .. } | ClientMsg::Rename { .. } | ClientMsg::JoinTeam { .. } | ClientMsg::Buy { .. } => None,
             ClientMsg::Ping { client_time, rtt_ms } => {
                 p.ping_ms = rtt_ms;
                 Some(ServerMsg::Pong { client_time })
@@ -262,6 +269,106 @@ impl Game {
                 None
             }
         }
+    }
+
+    /// `p` touches one of its team's buy zones (its standing box overlaps the zone, CS trigger touch).
+    fn in_buyzone(&self, p: &Player) -> bool {
+        let (o, half) = (p.actor.state.origin, Vec3::new(16.0, 16.0, 36.0));
+        self.a.buyzones.iter().any(|&(t, min, max)| (t == team::AUTO || t == p.team) && (o + half).cmpge(min).all() && (o - half).cmple(max).all())
+    }
+
+    /// CS `CanPlayerBuy`: alive, in the zone (both silent otherwise) and within the buy time.
+    fn can_buy(&self, p: &Player) -> bool {
+        p.actor.alive && p.team != team::SPEC && self.in_buyzone(p) && self.rules.buy_time(self.tick)
+    }
+
+    /// Handle a buy (CS `BuyWeaponByWeaponID`, `BuyItem`, `BuyAmmo`); returns the centre message
+    /// CS shows for a refusal, if any.
+    fn buy(&mut self, id: u8, item: u8) -> Option<String> {
+        const POOR: &str = "You have insufficient funds!";
+        let p = self.players.get(&id)?;
+        if !p.actor.alive || p.team == team::SPEC || !self.in_buyzone(p) {
+            return None;
+        }
+        if !self.rules.buy_time(self.tick) {
+            return Some(format!("{} seconds have passed.\nYou can't buy anything now!", BUY_TICKS / sim::pmove::TICK_RATE));
+        }
+        let a = Rc::clone(&self.a);
+        let p = self.players.get_mut(&id)?;
+        let before = p.money;
+        let (actor, money) = (&mut p.actor, &mut p.money);
+        let mut pay = |cost: u32| -> Result<(), String> {
+            if *money < cost {
+                return Err(POOR.into());
+            }
+            *money -= cost;
+            Ok(())
+        };
+        let sound = match item {
+            buy::VEST | buy::VESTHELM => item_sound::ARMOR,
+            buy::DEFUSER => item_sound::DEFUSER,
+            buy::NVG => item_sound::NVG,
+            buy::PRIMARY_AMMO..=buy::SECONDARY_AMMO_FULL => item_sound::AMMO,
+            _ => item_sound::WEAPON,
+        };
+        let r = match item {
+            buy::VEST if actor.armor >= 100.0 => Err("You already have kevlar!".into()),
+            buy::VEST => pay(650).map(|_| actor.armor = 100.0),
+            buy::VESTHELM if actor.armor >= 100.0 && actor.helmet => Err("You already have kevlar and a helmet!".into()),
+            buy::VESTHELM => pay(if actor.armor >= 100.0 { 350 } else if actor.helmet { 650 } else { 1000 }).map(|_| (actor.armor, actor.helmet) = (100.0, true)),
+            buy::DEFUSER if p.team != team::CT => Err("You cannot buy this item!".into()),
+            buy::DEFUSER | buy::NVG if (if item == buy::NVG { actor.nvg } else { actor.defuser }) => Err("You already have one!".into()),
+            buy::DEFUSER => pay(200).map(|_| actor.defuser = true),
+            buy::NVG => pay(1250).map(|_| actor.nvg = true),
+            buy::PRIMARY_AMMO..=buy::SECONDARY_AMMO_FULL => {
+                let s = if matches!(item, buy::PRIMARY_AMMO | buy::PRIMARY_AMMO_FULL) { slot::PRIMARY } else { slot::PISTOL };
+                let full = matches!(item, buy::PRIMARY_AMMO_FULL | buy::SECONDARY_AMMO_FULL);
+                let l = &mut actor.loadout;
+                // One pack per purchase until the carry limit (silently) or the money runs out;
+                // filling up only complains when not even the first pack is affordable.
+                let mut r = Ok(());
+                if let Some(ai) = l.in_slot(&a.defs, s).and_then(|w| a.defs[w].ammo_index) {
+                    let ammo = &a.ammo[ai];
+                    for n in 0.. {
+                        if l.ammo[ai] >= ammo.max || (n > 0 && !full) {
+                            break;
+                        }
+                        if let Err(e) = pay(ammo.price) {
+                            r = if n == 0 { Err(e) } else { Ok(()) };
+                            break;
+                        }
+                        l.ammo[ai] = (l.ammo[ai] + ammo.pack).min(ammo.max);
+                    }
+                }
+                r
+            }
+            i => match a.defs.get(i as usize) {
+                Some(d) if d.buy.is_some() && !d.buyable_by(p.team) => Err(format!("The \"{}\"\nis not available for your team to buy.", d.id)),
+                Some(d) if d.buy.is_some() => {
+                    let i = i as usize;
+                    if actor.loadout.owns(i) {
+                        Err("You already own that weapon.".into())
+                    } else {
+                        pay(d.buy.as_ref().map_or(0, |b| b.price)).map(|_| {
+                            // The replaced gun leaves with all its ammo (CS DropPlayerItem packs it);
+                            // a bought gun comes with a full magazine and no spare ammo.
+                            if let Some((old, _)) = actor.loadout.give(&a.defs, i) {
+                                if let Some(ai) = a.defs[old].ammo_index {
+                                    actor.loadout.ammo[ai] = 0;
+                                }
+                            }
+                        })
+                    }
+                }
+                _ => Err("You cannot buy this item!".into()),
+            },
+        };
+        // Ammo already full is a silent no-op in CS: only an actual purchase plays the sound.
+        let bought = r.is_ok() && p.money < before;
+        if bought {
+            self.events.push(GameEvent::Item { player: id, sound });
+        }
+        r.err()
     }
 
     /// Pose of player `p` at fractional server tick `t` from its history (lag compensation).
@@ -316,6 +423,7 @@ impl Game {
         }
         let targets = ids.iter().zip(&bones).map(|(&id, b)| Target { id: id as usize, hitboxes: &self.a.models[self.players[&id].model as usize].hitboxes, bones: b });
         let c = self.a.defs[weapon].mode(alt).combat;
+        let armor_ratio = c.armor_ratio;
         let hit = hitscan(&*self.a.world, targets, origin, dir, c.range);
         let mut dmg = hit.target.map(|(_, g)| hit_damage(c, hit.distance, g));
         // CS knife backstab: the victim faces away from the attacker (2D dot of their facing with
@@ -340,6 +448,7 @@ impl Game {
             return; // no friendly fire: teammates block bullets but take no damage
         }
         let ducked = v.actor.state.ducked;
+        let dmg = v.actor.armored(dmg, armor_ratio, g);
         let killed = v.actor.damage(dmg);
         self.events.push(GameEvent::Hit { attacker: shooter, victim, group: g as i8, damage: dmg });
         if killed {
@@ -388,8 +497,8 @@ impl Game {
                 weapon_events.clear();
                 let r = run_cmd(&world, &self.a.defs, &mut p.actor, &cmd, seq, &mut weapon_events);
                 for e in &weapon_events {
-                    if let WeaponEvent::Fire { weapon, origin, dir, alt } = *e {
-                        shots.push((weapon, origin, dir, alt, view_tick));
+                    if let WeaponEvent::Fire { weapon, origin, dir, alt, pellet, .. } = *e {
+                        shots.push((weapon, origin, dir, alt, pellet > 0, view_tick));
                     }
                 }
                 if r.fell_to_death {
@@ -399,11 +508,11 @@ impl Game {
             }
         }
         let team = self.players[&id].team;
-        for (weapon, origin, dir, alt, view_tick) in shots {
-            if let Some(p) = self.players.get_mut(&id) {
+        for (weapon, origin, dir, alt, pellet, view_tick) in shots {
+            if let Some(p) = self.players.get_mut(&id).filter(|_| !pellet) {
                 p.anim.fire();
             }
-            self.events.push(GameEvent::Shot { player: id, weapon: weapon as u8, alt, origin, dir });
+            self.events.push(GameEvent::Shot { player: id, weapon: weapon as u8, alt, pellet, origin, dir });
             self.shoot(id, team, weapon, alt, origin, dir, view_tick);
         }
         if fell {
@@ -421,12 +530,10 @@ impl Game {
         actor.frozen = self.rules.phase == phase::FREEZE;
         let p = self.players.get_mut(&id).expect("present");
         if keep_loadout {
-            actor.loadout = p.actor.loadout.clone();
+            let old = &p.actor;
+            (actor.loadout, actor.armor, actor.helmet, actor.defuser, actor.nvg) = (old.loadout.clone(), old.armor, old.helmet, old.defuser, old.nvg);
         } else {
-            // Keep the player's clock: weapon timers are measured in its command sequence.
-            let mut ev = Vec::new();
-            actor.loadout.current = usize::MAX;
-            actor.loadout.select(&self.a.defs, p.last_cmd.weapon as usize, time_of(p.last_seq), &mut ev);
+            spawn_loadout(&mut actor.loadout, &self.a.defs, team, time_of(p.last_seq));
         }
         p.actor = actor;
         p.model = team * SKINS + p.skin;
@@ -443,22 +550,19 @@ impl Game {
         }
         for action in self.rules.tick(self.tick, players, alive) {
             match action {
-                Action::StartRound { new_match, swap } => {
+                Action::StartRound { new_match } => {
                     self.spawn_cursor = [0, 0];
                     // Who keeps their loadout is decided first; then everyone leaves the map so
                     // nobody's old position blocks a spawn point.
                     let mut placing = Vec::new();
                     for (&id, p) in self.players.iter_mut().filter(|(_, p)| p.team != team::SPEC) {
-                        if swap {
-                            p.team = 1 - p.team;
-                        }
-                        if new_match || swap {
+                        if new_match {
                             p.money = START_MONEY;
                         }
                         if new_match {
                             (p.kills, p.deaths) = (0, 0);
                         }
-                        placing.push((id, p.actor.alive && !new_match && !swap));
+                        placing.push((id, p.actor.alive && !new_match));
                         p.actor.alive = false;
                     }
                     for (id, keep) in placing {
@@ -544,10 +648,10 @@ impl Game {
                 })
                 .collect();
             let events = std::mem::take(&mut self.events);
-            let round = RoundInfo { phase: self.rules.phase, time_left: self.rules.time_left(self.tick), score: self.rules.score, money: 0 };
+            let round = RoundInfo { phase: self.rules.phase, time_left: self.rules.time_left(self.tick), score: self.rules.score, money: 0, can_buy: false };
             for (&id, p) in &self.players {
                 let players = all.iter().filter(|s| s.id != id).cloned().collect();
-                let round = RoundInfo { money: p.money.min(u16::MAX as u32) as u16, ..round };
+                let round = RoundInfo { money: p.money.min(u16::MAX as u32) as u16, can_buy: self.can_buy(p), ..round };
                 out.push((id, ServerMsg::Snapshot(Snapshot { tick: self.tick, ack_seq: p.last_seq, you: Some(p.actor.clone()), round, players, events: events.clone() })));
             }
         }
@@ -559,6 +663,23 @@ impl Game {
         }
         out
     }
+}
+
+/// CS `GiveDefaultItems`: the knife and the team pistol (Glock for T, USP for CT) with two spare
+/// magazines, pistol in hand. `t`: the player's clock (weapon timers run on its command sequence).
+fn spawn_loadout(l: &mut sim::combat::Loadout, defs: &[sim::weapons::WeaponDef], team: u8, t: f64) {
+    let find = |id: &str| defs.iter().position(|d| d.id == id);
+    l.strip();
+    let knife = find("knife");
+    for i in knife.into_iter().chain(find(if team == team::T { "glock18" } else { "usp" })) {
+        l.give(defs, i);
+        if let (Some(a), Some(clip)) = (defs[i].ammo_index, defs[i].combat.clip) {
+            l.ammo[a] = (clip * 2).min(defs[i].ammo_max);
+        }
+    }
+    let best = l.best(defs).unwrap_or(0);
+    l.current = knife.unwrap_or(best);
+    l.select(defs, best, t, &mut Vec::new());
 }
 
 #[cfg(test)]
@@ -586,8 +707,11 @@ pub(crate) mod tests {
         Some(Assets {
             world: Box::new(world),
             defs: WeaponDefs::from_json(JSON).unwrap().weapons,
+            ammo: WeaponDefs::from_json(JSON).unwrap().ammo,
             models,
             spawns: [vec![Vec3::new(0.0, 0.0, 37.0), Vec3::new(0.0, 100.0, 37.0)], vec![Vec3::new(500.0, 0.0, 37.0), Vec3::new(500.0, 100.0, 37.0)]],
+            // Each team's spawns are its buy zone.
+            buyzones: vec![(team::T, Vec3::new(-50.0, -50.0, 0.0), Vec3::new(50.0, 150.0, 100.0)), (team::CT, Vec3::new(450.0, -50.0, 0.0), Vec3::new(550.0, 150.0, 100.0))],
             map_hash: 1,
             weapons_hash: 2,
         })
@@ -597,10 +721,25 @@ pub(crate) mod tests {
         ClientMsg::Hello { version: VERSION, map_hash: 1, weapons_hash: 2, name: name.into(), room: String::new() }
     }
 
-    /// Tick through "Game commencing" and freeze time until the round is live.
+    /// The AK-47's definition index (the tests' gun).
+    fn ak() -> u8 {
+        let defs = sim::weapons::WeaponDefs::from_json(include_str!("../../../data/weapons.json")).unwrap().weapons;
+        defs.iter().position(|d| d.id == "ak47").unwrap() as u8
+    }
+
+    /// Tick through "Game commencing" and freeze time until the round is live; everyone gets an
+    /// AK-47 with full reserve, in hand.
     fn go_live(g: &mut Game) {
         while g.rules.phase != phase::LIVE {
             g.tick();
+        }
+        let defs = g.a.defs.clone();
+        let ak = ak() as usize;
+        for p in g.players.values_mut() {
+            let l = &mut p.actor.loadout;
+            l.give(&defs, ak);
+            l.ammo[defs[ak].ammo_index.unwrap()] = defs[ak].ammo_max;
+            l.current = ak;
         }
     }
 
@@ -708,7 +847,7 @@ pub(crate) mod tests {
     /// T at x=0 looks east (yaw 0) at the CT 500 units away, aiming at the chest (eye level is the neck).
     fn aim_east(id: u8, _seq: u32, shooter: u8, fire: bool) -> PlayerCmd {
         let attack = if id == shooter && fire { buttons::ATTACK } else { 0 };
-        PlayerCmd { yaw: if id == shooter { 0.0 } else { 180.0 }, pitch: if id == shooter { 1.5 } else { 0.0 }, buttons: attack, weapon: 0, ..Default::default() }
+        PlayerCmd { yaw: if id == shooter { 0.0 } else { 180.0 }, pitch: if id == shooter { 1.5 } else { 0.0 }, buttons: attack, weapon: ak(), ..Default::default() }
     }
 
     #[test]
@@ -756,9 +895,9 @@ pub(crate) mod tests {
         let ct = enter(&mut g, "ct");
         go_live(&mut g);
         // The CT strafes sideways for half a second, leaving the T's line of fire.
-        play(&mut g, 64, |id, _| PlayerCmd { yaw: if id == t { 0.0 } else { 180.0 }, weapon: 0, ..Default::default() }, &[t, ct], 0.0);
+        play(&mut g, 64, |id, _| PlayerCmd { yaw: if id == t { 0.0 } else { 180.0 }, weapon: ak(), ..Default::default() }, &[t, ct], 0.0);
         let start = g.tick;
-        let ct_strafe = |id: u8| PlayerCmd { yaw: 180.0, side: if id == ct { -1.0 } else { 0.0 }, weapon: 0, ..Default::default() };
+        let ct_strafe = |id: u8| PlayerCmd { yaw: 180.0, side: if id == ct { -1.0 } else { 0.0 }, weapon: ak(), ..Default::default() };
         play(&mut g, 32, |id, _| ct_strafe(id), &[t, ct], 0.0);
         let moved = g.players[&ct].actor.state.origin.y;
         assert!(moved.abs() > 40.0, "target moved off the line: y = {moved}");
@@ -768,9 +907,9 @@ pub(crate) mod tests {
         // Fire exactly once, then play a second tick so the next snapshot carries the events.
         let shot_at = |fire_seq: u32| move |id: u8, seq: u32| {
             if id == t && seq == fire_seq {
-                PlayerCmd { buttons: buttons::ATTACK, weapon: 0, ..Default::default() }
+                PlayerCmd { buttons: buttons::ATTACK, weapon: ak(), ..Default::default() }
             } else if id == t {
-                PlayerCmd { weapon: 0, ..Default::default() }
+                PlayerCmd { weapon: ak(), ..Default::default() }
             } else {
                 ct_strafe(id)
             }
@@ -809,6 +948,62 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn buying_follows_cs() {
+        let Some(a) = assets() else { return };
+        let mut g = Game::new(Rc::new(a));
+        let (t, ct) = (enter(&mut g, "t"), enter(&mut g, "ct"));
+        while g.rules.phase != phase::FREEZE {
+            g.tick();
+        }
+        let def = |id: &str| g.a.defs.iter().position(|d| d.id == id).unwrap() as u8;
+        let (ak, m4, glock) = (def("ak47"), def("m4a1"), def("glock18"));
+        let notice = |g: &mut Game, id, item| match g.message(id, ClientMsg::Buy { item }) {
+            Some(ServerMsg::Notice { text }) => text,
+            None => String::new(),
+            m => panic!("{m:?}"),
+        };
+        assert_eq!(notice(&mut g, t, ak), "You have insufficient funds!");
+        g.players.get_mut(&t).unwrap().money = 16000;
+        assert_eq!(notice(&mut g, t, ak), "");
+        let p = &g.players[&t];
+        let ak_ammo = g.a.defs[ak as usize].ammo_index.unwrap();
+        assert!(p.actor.loadout.owns(ak as usize) && p.money == 13500);
+        assert_eq!((p.actor.loadout.weapons[ak as usize].clip, p.actor.loadout.ammo[ak_ammo]), (30, 0), "full magazine, no spare ammo");
+        assert_eq!(notice(&mut g, t, ak), "You already own that weapon.");
+        assert!(notice(&mut g, t, m4).contains("not available for your team"));
+        assert_eq!(notice(&mut g, t, glock), "You already own that weapon.");
+        // Ammo: one pack, then fill up (90 max, 30 a pack at $80).
+        assert_eq!(notice(&mut g, t, buy::PRIMARY_AMMO), "");
+        assert_eq!((g.players[&t].actor.loadout.ammo[ak_ammo], g.players[&t].money), (30, 13420));
+        assert_eq!(notice(&mut g, t, buy::PRIMARY_AMMO_FULL), "");
+        assert_eq!((g.players[&t].actor.loadout.ammo[ak_ammo], g.players[&t].money), (90, 13260));
+        assert!(g.events.contains(&GameEvent::Item { player: t, sound: item_sound::WEAPON }) && g.events.contains(&GameEvent::Item { player: t, sound: item_sound::AMMO }));
+        let n = g.events.len();
+        assert_eq!(notice(&mut g, t, buy::PRIMARY_AMMO), "", "full: silently nothing");
+        assert_eq!(g.events.len(), n, "and no sound");
+        // Armor: kevlar, then the helmet alone costs 350.
+        assert_eq!(notice(&mut g, t, buy::VEST), "");
+        assert_eq!(notice(&mut g, t, buy::VEST), "You already have kevlar!");
+        assert_eq!(notice(&mut g, t, buy::VESTHELM), "");
+        assert_eq!(notice(&mut g, t, buy::VESTHELM), "You already have kevlar and a helmet!");
+        let p = &g.players[&t];
+        assert_eq!((p.actor.armor, p.actor.helmet, p.money), (100.0, true, 13260 - 650 - 350));
+        assert_eq!(notice(&mut g, t, buy::DEFUSER), "You cannot buy this item!");
+        assert_eq!(notice(&mut g, ct, buy::DEFUSER), "");
+        assert!(g.players[&ct].actor.defuser && g.players[&ct].money == 600);
+        // Outside the buy zone nothing happens; after the buy time CS says so.
+        g.players.get_mut(&ct).unwrap().actor.state.origin.x = 2000.0;
+        assert_eq!(notice(&mut g, ct, glock), "");
+        assert!(!g.players[&ct].actor.loadout.owns(glock as usize));
+        go_live(&mut g);
+        g.players.get_mut(&t).unwrap().actor.state.origin = Vec3::new(0.0, 0.0, 37.0);
+        while g.rules.buy_time(g.tick) {
+            g.tick();
+        }
+        assert!(notice(&mut g, t, buy::NVG).starts_with("90 seconds have passed."));
+    }
+
+    #[test]
     fn knife_stab_from_behind_does_triple_damage() {
         let Some((front, front_kill)) = stab(180.0) else { return };
         let (back, back_kill) = stab(0.0).unwrap();
@@ -828,8 +1023,8 @@ pub(crate) mod tests {
         go_live(&mut g);
         assert_eq!(g.players[&t2].team, team::T);
         // t2 spawns 100 units north of t1; t1 looks north at it.
-        let cmd = |id: u8, _| PlayerCmd { yaw: 90.0, buttons: if id == t1 { buttons::ATTACK } else { 0 }, weapon: 0, ..Default::default() };
-        play(&mut g, 64, |_, _| PlayerCmd { yaw: 90.0, weapon: 0, ..Default::default() }, &[t1, t2], 0.0);
+        let cmd = |id: u8, _| PlayerCmd { yaw: 90.0, buttons: if id == t1 { buttons::ATTACK } else { 0 }, weapon: ak(), ..Default::default() };
+        play(&mut g, 64, |_, _| PlayerCmd { yaw: 90.0, weapon: ak(), ..Default::default() }, &[t1, t2], 0.0);
         let ev = play(&mut g, 64, cmd, &[t1, t2], 0.0);
         assert!(ev.iter().any(|e| matches!(e, GameEvent::Shot { .. })));
         assert!(!ev.iter().any(|e| matches!(e, GameEvent::Hit { .. })));
@@ -842,7 +1037,7 @@ pub(crate) mod tests {
         let mut g = Game::new(Rc::new(a));
         let id = enter(&mut g, "speedy");
         // 64 commands per tick for one second of server time.
-        let run = PlayerCmd { forward: 1.0, weapon: 0, ..Default::default() };
+        let run = PlayerCmd { forward: 1.0, weapon: ak(), ..Default::default() };
         let mut seq = 1;
         for _ in 0..64 {
             g.message(id, ClientMsg::Input { view_tick: 0.0, first_seq: seq, cmds: vec![run; 64] });

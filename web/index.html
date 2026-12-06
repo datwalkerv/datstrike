@@ -10,6 +10,7 @@
     <canvas id="game" aria-label="datstrike game view"></canvas>
     <div id="perf" aria-live="off" hidden></div>
     <div id="hud" hidden>
+      <div id="scope" aria-hidden="true" hidden><i></i></div>
       <div id="crosshair" class="xh" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
       <div id="fps" aria-hidden="true" hidden></div>
       <div id="hitmarker" aria-hidden="true"></div>
@@ -62,7 +63,7 @@
           <label>Mouse sensitivity <input name="sensitivity" type="number" min="0.1" max="20" step="0.1" /></label>
           <label>Invert mouse <input name="invertY" type="checkbox" /></label>
           <label>Field of view <input name="fov" type="range" min="70" max="110" step="1" /><output></output></label>
-          <label>Volume <input name="volume" type="range" min="0" max="1" step="0.05" /><output></output></label>
+          <label>Volume <input name="vol" type="range" min="0" max="1" step="0.05" /><output></output></label>
           <label>Brightness <input name="brightness" type="range" min="1" max="3" step="0.1" /><output></output></label>
           <label>Renderer
             <select name="renderer"><option value="auto">WebGPU (WebGL2 fallback)</option><option value="webgl2">WebGL2</option></select>
@@ -109,7 +110,7 @@
           <div class="vgui-list" id="team-list"></div>
           <div class="vgui-info">
             <div class="vgui-picture" id="team-picture"></div>
-            <p id="team-desc"></p>
+            <div id="team-desc"></div>
             <p id="team-note" role="alert" hidden></p>
           </div>
         </div>
@@ -126,7 +127,7 @@
           <button id="pause-settings" type="button">Options</button>
           <button id="quit" type="button" class="secondary">Quit to menu</button>
         </div>
-        <p class="hint">WASD move · Mouse look · Click fire · Right click silencer/stab · R reload · 1–4 weapons · M team · Space jump · Ctrl crouch · Shift walk · Tab scores · P PVS · ` perf · Esc menu</p>
+        <p class="hint">WASD move · Mouse look · Click fire · Right click silencer/stab · R reload · 1–5 weapons · Q last weapon · B buy · , . ammo · M team · Space jump · Ctrl crouch · Shift walk · Tab scores · P PVS · ` perf · Esc menu</p>
       </section>
     </div>
     <script type="module" src="/src/main.ts"></script>

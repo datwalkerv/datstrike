@@ -22,6 +22,12 @@ pub struct ViewSequences {
     pub draw: usize,
     pub reload: Option<usize>,
     pub shoot: Vec<usize>,
+    /// Dual Elites' left gun.
+    pub shoot_alt: Vec<usize>,
+    pub shoot_empty: Option<usize>,
+    /// Shotguns: before the first and after the last shell (`reload` is one shell).
+    pub start_reload: Option<usize>,
+    pub after_reload: Option<usize>,
 }
 
 impl ViewSequences {
@@ -32,6 +38,10 @@ impl ViewSequences {
             draw: find(&seqs.draw)?,
             reload: seqs.reload.as_deref().map(find).transpose()?,
             shoot: seqs.shoot.iter().map(|s| find(s)).collect::<Result<_, _>>()?,
+            shoot_alt: seqs.shoot_alt.iter().map(|s| find(s)).collect::<Result<_, _>>()?,
+            shoot_empty: seqs.shoot_empty.as_deref().map(find).transpose()?,
+            start_reload: seqs.start_reload.as_deref().map(find).transpose()?,
+            after_reload: seqs.after_reload.as_deref().map(find).transpose()?,
         })
     }
 }
@@ -60,6 +70,26 @@ impl ViewAnim {
                 seqs.shoot[self.shot_counter % seqs.shoot.len()]
             }
         };
+        self.action = action;
+        self.time = 0.0;
+        self.fired_through = -1;
+    }
+
+    /// A shot: from the left gun (Elites' `shoot_alt`), or the magazine's last (`shoot_empty`).
+    pub fn play_shot(&mut self, seqs: &ViewSequences, left: bool, last: bool) {
+        match (seqs.shoot_empty, left && !seqs.shoot_alt.is_empty()) {
+            (Some(e), _) if last => self.play_seq_as(e, Action::Shoot),
+            (_, true) => {
+                self.shot_counter += 1;
+                self.play_seq_as(seqs.shoot_alt[self.shot_counter % seqs.shoot_alt.len()], Action::Shoot);
+            }
+            _ => self.play(seqs, Action::Shoot),
+        }
+    }
+
+    /// Play `seq` as part of `action` (busy while it runs, then back to idle).
+    pub fn play_seq_as(&mut self, seq: usize, action: Action) {
+        self.seq = seq;
         self.action = action;
         self.time = 0.0;
         self.fired_through = -1;

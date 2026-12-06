@@ -111,11 +111,12 @@ pub fn to_cmd(b: u32, yaw: f32, pitch: f32, weapon: u8) -> PlayerCmd {
 impl LocalPlayer {
     pub fn spawn(world: &dyn Collide, origin: Vec3, defs: &[WeaponDef]) -> LocalPlayer {
         let actor = Actor::spawn(world, origin, defs);
+        let wanted_weapon = actor.loadout.current as u8;
         LocalPlayer {
             prev_feet: feet(&actor.state),
             actor,
             noclip: false,
-            wanted_weapon: 0,
+            wanted_weapon,
             acc: 0.0,
             eye_height: EYE_STAND,
             latched: 0,
@@ -147,7 +148,31 @@ impl LocalPlayer {
     }
 
     pub fn select(&mut self, defs: &[WeaponDef], i: usize) {
-        if i < defs.len() {
+        if i < defs.len() && self.actor.loadout.owns(i) {
+            self.wanted_weapon = i as u8;
+        }
+    }
+
+    /// Key `slot` (1-5): switch by inventory slot, cycling within it (CS fast switch).
+    pub fn select_slot(&mut self, defs: &[WeaponDef], slot: u8) {
+        let mut l = self.actor.loadout.clone();
+        l.current = self.wanted_weapon as usize; // cycle from what we asked for, not what's still deploying
+        if let Some(i) = l.slot_pick(defs, slot) {
+            self.wanted_weapon = i as u8;
+        }
+    }
+
+    /// Q (CS `lastinv`): back to the previous weapon.
+    pub fn select_last(&mut self, defs: &[WeaponDef]) {
+        let last = self.actor.loadout.last;
+        self.select(defs, last);
+    }
+
+    /// Mouse wheel.
+    pub fn select_next(&mut self, defs: &[WeaponDef], dir: i32) {
+        let mut l = self.actor.loadout.clone();
+        l.current = self.wanted_weapon as usize;
+        if let Some(i) = l.cycle(defs, dir) {
             self.wanted_weapon = i as u8;
         }
     }
@@ -173,7 +198,6 @@ impl LocalPlayer {
 
     fn respawn(&mut self, world: &dyn Collide, defs: &[WeaponDef]) {
         self.actor = Actor::spawn(world, self.spawn, defs);
-        self.actor.loadout.current = usize::MAX; // deploy the wanted weapon on the next command
         self.prev_feet = feet(&self.actor.state);
         self.died_at = None;
         self.eye_height = EYE_STAND;
@@ -202,6 +226,13 @@ impl LocalPlayer {
             self.pending.pop_front();
         }
         let before = feet(&self.actor.state);
+        // A weapon just given (bought) better than the one we want comes out, as CS does when the
+        // new item outweighs the active one (`FShouldSwitchWeapon`): a primary over a pistol or knife.
+        let gained = server.loadout.owned & !self.actor.loadout.owned;
+        let want = defs.get(self.wanted_weapon as usize).map_or(u8::MAX, |d| d.slot);
+        if let Some(i) = (0..defs.len()).filter(|&i| gained & (1 << i) != 0).min_by_key(|&i| defs[i].slot).filter(|&i| defs[i].slot < want && self.actor.loadout.owns(self.wanted_weapon as usize)) {
+            self.wanted_weapon = i as u8;
+        }
         self.actor = server;
         let mut sink = Vec::new();
         for (seq, cmd) in &self.pending {
@@ -236,6 +267,11 @@ impl LocalPlayer {
             let seq = self.ticks as u32;
             if !self.online && self.died_at.is_some_and(|d| (self.ticks - d) as f32 * TICK_DT >= RESPAWN_DELAY) {
                 self.respawn(world, defs);
+            }
+            // Wanting a weapon we no longer carry (dropped, or a new round's loadout): follow the
+            // one in hand, so a later pickup doesn't switch to it unasked.
+            if !self.actor.loadout.owns(self.wanted_weapon as usize) {
+                self.wanted_weapon = self.actor.loadout.current as u8;
             }
             let cmd = to_cmd(held, yaw, pitch, self.wanted_weapon);
             self.prev_feet = feet(&self.actor.state);
@@ -403,7 +439,9 @@ mod tests {
     fn fatal_fall_kills_and_respawns_with_full_loadout() {
         let w = floor();
         let mut p = LocalPlayer::spawn(&w, Vec3::new(0.0, 0.0, 40.0), defs());
-        p.actor.loadout.weapons[0].clip = 3;
+        let gun = p.actor.loadout.current;
+        let full = p.actor.loadout.weapons[gun].clip;
+        p.actor.loadout.weapons[gun].clip = 3;
         // Drop from 1000 units: ~1265 u/s at impact, well past fatal.
         p.actor.state.origin.z = 1000.0;
         for _ in 0..120 {
@@ -421,7 +459,7 @@ mod tests {
             p.update(&w, defs(), 1.0 / 60.0, 0, 0.0, 0.0);
         }
         assert!(p.alive() && p.actor.health == MAX_HEALTH);
-        assert_eq!(p.actor.loadout.weapons[0].clip, 30);
+        assert_eq!(p.actor.loadout.weapons[gun].clip, full);
         assert!(p.actor.state.origin.z < 100.0, "back at the spawn point");
     }
 
@@ -438,7 +476,9 @@ mod tests {
         for _ in 0..8 {
             p.update(&w, defs(), 1.0 / 240.0, 0, 0.0, 0.0);
         }
-        assert!(matches!(p.weapon_events[..], [WeaponEvent::Fire { .. }]), "{:?}", p.weapon_events);
+        // One trigger pull: one shot (several pellets if the gun in hand is a shotgun).
+        assert!(!p.weapon_events.is_empty() && p.weapon_events.iter().all(|e| matches!(e, WeaponEvent::Fire { .. })), "{:?}", p.weapon_events);
+        assert_eq!(p.weapon_events.iter().filter(|e| matches!(e, WeaponEvent::Fire { pellet: 0, .. })).count(), 1);
     }
 
     /// A fake server: runs the same commands on its own copy, acknowledging with a delay.
@@ -479,5 +519,29 @@ mod tests {
             p.update(&w, defs(), 1.0 / 60.0, 0, 0.0, 0.0);
         }
         assert!(p.correction.length() < 0.01);
+    }
+
+    #[test]
+    fn a_bought_primary_comes_out_but_a_pistol_does_not() {
+        let w = floor();
+        let d = defs();
+        let id = |n: &str| d.iter().position(|x| x.id == n).unwrap();
+        let mut p = LocalPlayer::spawn(&w, Vec3::new(0.0, 0.0, 40.0), d);
+        p.go_online();
+        let mut server = p.actor.clone();
+        server.loadout.strip();
+        for n in ["knife", "usp"] {
+            server.loadout.give(d, id(n));
+        }
+        server.loadout.current = id("usp");
+        p.reconcile(&w, d, 0, server.clone());
+        p.update(&w, d, 1.0 / 60.0, 0, 0.0, 0.0);
+        assert_eq!(p.wanted_weapon as usize, id("usp"));
+        server.loadout.give(d, id("m4a1"));
+        p.reconcile(&w, d, 0, server.clone());
+        assert_eq!(p.wanted_weapon as usize, id("m4a1"), "a primary outranks the pistol");
+        server.loadout.give(d, id("deagle"));
+        p.reconcile(&w, d, 0, server.clone());
+        assert_eq!(p.wanted_weapon as usize, id("m4a1"), "a pistol doesn't replace the rifle in hand");
     }
 }

@@ -1,4 +1,4 @@
-# DatStrike network protocol (version 6)
+# DatStrike network protocol (version 7)
 
 The code is in `crates/sim/src/protocol.rs`, the server in `crates/server`, and the client in `crates/client/src/net.rs` (the page owns the socket).
 

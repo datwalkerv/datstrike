@@ -8,6 +8,7 @@ import { Hud, TEAM_RGB, type KillEntry } from "./hud";
 import { tgaCanvas } from "./tga";
 import type { ServerEntry } from "../api/servers";
 import weaponsJson from "../../data/weapons.json?raw";
+import buyMenuJson from "../../data/buymenu.json?raw";
 
 const MAP = "de_dust2"; // the pak URLs come from virtual:game-data
 const params = new URLSearchParams(location.search);
@@ -27,10 +28,22 @@ const hud = {
   sprites: $<HTMLCanvasElement>("hud-sprites"),
   dead: $<HTMLDivElement>("dead"),
   center: $<HTMLDivElement>("center"),
+  scope: $<HTMLDivElement>("scope"),
   feed: $<HTMLOListElement>("feed"),
   scoreboard: $<HTMLDivElement>("scoreboard"),
 };
-const weaponIds = (JSON.parse(weaponsJson) as { weapons: { id: string }[] }).weapons.map((w) => w.id);
+type WeaponJson = { id: string; buy?: { price: number; team?: "t" | "ct"; menu: string } };
+const weaponDefs = (JSON.parse(weaponsJson) as { weapons: WeaponJson[] }).weapons;
+const weaponIds = weaponDefs.map((w) => w.id);
+/** The 1.6 buy menu's names and stat tables (scripts/buymenu.py). */
+const BUY = JSON.parse(buyMenuJson) as {
+  title: string;
+  menus: { id: string; label: string; title: string; items: string[] }[];
+  items: Record<string, { label: string; picture: string; stats: [string, string][] }>;
+};
+/** `Engine::buy` codes for what isn't a weapon (`sim::protocol::buy`); weapons use their index. */
+const BUY_CODE: Record<string, number> = { primammo: 202, secammo: 203, vest: 204, vesthelm: 205, defuser: 206, nvg: 207 };
+const AMMO_PACK = { primary: 200, secondary: 201 };
 
 // ---- teams (protocol `team`: 0 T, 1 CT, 2 spectator, 255 auto) ----
 const SPEC = 2;
@@ -251,7 +264,7 @@ function applySettings() {
   styleCrosshair(xhPreview, settings.xhGap, devicePixelRatio);
   if (game) {
     game.engine.set_fov(settings.fov);
-    game.engine.set_volume(settings.volume);
+    game.engine.set_volume(settings.vol);
     game.engine.set_lighting(settings.brightness, 1);
   }
 }
@@ -288,7 +301,7 @@ const ACTION_LABELS: Record<config.Action, string> = {
   JUMP: "Jump", DUCK: "Crouch", WALK: "Walk", RELOAD: "Reload",
 };
 /** Key codes reserved by the game UI. */
-const RESERVED = new Set(["Escape", "Tab", "Backquote", "KeyV", "KeyP", ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `Digit${n}`)]);
+const RESERVED = new Set(["Escape", "Tab", "Backquote", "KeyV", "KeyP", "KeyB", "KeyQ", "KeyM", "Comma", "Period", ...[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `Digit${n}`)]);
 const keyName = (code: string) => code.replace(/^Key|^Digit/, "").replace(/(Left|Right)$/, " $1");
 
 function drawBinds() {
@@ -337,7 +350,7 @@ const closeJoin = () => {
   joinWindow.hidden = true;
   $("menu-join").focus();
 };
-menuSounds(overlay, () => settings.volume);
+menuSounds(overlay, () => settings.vol ** 2); // the same loudness curve as the game
 $("menu-join").onclick = () => {
   joinWindow.hidden = false;
   $("room-code").focus();
@@ -478,10 +491,16 @@ function csCrosshair(weapon: string, clip: number, alt: number, speed: number, o
 /** Update the HUD from `Engine::hud()`: see crates/client/src/web/mod.rs for the layout. */
 /** `round`: `Engine::round_state()` when online, else null (offline practice has no rounds). */
 function drawHud(view: Hud, h: Float32Array | number[], weapon: string, now: number, spectating: boolean, round: Float32Array | null, watching: string) {
-  const [health, alive, clip, reserve, , , , , hit, respawnIn, alt, speed, onGround, ducked] = h;
+  const [health, alive, clip, reserve, , , , , hit, respawnIn, alt, speed, onGround, ducked, zoomFov, sniper, armor, helmet, defuser] = h;
+  // Sniper scope (fov below 90 on a scoped rifle): the overlay replaces viewmodel and crosshair.
+  const scoped = alive > 0 && zoomFov < 90 && sniper > 0;
+  hud.scope.hidden = !scoped;
   const phase = round?.[0] ?? PHASE_WARMUP;
   const timed = phase === PHASE_FREEZE || phase === PHASE_LIVE;
-  view.draw({ health, alive: alive > 0, clip, reserve, weapon, money: round ? round[4] : null, timer: timed ? round![1] : null }, now);
+  view.draw(
+    { health, alive: alive > 0, clip, reserve, weapon, money: round ? round[4] : null, timer: timed ? round![1] : null, armor, helmet: helmet > 0, buyzone: !!round?.[6], defuser: defuser > 0 },
+    now,
+  );
   hud.dead.hidden = alive > 0;
   if (!alive)
     setText(
@@ -494,7 +513,7 @@ function drawHud(view: Hud, h: Float32Array | number[], weapon: string, now: num
             ? `Spectating ${watching} · click for the next teammate`
             : "You died · wait for the next round",
     );
-  hud.crosshair.hidden = !alive;
+  hud.crosshair.hidden = !alive || scoped;
   const dpr = canvas.width / canvas.clientWidth;
   const dt = Math.min(0.1, Math.max(0, (now - xh.last) / 1000));
   xh.last = now;
@@ -585,32 +604,44 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
   const teamNote = $("team-note");
   const spectating = () => !!server && engine.net_team() === SPEC;
   $("team-logo").replaceChildren(vgui("CS_logo", "#ffb400"));
-  type Item = { key: number; label: string; picture?: string; desc?: string; act: () => void } | "gap";
-  const preview = (picture?: string, desc = "") => {
+  /** `stats`: a table under the picture instead of `desc` (buy menu); `dim`: greyed (can't afford). */
+  type Item = { key: number; label: string; picture?: string; desc?: string; stats?: [string, string][]; dim?: boolean; act: () => void } | "gap";
+  const preview = (picture?: string, desc = "", stats?: [string, string][]) => {
     teamPicture.replaceChildren(...(picture ? [vgui(picture)] : []));
     teamPicture.hidden = !picture;
     teamDesc.textContent = desc;
+    if (stats) {
+      const table = document.createElement("table");
+      table.className = "vgui-stats";
+      for (const [k, v] of stats) table.insertRow().append(Object.assign(document.createElement("th"), { textContent: k }), Object.assign(document.createElement("td"), { textContent: `: ${v}` }));
+      teamDesc.replaceChildren(table);
+    }
   };
-  const menu = (title: string, items: Item[]) => {
+  /** `cancelKey`: number the Cancel button (the buy menu's "0 Cancel"). */
+  const menu = (title: string, items: Item[], cancelKey = false) => {
     $("team-title").textContent = title;
+    // The buy menu: mixed case, a wide picture box (weapon pictures are 256×128 or 256×64).
+    $("team-title").closest("section")!.classList.toggle("buy", cancelKey);
     const buttons = items.map((it) => {
       if (it === "gap") return Object.assign(document.createElement("div"), { className: "gap" });
       const b = document.createElement("button");
       b.type = "button";
       b.dataset.key = String(it.key);
       b.textContent = `${it.key} ${it.label}`;
+      b.classList.toggle("dim", !!it.dim);
       b.onclick = it.act;
-      b.onmouseenter = b.onfocus = () => preview(it.picture, it.desc);
+      b.onmouseenter = b.onfocus = () => preview(it.picture, it.desc, it.stats);
       return b;
     });
     if (!spectating()) {
-      const cancel = Object.assign(document.createElement("button"), { type: "button", className: "cancel", textContent: "Cancel" });
+      const cancel = Object.assign(document.createElement("button"), { type: "button", className: "cancel", textContent: cancelKey ? "0 Cancel" : "Cancel" });
+      if (cancelKey) cancel.dataset.key = "0";
       cancel.onclick = start;
       buttons.push(cancel);
     }
     teamList.replaceChildren(...buttons);
     const first = items.find((it) => it !== "gap");
-    preview(first?.picture, first?.desc);
+    preview(first?.picture, first?.desc, first?.stats);
     teamList.querySelector("button")?.focus();
   };
   const randomSkin = () => Math.floor(Math.random() * CLASSES[0].length);
@@ -642,6 +673,39 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
   };
   const resume = () => (spectating() ? openTeamMenu() : start());
 
+  // Buy menu (B, CS 1.6's VGUI): the categories, then the items our team may buy in 1.6 order,
+  // the hovered one's picture and stats on the right. Buying closes it; the server checks
+  // zone, time and money and answers refusals with a centre message.
+  const buyItem = (code: number | undefined) => {
+    if (code !== undefined) engine.buy(code);
+    start();
+  };
+  const buyable = (id: string, team: number) => {
+    const d = weaponDefs.find((w) => w.id === id);
+    if (d) return !!d.buy && (!d.buy.team || d.buy.team === (team ? "ct" : "t"));
+    return id !== "defuser" || team === 1;
+  };
+  const buyCategory = (m: (typeof BUY.menus)[number]) => {
+    const [team, money] = [engine.net_team(), engine.round_state()[4]];
+    menu(
+      m.title,
+      m.items.filter((id) => buyable(id, team)).map((id, i) => {
+        const it = BUY.items[id];
+        // Grenades are listed before they exist as weapons; they buy nothing yet.
+        const code = weaponIds.includes(id) ? weaponIds.indexOf(id) : BUY_CODE[id];
+        const price = Number(it.stats[0][1].replace(/\D/g, ""));
+        return { key: i + 1, label: it.label, picture: it.picture, stats: it.stats, dim: code === undefined || price > money, act: () => buyItem(code) };
+      }),
+      true,
+    );
+  };
+  const openBuyMenu = () => {
+    menu(BUY.title, BUY.menus.map((m, i) => ({ key: i + 1, label: m.label, act: () => (m.items.length ? buyCategory(m) : buyItem(BUY_CODE[m.id])) })), true);
+    show("team");
+    if (input.locked) document.exitPointerLock();
+  };
+  if (import.meta.env.DEV) Object.assign(window, { openBuyMenu }); // menu checks without pointer lock
+
   play.onclick = () => (server ? (engine.resume_audio(), openTeamMenu()) : start());
   $("resume").onclick = resume;
   canvas.onclick = resume;
@@ -654,9 +718,14 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
   addEventListener("keydown", (e) => {
     if (e.code === "KeyP" && input.locked) engine.set_pvs((pvs = !pvs));
     if (e.code === "KeyV" && input.locked) engine.set_noclip(!engine.noclip());
-    const slot = /^Digit([1-9])$/.exec(e.code);
-    if (slot && input.locked) engine.select_weapon(Number(slot[1]) - 1);
+    const slot = /^Digit([0-9])$/.exec(e.code);
+    if (slot && input.locked && Number(slot[1]) >= 1 && Number(slot[1]) <= 5) engine.select_slot(Number(slot[1]));
+    if (e.code === "KeyB" && input.locked && server && engine.round_state()[6]) openBuyMenu();
+    if (e.code === "Comma" && input.locked) engine.buy(AMMO_PACK.primary);
+    if (e.code === "Period" && input.locked) engine.buy(AMMO_PACK.secondary);
+    if (e.code === "KeyQ" && input.locked) engine.select_last();
     if (slot && current === "team") teamList.querySelector<HTMLButtonElement>(`button[data-key="${slot[1]}"]`)?.click();
+    if (e.code === "Escape" && current === "team") teamList.querySelector<HTMLButtonElement>("button.cancel")?.click();
     if (e.code === "KeyM" && input.locked && server) openTeamMenu();
     if (e.code === "Backquote") hud.fps.style.visibility = (perfEl.hidden = !perfEl.hidden) ? "" : "hidden";
     if (e.code === "Tab" && input.locked) {
@@ -665,6 +734,10 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
       hud.scoreboard.hidden = false;
     }
   });
+  // Mouse wheel: next/previous weapon (CS invnext/invprev).
+  canvas.addEventListener("wheel", (e) => {
+    if (input.locked && e.deltaY) engine.select_next(e.deltaY > 0 ? 1 : -1);
+  }, { passive: true });
   addEventListener("keyup", (e) => {
     if (e.code === "Tab") hud.scoreboard.hidden = true;
   });

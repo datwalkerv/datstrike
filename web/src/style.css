@@ -165,3 +165,22 @@ progress { width: 20rem; height: 12px; accent-color: var(--label); }
 body:has(#overlay[data-screen="team"]) #dead { display: none; }
 #team-desc, #team-note { margin: 0; max-width: 24rem; font-weight: normal; text-transform: none; line-height: 1.25; }
 #team-note { color: #ff7050; font-weight: bold; }
+#overlay .vgui-list button.dim { color: rgba(255, 180, 0, 0.4); }
+/* Buy menu (CS 1.6, 1024×768: 235 px buttons, a 480×203 picture box, the stats right under it). */
+.vgui.buy { text-transform: none; }
+.vgui.buy .vgui-body { grid-template-columns: 15rem 1fr; padding-top: 4.5rem; }
+.vgui.buy .vgui-list { gap: 1.1rem; }
+#overlay .vgui.buy .vgui-list button { padding: 0.45rem 0.4rem; }
+.vgui.buy .vgui-info { gap: 0.6rem; }
+.vgui.buy .vgui-picture { width: min(100%, 30rem); aspect-ratio: 480 / 203; box-sizing: border-box; padding: 0.4rem; }
+.vgui.buy .vgui-picture canvas { object-fit: contain; }
+.vgui.buy #team-desc { max-width: 30rem; }
+#overlay .vgui-stats { border-collapse: collapse; min-width: 0; width: 100%; background: none; font-size: 13px; font-weight: bold; }
+#overlay .vgui-stats th, #overlay .vgui-stats td { text-align: left; vertical-align: top; font-weight: inherit; padding: 0.1rem 0; color: var(--amber); }
+#overlay .vgui-stats th { width: 48%; }
+
+/* Sniper scope (CS sniper_scope / scope_arc): a black frame with a circular sight and thin cross. */
+#scope { position: absolute; inset: 0; pointer-events: none;
+  background: radial-gradient(circle at center, transparent 0, transparent calc(min(50vw, 50vh) - 2px), #000 min(50vw, 50vh)); }
+#scope i { position: absolute; inset: 0;
+  background: linear-gradient(#000, #000) center / 100% 1px no-repeat, linear-gradient(#000, #000) center / 1px 100% no-repeat; }

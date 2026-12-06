@@ -4,6 +4,8 @@
 // follow the HL SDK's health.cpp, ammo.cpp and deathmsg.cpp.
 import hud1Url from "@ui/sprites/640hud1.spr";
 import hud7Url from "@ui/sprites/640hud7.spr";
+import hud2Url from "@ui/sprites/640hud2.spr";
+import hud16Url from "@ui/sprites/640hud16.spr";
 
 type Rect = readonly [x: number, y: number, w: number, h: number];
 type Rgb = readonly [number, number, number];
@@ -16,8 +18,31 @@ const DOLLAR: Rect = [192, 25, 18, 25];
 const PLUS: Rect = [223, 25, 17, 23];
 const MINUS: Rect = [210, 25, 13, 23];
 const STOPWATCH: Rect = [144, 72, 24, 24];
-const AMMO_ICON: Record<string, Rect> = { ak47: [72, 72, 24, 24], m4a1: [0, 96, 24, 24], glock18: [48, 72, 24, 24] };
-const KILL_ICON: Record<string, Rect> = { knife: [192, 0, 48, 16], ak47: [192, 80, 48, 16], glock18: [192, 16, 32, 16], m4a1: [192, 96, 48, 16] };
+const SUIT_EMPTY: Rect = [24, 25, 24, 24];
+const SUIT_FULL: Rect = [0, 25, 24, 24];
+const SUITHELMET_EMPTY: Rect = [24, 124, 24, 24];
+const SUITHELMET_FULL: Rect = [0, 124, 24, 24];
+const BUYZONE: Rect = [96, 148, 32, 32];
+const DEFUSER: Rect = [32, 148, 32, 32];
+/** Ammo icons from each weapon_*.txt `ammo` line (640hud7). */
+const AMMO_ICON: Record<string, Rect> = {
+  ak47: [72, 72, 24, 24], aug: [0, 96, 24, 24], awp: [24, 96, 24, 24], deagle: [24, 72, 24, 24], elite: [48, 72, 24, 24],
+  famas: [0, 96, 24, 24], fiveseven: [120, 96, 24, 24], g3sg1: [72, 72, 24, 24], galil: [0, 96, 24, 24], glock18: [48, 72, 24, 24],
+  m249: [0, 96, 24, 24], m3: [0, 72, 24, 24], m4a1: [0, 96, 24, 24], mac10: [96, 72, 24, 24], mp5navy: [48, 72, 24, 24],
+  p228: [120, 72, 24, 24], p90: [120, 96, 24, 24], scout: [72, 72, 24, 24], sg550: [0, 96, 24, 24], sg552: [0, 96, 24, 24],
+  tmp: [48, 72, 24, 24], ump45: [96, 72, 24, 24], usp: [96, 72, 24, 24], xm1014: [0, 72, 24, 24],
+  flashbang: [48, 96, 24, 24], hegrenade: [72, 96, 24, 24], smokegrenade: [144, 96, 24, 24],
+};
+/** Kill feed icons: hud.txt `d_<weapon>` (640 layout), by sheet (1, 2 or 16 = 640hudN.spr). */
+const KILL_ICON: Record<string, readonly [sheet: 1 | 2 | 16, ...Rect]> = {
+  knife: [1, 192, 0, 48, 16], ak47: [1, 192, 80, 48, 16], awp: [1, 192, 128, 48, 16], deagle: [1, 224, 16, 32, 16],
+  famas: [2, 192, 144, 48, 16], fiveseven: [16, 192, 0, 32, 16], flashbang: [1, 192, 192, 48, 16], g3sg1: [1, 192, 144, 48, 16],
+  galil: [2, 192, 160, 48, 16], glock18: [1, 192, 16, 32, 16], hegrenade: [1, 224, 192, 32, 16], m249: [1, 192, 160, 48, 16],
+  m3: [1, 192, 48, 48, 16], m4a1: [1, 192, 96, 48, 16], mp5navy: [1, 192, 64, 32, 16], p228: [1, 224, 32, 32, 16],
+  p90: [1, 192, 176, 48, 16], scout: [1, 192, 208, 48, 16], sg550: [16, 192, 48, 48, 16], sg552: [1, 192, 112, 48, 16],
+  ump45: [16, 192, 80, 48, 16], usp: [1, 192, 32, 32, 16], tmp: [1, 224, 64, 32, 16], xm1014: [1, 192, 224, 48, 16],
+  aug: [1, 148, 240, 44, 16], mac10: [1, 109, 240, 34, 16], elite: [1, 52, 240, 57, 16],
+};
 const HEADSHOT: Rect = [0, 240, 36, 16];
 const SKULL: Rect = [72, 25, 12, 12];
 
@@ -82,6 +107,11 @@ export interface HudState {
   money: number | null;
   /** Round clock in seconds; null hides it (warmup, bomb planted, round over). */
   timer: number | null;
+  armor: number;
+  helmet: boolean;
+  /** Status icons: in a buy zone with buy time left; carrying a defuse kit. */
+  buyzone: boolean;
+  defuser: boolean;
 }
 
 export interface KillEntry {
@@ -94,8 +124,9 @@ export interface KillEntry {
 export class Hud {
   private ctx: CanvasRenderingContext2D;
   private healthFade = 0;
+  private armorFade = 0;
   private ammoFade = 0;
-  private last = { health: -1, clip: -2, reserve: -1, weapon: "" };
+  private last = { health: -1, armor: -1, clip: -2, reserve: -1, weapon: "" };
   private lastMoney: number | null = null;
   /** The last money change and its remaining display time (cl_dll money.cpp shows it for ~2 s). */
   private moneyDelta = 0;
@@ -112,16 +143,16 @@ export class Hud {
   }
 
   static async load(canvas: HTMLCanvasElement, feed: HTMLElement): Promise<Hud> {
-    const [hud1, hud7] = await Promise.all(
-      [hud1Url, hud7Url].map(async (u) => {
+    const [hud1, hud7, hud2, hud16] = await Promise.all(
+      [hud1Url, hud7Url, hud2Url, hud16Url].map(async (u) => {
         const r = await fetch(u);
         if (!r.ok) throw new Error(`${u}: HTTP ${r.status}`);
         return r.arrayBuffer();
       }),
     );
-    const icons = toCanvas(decodeSpr(hud1, KILL_ICON_RGB));
-    const killIcons: Record<string, string> = { headshot: crop(icons, HEADSHOT), skull: crop(toCanvas(decodeSpr(hud7, KILL_ICON_RGB)), SKULL) };
-    for (const [id, r] of Object.entries(KILL_ICON)) killIcons[id] = crop(icons, r);
+    const icons = { 1: toCanvas(decodeSpr(hud1, KILL_ICON_RGB)), 2: toCanvas(decodeSpr(hud2, KILL_ICON_RGB)), 16: toCanvas(decodeSpr(hud16, KILL_ICON_RGB)) };
+    const killIcons: Record<string, string> = { headshot: crop(icons[1], HEADSHOT), skull: crop(toCanvas(decodeSpr(hud7, KILL_ICON_RGB)), SKULL) };
+    for (const [id, [n, ...r]] of Object.entries(KILL_ICON)) killIcons[id] = crop(icons[n], r as unknown as Rect);
     const sheet = (rgb: Rgb) => toCanvas(decodeSpr(hud7, rgb));
     return new Hud(canvas, feed, { yellow: sheet(YELLOWISH), red: sheet(REDISH), green: sheet(GREENISH) }, killIcons);
   }
@@ -166,6 +197,28 @@ export class Hud {
     this.sprite(healthSheet, CROSS, CROSS[2] / 2, y);
     this.number(healthSheet, CROSS[2] + DIGIT_W / 2, y, health);
 
+    // Armor (battery.cpp, at a fifth of the width): the empty suit with the full one filled from
+    // the bottom by the armor left, then the number; brightens on change like health.
+    const armor = Math.max(0, Math.floor(s.armor));
+    if (armor !== this.last.armor) this.armorFade = 100;
+    this.armorFade = Math.max(0, this.armorFade - dt * 20);
+    ctx.globalAlpha = (MIN_ALPHA + (this.armorFade / 100) * 128) / 255;
+    const [empty, full] = s.helmet ? [SUITHELMET_EMPTY, SUITHELMET_FULL] : [SUIT_EMPTY, SUIT_FULL];
+    const ax = W / 5;
+    this.sprite(this.sheets.yellow, empty, ax, y);
+    const cut = Math.round(full[3] * (1 - Math.min(100, armor) / 100));
+    if (cut < full[3]) this.sprite(this.sheets.yellow, [full[0], full[1] + cut, full[2], full[3] - cut], ax, y + cut);
+    this.number(this.sheets.yellow, ax + full[2] + DIGIT_W / 2, y, armor);
+
+    // Status icons (status_icons.cpp): left edge, from mid-height down.
+    let iy = H / 2;
+    ctx.globalAlpha = 1;
+    for (const [on, icon] of [[s.buyzone, BUYZONE], [s.defuser, DEFUSER]] as const) {
+      if (!on) continue;
+      this.sprite(this.sheets.green, icon, 5, iy);
+      iy += icon[3] + 4;
+    }
+
     // Ammo (ammo.cpp): clip | reserve and the ammo icon; nothing for the knife.
     if (s.clip !== this.last.clip || s.reserve !== this.last.reserve || s.weapon !== this.last.weapon) this.ammoFade = 200;
     this.ammoFade = Math.max(0, this.ammoFade - dt * 20);
@@ -184,7 +237,7 @@ export class Hud {
       this.sprite(this.sheets.yellow, icon, x, y - icon[3] / 8);
     }
     ctx.globalAlpha = 1;
-    this.last = { health, clip: s.clip, reserve: s.reserve, weapon: s.weapon };
+    this.last = { health, armor, clip: s.clip, reserve: s.reserve, weapon: s.weapon };
   }
 
   /** Round timer (CS 1.6, bottom centre): stopwatch, minutes, a colon, two-digit seconds. */

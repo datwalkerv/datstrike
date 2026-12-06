@@ -239,7 +239,7 @@ impl Engine {
         self.cam.fov_x = degrees.clamp(70.0, 110.0);
     }
 
-    /// Master volume, 0..1.
+    /// Master volume slider, 0..1 (gain is its square).
     pub fn set_volume(&self, volume: f32) {
         if let Some(a) = &self.audio {
             a.set_volume(volume);
@@ -249,7 +249,9 @@ impl Engine {
     /// Advance and render one frame. `look_*` are degrees already scaled by sensitivity.
     pub fn frame(&mut self, dt: f32, buttons: u32, look_yaw: f32, look_pitch: f32) {
         // Look is applied every rendered frame (lowest latency); movement runs on fixed ticks.
-        self.cam.add_look(look_yaw, look_pitch);
+        // Scoped, mouse speed follows the zoom (CS: fov / 90 * zoom_sensitivity_ratio 1.2).
+        let zoom = self.zoom_fov().map_or(1.0, |f| (f / 90.0 * 1.2).min(1.0));
+        self.cam.add_look(look_yaw * zoom, look_pitch * zoom);
         let was_alive = self.player.alive();
         let mut t = now_seconds();
         let mut lap = |phases: &mut [f64; PHASES], i: usize| {
@@ -281,7 +283,11 @@ impl Engine {
         self.hit_marker = (self.hit_marker - dt).max(0.0);
         // Recoil punch moves the rendered view (and, in the simulation, the shots).
         let punch = self.player.actor.loadout.punch;
-        let view = Camera { pitch: self.cam.pitch + punch.x, yaw: self.cam.yaw + punch.y, ..self.cam };
+        let mut view = Camera { pitch: self.cam.pitch + punch.x, yaw: self.cam.yaw + punch.y, ..self.cam };
+        if let Some(z) = self.zoom_fov() {
+            // CS FOVs are for 90 degrees unzoomed: keep the same magnification at the user's FOV.
+            view.fov_x = 2.0 * ((z * 0.5).to_radians().tan() * (self.cam.fov_x * 0.5).to_radians().tan()).atan().to_degrees();
+        }
         if let Some(a) = &self.audio {
             a.set_listener(view.origin, view.forward());
         }
@@ -300,7 +306,9 @@ impl Engine {
         self.gpu.queue.write_buffer(&self.gpu.globals, 0, bytemuck::bytes_of(&globals));
         self.world.prepare(&self.gpu, &self.vis);
         self.models.begin_frame();
-        self.scene.queue(&mut self.models, &self.bsp, &view, aspect, self.brightness, self.player.alive());
+        // Through a sniper scope there is no viewmodel (CS draws the scope overlay instead).
+        let scoped = self.zoom_fov().is_some() && self.defs[self.player.actor.loadout.current].zoom_fovs().len() > 1;
+        self.scene.queue(&mut self.models, &self.bsp, &view, aspect, self.brightness, self.player.alive() && !scoped);
         self.models.upload(&self.gpu);
         self.effects.advance(dt);
         let up = view.right().cross(view.forward());
@@ -368,6 +376,27 @@ impl Engine {
         self.player.select(&self.defs, index);
     }
 
+    /// The current weapon's zoom FOV (CS degrees), if zoomed and alive.
+    fn zoom_fov(&self) -> Option<f32> {
+        let f = self.player.actor.loadout.fov(&self.defs);
+        (self.player.alive() && f < 90.0).then_some(f)
+    }
+
+    /// Number key `slot` (1 primary, 2 pistol, 3 knife, 4 grenades, 5 C4).
+    pub fn select_slot(&mut self, slot: u8) {
+        self.player.select_slot(&self.defs, slot);
+    }
+
+    /// Q: the previous weapon.
+    pub fn select_last(&mut self) {
+        self.player.select_last(&self.defs);
+    }
+
+    /// Mouse wheel: 1 next, -1 previous.
+    pub fn select_next(&mut self, dir: i32) {
+        self.player.select_next(&self.defs, dir);
+    }
+
     /// Damage the local player (dev console, offline only; online the server owns health).
     pub fn hurt(&mut self, amount: f32) {
         if self.net.is_none() {
@@ -393,6 +422,15 @@ impl Engine {
     pub fn net_join_team(&mut self, team: u8, skin: u8) {
         if let Some(net) = &mut self.net {
             net.join_team(team, skin);
+        }
+    }
+
+    /// Buy a weapon (its index in weapons.json) or an item: 200/201 one pack of primary/pistol
+    /// ammo, 202/203 fill it, 204 Kevlar, 205 Kevlar+Helmet, 206 defuse kit, 207 night vision
+    /// (`sim::protocol::buy`). Refusals arrive as centre messages.
+    pub fn buy(&mut self, item: u8) {
+        if let Some(net) = &mut self.net {
+            net.buy(item);
         }
     }
 
@@ -461,11 +499,12 @@ impl Engine {
         serde_json::Value::Array(list).to_string()
     }
 
-    /// [phase, seconds left, T score, CT score, money, spectating] (`sim::protocol::phase`;
-    /// all 0 offline). `spectating` is 1 while watching a teammate (`spectating_name`).
+    /// [phase, seconds left, T score, CT score, money, spectating, can buy] (`sim::protocol::phase`;
+    /// all 0 offline). `spectating` is 1 while watching a teammate (`spectating_name`); `can buy`
+    /// is 1 while alive in our buy zone within the buy time.
     pub fn round_state(&self) -> Vec<f32> {
-        let Some(r) = self.net.as_ref().map(|n| n.round) else { return vec![0.0; 6] };
-        vec![r.phase as f32, r.time_left, r.score[0] as f32, r.score[1] as f32, r.money as f32, self.spectating.is_some() as u32 as f32]
+        let Some(r) = self.net.as_ref().map(|n| n.round) else { return vec![0.0; 7] };
+        vec![r.phase as f32, r.time_left, r.score[0] as f32, r.score[1] as f32, r.money as f32, self.spectating.is_some() as u32 as f32, r.can_buy as u32 as f32]
     }
 
     /// The name of the teammate being spectated (empty if none).
@@ -488,7 +527,8 @@ impl Engine {
     }
 
     /// [health, alive, clip (-1: no ammo), reserve, reloading, crosshair gap (canvas px), kills, headshots,
-    ///  hit marker 0..1, seconds to respawn, alt mode, horizontal speed, on ground, ducked]
+    ///  hit marker 0..1, seconds to respawn, alt mode, horizontal speed, on ground, ducked,
+    ///  zoom FOV (90: unzoomed), the weapon has a sniper scope, armor, helmet, defuse kit]
     pub fn hud(&self) -> Vec<f32> {
         let p = &self.player;
         let l = &p.actor.loadout;
@@ -502,7 +542,7 @@ impl Engine {
             p.actor.health.ceil(),
             p.alive() as u32 as f32,
             if has_ammo { w.clip as f32 } else { -1.0 },
-            w.reserve as f32,
+            l.reserve(&self.defs, i) as f32,
             w.reloading() as u32 as f32,
             spread * px_per_tan,
             self.kills as f32,
@@ -513,7 +553,17 @@ impl Engine {
             p.state().velocity.truncate().length(),
             p.state().on_ground as u32 as f32,
             p.state().ducked as u32 as f32,
+            self.zoom_fov().unwrap_or(90.0),
+            (self.defs[i].zoom_fovs().len() > 1) as u32 as f32,
+            p.actor.armor.floor(),
+            p.actor.helmet as u32 as f32,
+            p.actor.defuser as u32 as f32,
         ]
+    }
+
+    /// The weapons we carry: bit i is weapons.json entry i.
+    pub fn owned(&self) -> u32 {
+        self.player.actor.loadout.owned
     }
 
     /// Place the four player models near the player as target dummies.
@@ -594,14 +644,17 @@ impl Engine {
         }
         net.interpolate(&mut self.remote_snaps);
         self.scene.sync_remotes(&self.remote_snaps);
+        self.center.extend(net.take_notices());
         let me = net.id();
         let mut shots = Vec::new();
         for e in net.take_events() {
             let n = self.step_rng % 3 + 1;
             self.step_rng = self.step_rng.wrapping_add(1);
             match e {
-                GameEvent::Shot { player, weapon, alt, origin, dir } if Some(player) != me => {
-                    self.scene.remote_fire(player, weapon as usize, alt, &mut self.audio);
+                GameEvent::Shot { player, weapon, alt, pellet, origin, dir } if Some(player) != me => {
+                    if !pellet {
+                        self.scene.remote_fire(player, weapon as usize, alt, &mut self.audio);
+                    }
                     shots.push((player, weapon as usize, alt, origin, dir));
                 }
                 GameEvent::Shot { .. } => {}
@@ -648,6 +701,12 @@ impl Engine {
                         a.play(r, None, 1.0);
                     }
                 }
+                GameEvent::Item { player, sound } => {
+                    let at = if Some(player) == me { None } else { self.scene.remote_origin(player) };
+                    if let (Some(a), true) = (&mut self.audio, Some(player) == me || at.is_some()) {
+                        a.play(sim::protocol::ITEM_SOUNDS[sound as usize], at, 1.0);
+                    }
+                }
                 GameEvent::MatchEnd { winner } => self.center.push(
                     match winner {
                         team::T => "Terrorists win the match!",
@@ -670,7 +729,12 @@ impl Engine {
         let mut events = std::mem::take(&mut self.player.weapon_events);
         for e in &events {
             self.scene.weapon_event(e, &mut self.audio);
-            let WeaponEvent::Fire { weapon, origin, dir, alt } = *e else { continue };
+            if let WeaponEvent::Burst { weapon, on } = *e {
+                // cstrike_english.txt #Switch_To_BurstFire / #Switch_To_FullAuto / #Switch_To_SemiAuto
+                let auto = self.defs[weapon].combat.automatic;
+                self.center.push(if on { "Switched to Burst-Fire mode" } else if auto { "Switched to automatic" } else { "Switched to semi-automatic" }.into());
+            }
+            let WeaponEvent::Fire { weapon, origin, dir, alt, .. } = *e else { continue };
             let muzzle = self.scene.view_muzzle();
             self.shot_effects(weapon, alt, origin, dir, muzzle, true, None);
             if self.net.is_some() {

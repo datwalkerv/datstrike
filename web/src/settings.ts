@@ -10,7 +10,9 @@ export interface Settings {
   sensitivity: number;
   invertY: boolean;
   fov: number;
-  volume: number;
+  /** 0–1 slider; loudness follows its square (`Engine::set_volume`). Renamed from `volume`, so
+   * a saved value from when the default was full loudness falls back to the new default. */
+  vol: number;
   brightness: number;
   renderer: "auto" | "webgl2";
   showFps: boolean;
@@ -37,7 +39,7 @@ export const defaults = (): Settings => ({
   sensitivity: 3,
   invertY: false,
   fov: 90,
-  volume: 0.8,
+  vol: 0.5,
   // GoldSrc-style overbright (the engine's default).
   brightness: 2,
   renderer: "auto",
@@ -70,7 +72,7 @@ export function load(): Settings {
     sensitivity: clamp(s.sensitivity, 0.1, 20, d.sensitivity),
     invertY: bool(s.invertY, d.invertY),
     fov: clamp(s.fov, 70, 110, d.fov),
-    volume: clamp(s.volume, 0, 1, d.volume),
+    vol: clamp(s.vol, 0, 1, d.vol),
     brightness: clamp(s.brightness, 1, 3, d.brightness),
     renderer: s.renderer === "webgl2" ? "webgl2" : "auto",
     showFps: bool(s.showFps, d.showFps),

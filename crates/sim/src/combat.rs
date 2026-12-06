@@ -3,7 +3,8 @@
 //! server (authority) and the client (prediction) compute the same shots.
 
 use crate::trace::{Collide, Hull};
-use crate::weapons::{Accuracy, Combat, Kick, Recoil, Secondary, WeaponDef};
+pub use crate::weapons::Stance;
+use crate::weapons::{slot, tier, Accuracy, Combat, Kick, Recoil, Secondary, WeaponDef};
 use formats::mdl::Hitbox;
 use glam::{Mat4, Vec2, Vec3};
 
@@ -19,7 +20,7 @@ pub mod group {
     pub const SHIELD: i32 = 8;
 }
 
-/// CS 1.6 damage multipliers per hitgroup (armor is out of scope).
+/// CS 1.6 damage multipliers per hitgroup (armor is applied after, `Actor::armored`).
 pub fn group_multiplier(g: i32) -> f32 {
     match g {
         group::HEAD => 4.0,
@@ -30,7 +31,13 @@ pub fn group_multiplier(g: i32) -> f32 {
 }
 
 pub fn hit_damage(c: &Combat, distance: f32, group: i32) -> f32 {
-    c.damage * c.range_modifier.powf(distance / 500.0) * group_multiplier(group)
+    let base = if c.linear_falloff {
+        // CS buckshot: int((1 - fraction) * damage), fraction of the trace length.
+        (c.damage * (1.0 - distance / c.range).max(0.0)).floor()
+    } else {
+        c.damage * c.range_modifier.powf(distance / 500.0)
+    };
+    base * group_multiplier(group)
 }
 
 /// GoldSrc fall damage (safe up to 580 u/s, fatal from ~935 u/s), with CS's 1.25 factor.
@@ -64,26 +71,49 @@ pub fn angle_vectors(pitch: f32, yaw: f32) -> (Vec3, Vec3, Vec3) {
     (fwd, right, right.cross(fwd))
 }
 
+/// Shotgun reload stages (CS `m_fInSpecialReload`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShellStage {
+    #[default]
+    None,
+    /// The gun moves to the side (`start_reload`).
+    Start,
+    /// One shell going in.
+    Insert,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WeaponState {
     pub clip: u32,
-    pub reserve: u32,
     /// Shots in the current spray (drives spray accuracy and kick).
     pub shots: u32,
+    /// When the magazine reload (or the current shotgun stage) ends.
     pub(crate) reload_done: Option<f64>,
+    pub(crate) shell: ShellStage,
     pub(crate) decrease_at: f64,
     pub(crate) spraying: bool,
-    /// Pistol accuracy model state (spray accuracy is derived from `shots`).
+    /// Pistol and auto-sniper accuracy state (spray accuracy is derived from `shots`).
     pub(crate) accuracy: f32,
     pub(crate) last_fire: f64,
     pub(crate) kick_right: bool,
-    /// Secondary mode is on (a silencer is attached).
+    /// Secondary mode is on (silencer attached, burst fire).
     pub alt: bool,
+    /// Zoom level: 0 unzoomed, else the `fov` entry `zoom - 1`.
+    pub zoom: u8,
+    /// AWP/Scout: the zoom level to return to once the bolt is back.
+    pub(crate) resume_zoom: u8,
+    /// Dual Elites: the next shot comes from the `shoot_alt` (left) gun.
+    pub(crate) left: bool,
+    /// Burst shots still to come, when the next is due, and their spread.
+    pub(crate) burst_left: u8,
+    pub(crate) burst_at: f64,
+    pub(crate) burst_spread: f32,
 }
 
 impl WeaponState {
+    /// A freshly picked-up weapon: a full magazine.
     pub fn new(c: &Combat) -> WeaponState {
-        let mut w = WeaponState { clip: c.clip.unwrap_or(0), reserve: c.reserve, ..Default::default() };
+        let mut w = WeaponState { clip: c.clip.unwrap_or(0), ..Default::default() };
         w.reset_accuracy(c);
         w
     }
@@ -91,26 +121,26 @@ impl WeaponState {
     fn reset_accuracy(&mut self, c: &Combat) {
         self.shots = 0;
         self.last_fire = 0.0;
-        self.accuracy = if let Accuracy::Pistol { max, .. } = c.accuracy { max } else { 1.0 };
+        self.accuracy = match c.accuracy {
+            Accuracy::Pistol { max, .. } | Accuracy::Sniper { max, .. } => max,
+            _ => 1.0,
+        };
     }
 
     pub fn reloading(&self) -> bool {
         self.reload_done.is_some()
     }
-}
 
-/// What the movement state contributes to spread and kick.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Stance {
-    pub on_ground: bool,
-    pub ducked: bool,
-    pub speed: f32,
+    fn stop_reload(&mut self) {
+        self.reload_done = None;
+        self.shell = ShellStage::None;
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WeaponInput {
     pub attack: bool,
-    /// Right click: the weapon's secondary (silencer toggle or alternate attack).
+    /// Right click: the weapon's secondary (silencer, burst, zoom or alternate attack).
     pub attack2: bool,
     pub reload: bool,
     pub stance: Stance,
@@ -123,87 +153,233 @@ pub struct WeaponInput {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WeaponEvent {
-    /// `alt`: fired in the secondary mode (silenced, or the alternate attack); see `WeaponDef::mode`.
-    Fire { weapon: usize, origin: Vec3, dir: Vec3, alt: bool },
+    /// One bullet. `alt`: fired in the secondary mode (silenced, burst, or the alternate attack);
+    /// see `WeaponDef::mode`. `pellet`: shotgun pellets after the first are 1.. (no sound or
+    /// animation of their own). `left`: Dual Elites' left gun. `last`: it emptied the magazine.
+    Fire { weapon: usize, origin: Vec3, dir: Vec3, alt: bool, pellet: u8, left: bool, last: bool },
     /// The silencer was attached (`on`) or detached.
     Silencer { weapon: usize, on: bool },
+    /// Burst fire switched on or off.
+    Burst { weapon: usize, on: bool },
+    /// The zoom level changed (0: unzoomed).
+    Zoom { weapon: usize, level: u8 },
     Empty { weapon: usize },
+    /// A magazine reload, or the start of a shotgun reload.
     Reload { weapon: usize },
+    /// A shotgun shell goes in.
+    Insert { weapon: usize },
+    /// The shotgun reload is over (the pump).
+    ReloadEnd { weapon: usize },
     Deploy { weapon: usize },
 }
 
+/// The weapons a player carries. `weapons` has one state per definition; only those in `owned`
+/// are carried. Reserve ammo is per ammo type, shared between weapons (CS `m_rgAmmo`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Loadout {
     pub weapons: Vec<WeaponState>,
+    /// Bit `i`: definition `i` is carried.
+    pub owned: u32,
+    /// Reserve ammo per ammo type (`WeaponDefs::ammo`).
+    pub ammo: Vec<u32>,
     pub current: usize,
+    /// The previously held weapon (CS `lastinv`).
+    pub last: usize,
     /// View punch in degrees (x pitch, y yaw); added to the view and to the firing direction.
     pub punch: Vec2,
     pub(crate) next_attack: f64,
+    pub(crate) next_attack2: f64,
     pub(crate) prev_attack: bool,
     pub(crate) prev_attack2: bool,
 }
 
+/// Ammo types referenced by `defs` (the pool count).
+fn ammo_types(defs: &[WeaponDef]) -> usize {
+    defs.iter().filter_map(|d| d.ammo_index).max().map_or(0, |m| m + 1)
+}
+
 impl Loadout {
-    pub fn new(defs: &[WeaponDef]) -> Loadout {
-        Loadout { weapons: defs.iter().map(|d| WeaponState::new(&d.combat)).collect(), current: 0, punch: Vec2::ZERO, next_attack: 0.0, prev_attack: false, prev_attack2: false }
+    /// Carrying nothing.
+    pub fn empty(defs: &[WeaponDef]) -> Loadout {
+        Loadout {
+            weapons: vec![WeaponState::default(); defs.len()],
+            owned: 0,
+            ammo: vec![0; ammo_types(defs)],
+            current: 0,
+            last: 0,
+            punch: Vec2::ZERO,
+            next_attack: 0.0,
+            next_attack2: 0.0,
+            prev_attack: false,
+            prev_attack2: false,
+        }
     }
 
-    /// The numbers of weapon `i` in its current mode (silenced or not).
+    /// Carrying every gun and the knife with full ammo (offline practice and tests).
+    pub fn full(defs: &[WeaponDef]) -> Loadout {
+        let mut l = Loadout::empty(defs);
+        for (i, d) in defs.iter().enumerate() {
+            if matches!(d.slot, slot::PRIMARY | slot::PISTOL | slot::KNIFE) {
+                l.owned |= 1 << i;
+                l.weapons[i] = WeaponState::new(&d.combat);
+            }
+            if let Some(a) = d.ammo_index {
+                l.ammo[a] = d.ammo_max;
+            }
+        }
+        l.current = l.best(defs).unwrap_or(0);
+        l
+    }
+
+    pub fn owns(&self, i: usize) -> bool {
+        i < 32 && self.owned & (1 << i) != 0
+    }
+
+    /// The carried weapon in `slot`, if any (slots 1-3 and 5 hold one).
+    pub fn in_slot(&self, defs: &[WeaponDef], slot: u8) -> Option<usize> {
+        (0..defs.len()).find(|&i| self.owns(i) && defs[i].slot == slot)
+    }
+
+    /// The best carried weapon: primary, then pistol, then knife, then the rest (CS `GetBestWeapon`).
+    pub fn best(&self, defs: &[WeaponDef]) -> Option<usize> {
+        [slot::PRIMARY, slot::PISTOL, slot::KNIFE, slot::GRENADE, slot::C4].into_iter().find_map(|s| self.in_slot(defs, s))
+    }
+
+    /// Key `slot` (1-5) pressed: the weapon to switch to. Pressing a slot again cycles through
+    /// what it holds (grenades), in definition order.
+    pub fn slot_pick(&self, defs: &[WeaponDef], slot: u8) -> Option<usize> {
+        let in_slot: Vec<usize> = (0..defs.len()).filter(|&i| self.owns(i) && defs[i].slot == slot).collect();
+        match in_slot.iter().position(|&i| i == self.current) {
+            Some(p) => Some(in_slot[(p + 1) % in_slot.len()]),
+            None => in_slot.first().copied(),
+        }
+    }
+
+    /// Mouse wheel: the next (`dir` 1) or previous (-1) carried weapon in slot order.
+    pub fn cycle(&self, defs: &[WeaponDef], dir: i32) -> Option<usize> {
+        let mut order: Vec<usize> = (0..defs.len()).filter(|&i| self.owns(i)).collect();
+        order.sort_by_key(|&i| (defs[i].slot, i));
+        let p = order.iter().position(|&i| i == self.current)?;
+        Some(order[(p as i32 + dir).rem_euclid(order.len() as i32) as usize])
+    }
+
+    /// Start carrying weapon `i` with a full magazine (no reserve: CS sells that separately).
+    /// A primary or pistol replaces the one in its slot, which is returned (with its state) so
+    /// the caller can drop it.
+    pub fn give(&mut self, defs: &[WeaponDef], i: usize) -> Option<(usize, WeaponState)> {
+        let d = &defs[i];
+        let old = matches!(d.slot, slot::PRIMARY | slot::PISTOL)
+            .then(|| self.in_slot(defs, d.slot))
+            .flatten()
+            .filter(|&o| o != i)
+            .map(|o| (o, self.weapons[o]));
+        if let Some((o, _)) = old {
+            self.remove(defs, o);
+        }
+        self.owned |= 1 << i;
+        self.weapons[i] = WeaponState::new(&d.combat);
+        old
+    }
+
+    /// Stop carrying weapon `i`; if it was out, switch to the best one left.
+    pub fn remove(&mut self, defs: &[WeaponDef], i: usize) {
+        self.owned &= !(1 << i);
+        self.weapons[i] = WeaponState::default();
+        if self.current == i {
+            self.current = self.best(defs).unwrap_or(0);
+            self.last = self.current;
+        }
+    }
+
+    /// Carry nothing.
+    pub fn strip(&mut self) {
+        self.owned = 0;
+        self.weapons.iter_mut().for_each(|w| *w = WeaponState::default());
+        self.ammo.iter_mut().for_each(|a| *a = 0);
+    }
+
+    /// Reserve ammo for weapon `i` (0 without an ammo type).
+    pub fn reserve(&self, defs: &[WeaponDef], i: usize) -> u32 {
+        defs[i].ammo_index.map_or(0, |a| self.ammo[a])
+    }
+
+    fn reserve_mut<'a>(ammo: &'a mut [u32], d: &WeaponDef) -> Option<&'a mut u32> {
+        d.ammo_index.map(|a| &mut ammo[a])
+    }
+
+    /// The numbers of weapon `i` in its current mode (silenced, burst or not).
     pub fn combat<'a>(&self, defs: &'a [WeaponDef], i: usize) -> &'a Combat {
         defs[i].mode(self.weapons[i].alt).combat
     }
 
-    pub fn max_speed(&self, defs: &[WeaponDef]) -> f32 {
-        self.combat(defs, self.current).max_speed
+    /// The current weapon's FOV (90 unzoomed).
+    pub fn fov(&self, defs: &[WeaponDef]) -> f32 {
+        let z = self.weapons[self.current].zoom;
+        if z == 0 {
+            90.0
+        } else {
+            defs[self.current].zoom_fovs().get(z as usize - 1).copied().unwrap_or(90.0)
+        }
     }
 
-    /// Switch weapons; an unfinished reload is cancelled (CS behaviour).
+    pub fn max_speed(&self, defs: &[WeaponDef]) -> f32 {
+        let i = self.current;
+        match (&defs[i].secondary, self.weapons[i].zoom) {
+            (Some(Secondary::Zoom { max_speed: Some(s), .. }), z) if z > 0 => *s,
+            _ => self.combat(defs, i).max_speed,
+        }
+    }
+
+    /// Switch weapons (if carried); an unfinished reload, zoom or burst is cancelled (CS behaviour).
     pub fn select(&mut self, defs: &[WeaponDef], i: usize, t: f64, events: &mut Vec<WeaponEvent>) {
-        if i >= self.weapons.len() || i == self.current {
+        if i >= self.weapons.len() || i == self.current || !self.owns(i) {
             return;
         }
         if let Some(old) = self.weapons.get_mut(self.current) {
-            old.reload_done = None;
+            old.stop_reload();
             old.shots = 0;
+            old.zoom = 0;
+            old.resume_zoom = 0;
+            (old.burst_left, old.burst_at, old.burst_spread) = (0, 0.0, 0.0);
+        }
+        if self.owns(self.current) {
+            self.last = self.current;
         }
         self.current = i;
         self.weapons[i].reset_accuracy(&defs[i].combat);
         self.next_attack = t + defs[i].combat.deploy_time as f64;
+        self.next_attack2 = self.next_attack;
         events.push(WeaponEvent::Deploy { weapon: i });
     }
 
     /// Spread for the next shot of the current weapon (also drives the HUD crosshair).
     pub fn spread(&self, defs: &[WeaponDef], stance: Stance) -> f32 {
-        spread(self.combat(defs, self.current), &self.weapons[self.current], stance)
+        let i = self.current;
+        spread(&defs[i], self.combat(defs, i), &self.weapons[i], stance)
     }
 }
 
-fn spread(c: &Combat, w: &WeaponState, stance: Stance) -> f32 {
-    {
-        let s = &c.spread;
-        let pair = if !stance.on_ground {
-            s.air
-        } else if stance.speed > s.moving_speed {
-            s.moving
-        } else if stance.ducked {
-            s.ducked
-        } else {
-            s.standing
-        };
-        let f = match c.accuracy {
-            Accuracy::None => 1.0,
-            // CS: accuracy = shots^3 / divisor + offset (integer division), from the shots already in the spray.
-            Accuracy::Spray { divisor, offset, max, start } => {
-                if w.shots == 0 {
-                    start
-                } else {
-                    ((w.shots.pow(3) as f32 / divisor).floor() + offset).min(max)
-                }
-            }
-            Accuracy::Pistol { .. } => 1.0 - w.accuracy,
-        };
-        pair[0] + pair[1] * f
+fn spread(def: &WeaponDef, c: &Combat, w: &WeaponState, stance: Stance) -> f32 {
+    let Some([mut base, mut scale]) = tier(&c.spread, stance) else { return 0.0 };
+    if let Some(Secondary::Zoom { unscoped, .. }) = &def.secondary {
+        if w.zoom == 0 {
+            base += unscoped[0];
+            scale += unscoped[1];
+        }
     }
+    let f = match c.accuracy {
+        Accuracy::None => 1.0,
+        // CS: accuracy = shots^power / divisor + offset (integer division), from the shots already in the spray.
+        Accuracy::Spray { power, divisor, offset, max, start } => {
+            if w.shots == 0 {
+                start
+            } else {
+                ((w.shots.pow(power) as f32 / divisor).floor() + offset).min(max)
+            }
+        }
+        Accuracy::Pistol { .. } | Accuracy::Sniper { .. } => 1.0 - w.accuracy,
+    };
+    base + scale * f
 }
 
 impl Loadout {
@@ -218,15 +394,48 @@ impl Loadout {
         let fresh2 = inp.attack2 && !self.prev_attack2;
         self.prev_attack2 = inp.attack2;
         let i = self.current;
+        if !self.owns(i) {
+            return;
+        }
+        let def = &defs[i];
         let c = self.combat(defs, i);
+
+        // Burst follow-up shots come on their own clock (CS `FireRemaining`).
+        if self.weapons[i].burst_left > 0 && t >= self.weapons[i].burst_at {
+            self.fire_burst(inp, events);
+        }
+        // AWP/Scout: the zoom comes back once the bolt is.
         let w = &mut self.weapons[i];
+        if w.resume_zoom > 0 && t >= self.next_attack {
+            w.zoom = std::mem::take(&mut w.resume_zoom);
+            events.push(WeaponEvent::Zoom { weapon: i, level: w.zoom });
+        }
 
         if let (Some(done), Some(size)) = (w.reload_done, c.clip) {
             if t >= done {
-                let n = (size - w.clip).min(w.reserve);
-                w.clip += n;
-                w.reserve -= n;
-                w.reload_done = None;
+                let reserve = Self::reserve_mut(&mut self.ammo, def).expect("validated: a clip has an ammo type");
+                match (c.shell_reload, w.shell) {
+                    (None, _) => {
+                        let n = (size - w.clip).min(*reserve);
+                        w.clip += n;
+                        *reserve -= n;
+                        w.reload_done = None;
+                    }
+                    (Some([_, insert]), stage) => {
+                        if stage == ShellStage::Insert {
+                            w.clip += 1;
+                            *reserve -= 1;
+                        }
+                        if w.clip < size && *reserve > 0 {
+                            w.shell = ShellStage::Insert;
+                            w.reload_done = Some(t + insert as f64);
+                            events.push(WeaponEvent::Insert { weapon: i });
+                        } else {
+                            w.stop_reload();
+                            events.push(WeaponEvent::ReloadEnd { weapon: i });
+                        }
+                    }
+                }
             }
         }
         // CS: when the trigger is released, the spray count winds down (after a short delay).
@@ -241,18 +450,22 @@ impl Loadout {
                 w.shots -= 1;
             }
         }
-        if w.reloading() || t < self.next_attack {
+        // A shotgun can fire between shells (its magazine is not empty); a magazine reload or the
+        // shotgun's start stage blocks.
+        let busy = w.reloading() && !(w.shell == ShellStage::Insert && w.clip > 0);
+        if busy || t < self.next_attack {
             return;
         }
-        let can_reload = c.clip.is_some_and(|size| w.clip < size) && w.reserve > 0;
+        let reserve = self.reserve(defs, i);
+        let w = &mut self.weapons[i];
+        let can_reload = c.clip.is_some_and(|size| w.clip < size) && reserve > 0 && !w.reloading();
         if inp.reload && can_reload {
-            w.reload_done = Some(t + c.reload_time as f64);
-            w.shots = 0;
-            events.push(WeaponEvent::Reload { weapon: i });
+            self.start_reload(defs, t, events);
             return;
         }
         // Semi-automatic (CS m_iShotsFired): one shot per trigger pull, fired as soon as the weapon is
         // ready, so a press during the cycle time is not lost.
+        let w = &mut self.weapons[i];
         if inp.attack && (c.automatic || !w.spraying) {
             if c.clip.is_some() && w.clip == 0 {
                 if fresh {
@@ -260,17 +473,34 @@ impl Loadout {
                     self.next_attack = t + 0.2;
                 }
             } else {
+                w.stop_reload();
                 self.fire(defs, inp, t, dt, false, events);
                 return;
             }
         }
-        if inp.attack2 {
-            match &defs[i].secondary {
+        if inp.attack2 && t >= self.next_attack2 {
+            let w = &mut self.weapons[i];
+            match &def.secondary {
                 Some(Secondary::Silencer { toggle_time, .. }) if fresh2 => {
                     w.alt = !w.alt;
                     w.shots = 0;
                     self.next_attack = t + *toggle_time as f64;
+                    self.next_attack2 = self.next_attack;
                     events.push(WeaponEvent::Silencer { weapon: i, on: w.alt });
+                    return;
+                }
+                // CS: holding right click toggles again every `toggle_time` (only right click waits).
+                Some(Secondary::Burst { toggle_time, .. }) => {
+                    w.alt = !w.alt;
+                    self.next_attack2 = t + *toggle_time as f64;
+                    events.push(WeaponEvent::Burst { weapon: i, on: w.alt });
+                    return;
+                }
+                Some(Secondary::Zoom { toggle_time, fov, .. }) => {
+                    w.zoom = if w.zoom as usize >= fov.len() { 0 } else { w.zoom + 1 };
+                    w.resume_zoom = 0;
+                    self.next_attack2 = t + *toggle_time as f64;
+                    events.push(WeaponEvent::Zoom { weapon: i, level: w.zoom });
                     return;
                 }
                 Some(Secondary::Attack { combat, .. }) if combat.automatic || fresh2 => {
@@ -281,59 +511,146 @@ impl Loadout {
             }
         }
         // Auto-reload once the magazine is empty and the weapon is ready.
-        let w = &mut self.weapons[i];
-        if c.clip.is_some() && w.clip == 0 && w.reserve > 0 {
-            w.reload_done = Some(t + c.reload_time as f64);
-            w.shots = 0;
-            events.push(WeaponEvent::Reload { weapon: i });
+        let w = &self.weapons[i];
+        if c.clip.is_some() && w.clip == 0 && reserve > 0 && !w.reloading() {
+            self.start_reload(defs, t, events);
         }
+    }
+
+    fn start_reload(&mut self, defs: &[WeaponDef], t: f64, events: &mut Vec<WeaponEvent>) {
+        let i = self.current;
+        let c = self.combat(defs, i);
+        let w = &mut self.weapons[i];
+        w.shots = 0;
+        // CS snipers unzoom to reload.
+        if w.zoom > 0 || w.resume_zoom > 0 {
+            w.zoom = 0;
+            w.resume_zoom = 0;
+            events.push(WeaponEvent::Zoom { weapon: i, level: 0 });
+        }
+        match c.shell_reload {
+            Some([start, _]) => {
+                w.shell = ShellStage::Start;
+                w.reload_done = Some(t + start as f64);
+                self.next_attack = t + start as f64;
+            }
+            None => w.reload_done = Some(t + c.reload_time as f64),
+        }
+        events.push(WeaponEvent::Reload { weapon: i });
     }
 
     /// Fire the current weapon; `attack2`: the secondary attack (otherwise the active mode).
     fn fire(&mut self, defs: &[WeaponDef], inp: &WeaponInput, t: f64, dt: f32, attack2: bool, events: &mut Vec<WeaponEvent>) {
         let i = self.current;
+        let def = &defs[i];
         let alt = attack2 || self.weapons[i].alt;
-        let c = defs[i].mode(alt).combat;
-        let spread = spread(c, &self.weapons[i], inp.stance);
+        let c = def.mode(alt).combat;
+        let w = &mut self.weapons[i];
+        if let Accuracy::Sniper { rate, offset, max, fresh: true } = c.accuracy {
+            w.accuracy = if w.last_fire > 0.0 { ((t - w.last_fire) as f32 * rate + offset).min(max) } else { max };
+        }
+        let spread = spread(def, c, w, inp.stance);
         let (fwd, right, up) = angle_vectors(inp.pitch + self.punch.x, inp.yaw + self.punch.y);
         let r = |n| shared_random(inp.seed, n) - 0.5;
-        let (x, y) = (r(0) + r(1), r(2) + r(3));
-        let dir = (fwd + right * (x * spread) + up * (y * spread)).normalize();
-        events.push(WeaponEvent::Fire { weapon: i, origin: inp.eye, dir, alt });
+        let left = !def.sequences.shoot_alt.is_empty() && w.left;
+        let last = w.clip == 1;
+        if c.pellets > 1 {
+            // CS FireBullets: a circular gaussian per pellet over the fixed cone.
+            for p in 0..c.pellets {
+                let (mut x, mut y) = (0.0, 0.0);
+                for attempt in 0..8 {
+                    let n = 16 + (p * 8 + attempt) * 4;
+                    (x, y) = (r(n) + r(n + 1), r(n + 2) + r(n + 3));
+                    if x * x + y * y <= 1.0 {
+                        break;
+                    }
+                }
+                let dir = (fwd + right * (x * c.cone) + up * (y * c.cone)).normalize();
+                events.push(WeaponEvent::Fire { weapon: i, origin: inp.eye, dir, alt, pellet: p as u8, left, last });
+            }
+        } else {
+            let (x, y) = (r(0) + r(1), r(2) + r(3));
+            let dir = (fwd + right * (x * spread) + up * (y * spread)).normalize();
+            events.push(WeaponEvent::Fire { weapon: i, origin: inp.eye, dir, alt, pellet: 0, left, last });
+        }
 
-        let w = &mut self.weapons[i];
         if c.clip.is_some() {
             w.clip -= 1;
         }
         w.shots += 1;
         w.spraying = true;
-        if let Accuracy::Pistol { window, penalty, min, max } = c.accuracy {
-            if w.last_fire > 0.0 {
+        w.left = !w.left;
+        match c.accuracy {
+            Accuracy::Pistol { window, penalty, min, max } if w.last_fire > 0.0 => {
                 w.accuracy = (w.accuracy - (window - (t - w.last_fire) as f32) * penalty).clamp(min, max);
             }
+            Accuracy::Sniper { rate, offset, max, fresh: false } => {
+                w.accuracy = if w.last_fire > 0.0 { ((t - w.last_fire) as f32 * rate + offset).min(max) } else { max };
+            }
+            _ => {}
         }
         w.last_fire = t;
+        let mut cycle = c.cycle_time;
+        match &def.secondary {
+            Some(Secondary::Zoom { resume, cycle_time, .. }) if w.zoom > 0 => {
+                if let Some(z) = cycle_time {
+                    cycle = *z;
+                }
+                if *resume {
+                    w.resume_zoom = std::mem::take(&mut w.zoom);
+                    events.push(WeaponEvent::Zoom { weapon: i, level: 0 });
+                }
+            }
+            Some(Secondary::Burst { first, burst_spread, .. }) if alt && c.clip.is_some() => {
+                w.burst_left = 2;
+                w.burst_at = t + *first as f64;
+                w.burst_spread = burst_spread.unwrap_or(spread);
+            }
+            _ => {}
+        }
         // Carry the remainder so the average fire rate matches `cycle_time` despite 64 Hz ticks.
-        self.next_attack = self.next_attack.max(t - dt as f64) + c.cycle_time as f64;
+        self.next_attack = self.next_attack.max(t - dt as f64) + cycle as f64;
+        self.next_attack2 = self.next_attack2.max(self.next_attack);
 
-        match c.recoil {
+        let s = inp.stance;
+        match &c.recoil {
             Recoil::None => {}
             Recoil::Punch { pitch } => self.punch.x -= pitch,
-            Recoil::Kick { air, moving, ducked, standing } => {
-                let s = inp.stance;
-                let k = if !s.on_ground {
-                    air
-                } else if s.speed > c.spread.moving_speed {
-                    moving
-                } else if s.ducked {
-                    ducked
-                } else {
-                    standing
-                };
+            Recoil::Random { tiers, integer, carry, yaw } => {
+                let [lo, hi] = tier(tiers, s).unwrap_or([0.0; 2]);
+                let u = shared_random(inp.seed, 5);
+                // RANDOM_LONG(lo, hi) is inclusive.
+                let v = if *integer { (lo + (u * (hi - lo + 1.0)).floor()).min(hi) } else { lo + u * (hi - lo) };
+                self.punch.x -= v + self.punch.x * carry;
+                self.punch.y += yaw[0] + shared_random(inp.seed, 6) * (yaw[1] - yaw[0]);
+            }
+            Recoil::Kick { tiers } => {
+                let k = tier(tiers, s).unwrap_or([0.0; 7]);
                 // RANDOM_LONG(0, direction_change) == 0
                 let flip = (shared_random(inp.seed, 4) * (k[6] + 1.0)) as u32 == 0;
                 kick(&mut self.punch, &mut self.weapons[i], &k, flip);
             }
+        }
+    }
+
+    /// A burst follow-up shot: fixed spread, no recoil or accuracy change (CS `FireRemaining`).
+    fn fire_burst(&mut self, inp: &WeaponInput, events: &mut Vec<WeaponEvent>) {
+        let i = self.current;
+        let w = &mut self.weapons[i];
+        if w.clip == 0 {
+            (w.burst_left, w.burst_at, w.burst_spread) = (0, 0.0, 0.0);
+            return;
+        }
+        let (fwd, right, up) = angle_vectors(inp.pitch + self.punch.x, inp.yaw + self.punch.y);
+        let r = |n| shared_random(inp.seed, n) - 0.5;
+        let (x, y) = (r(8) + r(9), r(10) + r(11));
+        let dir = (fwd + right * (x * w.burst_spread) + up * (y * w.burst_spread)).normalize();
+        events.push(WeaponEvent::Fire { weapon: i, origin: inp.eye, dir, alt: true, pellet: 0, left: false, last: w.clip == 1 });
+        w.clip -= 1;
+        w.burst_left -= 1;
+        w.burst_at += 0.1;
+        if w.burst_left == 0 {
+            (w.burst_at, w.burst_spread) = (0.0, 0.0);
         }
     }
 }
@@ -443,7 +760,7 @@ mod tests {
     #[test]
     fn automatic_rate_matches_cycle_time_and_spends_ammo() {
         let d = defs();
-        let mut l = Loadout::new(&d);
+        let mut l = Loadout::full(&d);
         l.current = idx(&d, "ak47");
         // 0.0955 s cycle: shots at 0, 0.0955, ... -> 11 within the first second.
         let ev = run(&mut l, &d, 0, 64, |_| true, false);
@@ -454,7 +771,7 @@ mod tests {
     #[test]
     fn semi_automatic_needs_a_fresh_press() {
         let d = defs();
-        let mut l = Loadout::new(&d);
+        let mut l = Loadout::full(&d);
         l.current = idx(&d, "glock18");
         assert_eq!(fires(&run(&mut l, &d, 0, 128, |_| true, false)), 1);
         // Release, then press every 16 ticks (0.25 s > 0.2 s cycle): one shot per press.
@@ -464,7 +781,7 @@ mod tests {
     #[test]
     fn semi_automatic_press_during_cycle_fires_when_ready() {
         let d = defs();
-        let mut l = Loadout::new(&d);
+        let mut l = Loadout::full(&d);
         l.current = idx(&d, "glock18");
         // Shoot at tick 0, release, press again at tick 4 (0.06 s, inside the 0.2 s cycle) and hold.
         let ev = run(&mut l, &d, 0, 32, |k| !(2..4).contains(&k), false);
@@ -474,7 +791,7 @@ mod tests {
     #[test]
     fn empty_magazine_clicks_then_auto_reloads() {
         let d = defs();
-        let mut l = Loadout::new(&d);
+        let mut l = Loadout::full(&d);
         let g = idx(&d, "glock18");
         l.current = g;
         l.weapons[g].clip = 1;
@@ -485,10 +802,11 @@ mod tests {
         assert!(ev.contains(&WeaponEvent::Reload { weapon: g }));
         assert!(l.weapons[g].reloading());
         run(&mut l, &d, 28, (2.2 * 64.0) as u32 + 2, |_| false, false);
-        assert_eq!((l.weapons[g].clip, l.weapons[g].reserve), (20, 100));
+        assert_eq!((l.weapons[g].clip, l.reserve(&d, g)), (20, 120 - 20));
 
         // No reserve: trigger only clicks.
-        l.weapons[g] = WeaponState { clip: 0, reserve: 0, ..l.weapons[g] };
+        l.weapons[g].clip = 0;
+        l.ammo[d[g].ammo_index.unwrap()] = 0;
         let ev = run(&mut l, &d, 400, 4, |k| k == 400, false);
         assert_eq!(ev, vec![WeaponEvent::Empty { weapon: g }]);
     }
@@ -496,7 +814,7 @@ mod tests {
     #[test]
     fn manual_reload_only_when_useful_and_switch_cancels_it() {
         let d = defs();
-        let mut l = Loadout::new(&d);
+        let mut l = Loadout::full(&d);
         let ak = idx(&d, "ak47");
         l.current = ak;
         assert!(run(&mut l, &d, 0, 4, |_| false, true).is_empty(), "full magazine: no reload");
@@ -511,11 +829,11 @@ mod tests {
     #[test]
     fn spray_kicks_up_to_the_cap_and_recovers() {
         let d = defs();
-        let mut l = Loadout::new(&d);
+        let mut l = Loadout::full(&d);
         l.current = idx(&d, "ak47");
         run(&mut l, &d, 0, 64, |_| true, false);
-        let cap = match d[l.current].combat.recoil {
-            Recoil::Kick { standing, .. } => standing[4],
+        let cap = match &d[l.current].combat.recoil {
+            Recoil::Kick { tiers } => tier(tiers, standing()).unwrap()[4],
             _ => unreachable!(),
         };
         assert!(l.punch.x < -3.0 && l.punch.x >= -cap, "punch {:?}", l.punch);
@@ -527,7 +845,7 @@ mod tests {
     #[test]
     fn spray_and_movement_widen_spread() {
         let d = defs();
-        let mut l = Loadout::new(&d);
+        let mut l = Loadout::full(&d);
         l.current = idx(&d, "ak47");
         let first = l.spread(&d, standing());
         assert!(first > 0.0);
@@ -541,7 +859,7 @@ mod tests {
     #[test]
     fn pistol_spam_loses_accuracy_and_slow_fire_keeps_it() {
         let d = defs();
-        let mut l = Loadout::new(&d);
+        let mut l = Loadout::full(&d);
         l.current = idx(&d, "glock18");
         let best = l.spread(&d, standing());
         assert!((best - 0.1 * (1.0 - 0.9)).abs() < 1e-6, "starts at max accuracy: {best}");
@@ -555,7 +873,7 @@ mod tests {
     fn shots_are_deterministic_per_seed() {
         let d = defs();
         let go = || {
-            let mut l = Loadout::new(&d);
+            let mut l = Loadout::full(&d);
             l.current = idx(&d, "ak47");
             run(&mut l, &d, 0, 64, |_| true, false)
         };
@@ -575,7 +893,7 @@ mod tests {
     #[test]
     fn silencer_toggles_on_a_fresh_press_and_changes_the_numbers() {
         let d = defs();
-        let mut l = Loadout::new(&d);
+        let mut l = Loadout::full(&d);
         let m4 = idx(&d, "m4a1");
         l.current = m4;
         assert_eq!(l.combat(&d, m4).damage, 32.0, "spawns unsilenced");
@@ -605,7 +923,7 @@ mod tests {
     #[test]
     fn knife_stab_is_a_slower_stronger_secondary_attack() {
         let d = defs();
-        let mut l = Loadout::new(&d);
+        let mut l = Loadout::full(&d);
         let k = idx(&d, "knife");
         l.current = k;
         // Held for 3 s: not automatic, one stab.
@@ -652,5 +970,103 @@ mod tests {
         assert_eq!((miss.target, miss.world), (None, true), "the far target is behind the wall");
         let short = hitscan(&world, targets(), Vec3::ZERO, Vec3::X, 48.0);
         assert_eq!((short.target, short.world), (None, false), "out of knife range");
+    }
+
+    #[test]
+    fn slots_give_strip_and_lastinv() {
+        let d = defs();
+        let mut l = Loadout::empty(&d);
+        let (knife, glock, usp, ak, m4) = (idx(&d, "knife"), idx(&d, "glock18"), idx(&d, "usp"), idx(&d, "ak47"), idx(&d, "m4a1"));
+        assert_eq!(l.give(&d, knife), None);
+        assert_eq!(l.give(&d, glock), None);
+        assert_eq!(l.give(&d, ak), None);
+        assert_eq!(l.slot_pick(&d, 1), Some(ak));
+        assert_eq!(l.slot_pick(&d, 2), Some(glock));
+        assert_eq!(l.slot_pick(&d, 3), Some(knife));
+        assert_eq!(l.slot_pick(&d, 4), None, "no grenades");
+        // A second primary replaces the first, which comes back for dropping.
+        let old = l.give(&d, m4).map(|(o, _)| o);
+        assert_eq!(old, Some(ak));
+        assert!(!l.owns(ak) && l.owns(m4));
+        assert_eq!(l.give(&d, usp).map(|(o, _)| o), Some(glock));
+        let mut ev = Vec::new();
+        l.current = knife;
+        l.select(&d, m4, 0.0, &mut ev);
+        assert_eq!(l.last, knife, "lastinv remembers the knife");
+        l.select(&d, ak, 0.0, &mut ev);
+        assert_eq!(l.current, m4, "can't select what you don't carry");
+        assert_eq!(l.cycle(&d, 1), Some(usp));
+        assert_eq!(l.cycle(&d, -1), Some(knife), "wheel wraps around");
+        l.remove(&d, m4);
+        assert_eq!(l.current, usp, "dropping the gun in hand switches to the best one left");
+        l.strip();
+        assert_eq!(l.best(&d), None);
+    }
+
+    #[test]
+    fn shotgun_fires_pellets_and_reloads_shell_by_shell() {
+        let d = defs();
+        let mut l = Loadout::full(&d);
+        let m3 = idx(&d, "m3");
+        l.current = m3;
+        let ev = run(&mut l, &d, 0, 1, |_| true, false);
+        assert_eq!(fires(&ev), 9);
+        assert!(matches!(ev[1], WeaponEvent::Fire { pellet: 1, .. }));
+        // Reload two shells: start 0.55 s, then 0.45 s each.
+        l.weapons[m3].clip = 6;
+        let ev = run(&mut l, &d, 100, 1, |_| false, true);
+        assert_eq!(ev, vec![WeaponEvent::Reload { weapon: m3 }]);
+        let ev = run(&mut l, &d, 101, (64.0 * (0.55 + 0.45 * 2.0)) as u32 + 2, |_| false, false);
+        assert_eq!(ev.iter().filter(|e| matches!(e, WeaponEvent::Insert { .. })).count(), 2, "{ev:?}");
+        assert!(ev.contains(&WeaponEvent::ReloadEnd { weapon: m3 }));
+        assert_eq!(l.weapons[m3].clip, 8);
+        // Firing between shells interrupts the reload.
+        l.weapons[m3].clip = 4;
+        run(&mut l, &d, 300, 1, |_| false, true);
+        run(&mut l, &d, 301, 40, |_| false, false); // start + a shell
+        let before = l.weapons[m3].clip;
+        let ev = run(&mut l, &d, 341, 1, |_| true, false);
+        assert_eq!(fires(&ev), 9);
+        assert!(!l.weapons[m3].reloading());
+        assert_eq!(l.weapons[m3].clip, before - 1);
+    }
+
+    #[test]
+    fn awp_zoom_cycles_and_a_shot_unzooms_until_the_bolt_is_back() {
+        let d = defs();
+        let mut l = Loadout::full(&d);
+        let awp = idx(&d, "awp");
+        let mut ev = Vec::new();
+        l.select(&d, awp, 0.0, &mut ev);
+        let unzoomed = l.spread(&d, standing());
+        // Held right click cycles every 0.3 s: 40, 10, back to 90.
+        let ev = run2(&mut l, &d, 200, 64, |_| true);
+        let levels: Vec<u8> = ev.iter().filter_map(|e| if let WeaponEvent::Zoom { level, .. } = e { Some(*level) } else { None }).collect();
+        assert_eq!(levels, [1, 2, 0, 1]);
+        assert_eq!(l.fov(&d), 40.0);
+        assert!(l.spread(&d, standing()) < unzoomed, "scoped is accurate");
+        assert!(l.max_speed(&d) < d[awp].combat.max_speed);
+        let ev = run(&mut l, &d, 300, 1, |_| true, false);
+        assert!(ev.contains(&WeaponEvent::Zoom { weapon: awp, level: 0 }));
+        assert_eq!(l.fov(&d), 90.0);
+        run(&mut l, &d, 301, (1.45 * 64.0) as u32 + 2, |_| false, false);
+        assert_eq!(l.fov(&d), 40.0, "the zoom comes back");
+    }
+
+    #[test]
+    fn famas_burst_fires_three_with_one_trigger_pull() {
+        let d = defs();
+        let mut l = Loadout::full(&d);
+        let famas = idx(&d, "famas");
+        let mut ev = Vec::new();
+        l.select(&d, famas, 0.0, &mut ev);
+        let ev = run2(&mut l, &d, 100, 1, |_| true);
+        assert_eq!(ev, vec![WeaponEvent::Burst { weapon: famas, on: true }]);
+        run2(&mut l, &d, 101, 30, |_| false);
+        let ev = run(&mut l, &d, 131, 2, |k| k == 131, false);
+        assert_eq!(fires(&ev), 1);
+        let ev = run(&mut l, &d, 133, 30, |_| false, false);
+        assert_eq!(fires(&ev), 2, "two follow-up shots on their own");
+        assert_eq!(l.weapons[famas].clip, 25 - 3);
     }
 }

@@ -242,6 +242,7 @@ impl Scene {
 
     /// A networked player's gunshot, heard at its position.
     pub fn remote_fire(&mut self, id: u8, weapon: usize, alt: bool, audio: &mut Option<Audio>) {
+        // (callers skip shotgun pellets after the first)
         if let Some(r) = self.remotes.iter_mut().find(|r| r.id == id) {
             r.anim.fire();
         }
@@ -278,8 +279,9 @@ impl Scene {
                 self.current = weapon;
                 self.view_anim.play(self.weapons[weapon].seqs(self.silenced), Action::Draw);
             }
-            WeaponEvent::Fire { weapon, alt, .. } => {
-                self.view_anim.play(self.weapons[weapon].seqs(alt), Action::Shoot);
+            WeaponEvent::Fire { pellet, .. } if pellet > 0 => {}
+            WeaponEvent::Fire { weapon, alt, left, last, .. } => {
+                self.view_anim.play_shot(self.weapons[weapon].seqs(alt), left, last);
                 let fire = self.weapons[weapon].def.mode(alt).sounds.fire.clone();
                 if let Some(snd) = self.pick(&fire) {
                     play(snd, 1.0);
@@ -290,7 +292,26 @@ impl Scene {
                     play(snd, 0.8);
                 }
             }
-            WeaponEvent::Reload { weapon } => self.view_anim.play(self.weapons[weapon].seqs(self.silenced), Action::Reload),
+            WeaponEvent::Reload { weapon } => {
+                let seqs = self.weapons[weapon].seqs(self.silenced);
+                match seqs.start_reload {
+                    Some(s) => self.view_anim.play_seq_as(s, Action::Reload),
+                    None => self.view_anim.play(seqs, Action::Reload),
+                }
+            }
+            WeaponEvent::Insert { weapon } => self.view_anim.play(self.weapons[weapon].seqs(false), Action::Reload),
+            WeaponEvent::ReloadEnd { weapon } => {
+                if let Some(s) = self.weapons[weapon].seqs(false).after_reload {
+                    self.view_anim.play_seq_as(s, Action::Reload);
+                }
+            }
+            WeaponEvent::Zoom { weapon, .. } => {
+                // CS: the snipers' scope clicks; the AUG/SG552 sights are silent.
+                if self.weapons[weapon].def.zoom_fovs().len() > 1 {
+                    play("weapons/zoom.wav", 0.2);
+                }
+            }
+            WeaponEvent::Burst { .. } => {}
             WeaponEvent::Silencer { weapon, on } => {
                 self.silenced = on;
                 if let Some((attach, detach)) = self.weapons[weapon].attach {

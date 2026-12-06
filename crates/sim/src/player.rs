@@ -58,15 +58,50 @@ pub struct Actor {
     pub alive: bool,
     /// Freeze time (set by the server): can look and switch weapons, but not move or fire.
     pub frozen: bool,
+    /// CS `armorvalue` (0..100) and the Kevlar it belongs to: with `helmet` it covers the head too.
+    pub armor: f32,
+    pub helmet: bool,
+    /// Defuse kit (CT) and night vision goggles: bought items kept while alive.
+    pub defuser: bool,
+    pub nvg: bool,
 }
 
 impl Actor {
     pub fn spawn(world: &dyn Collide, origin: glam::Vec3, defs: &[WeaponDef]) -> Actor {
-        Actor { state: PlayerState::spawn(world, origin), loadout: Loadout::new(defs), health: MAX_HEALTH, alive: true, frozen: false }
+        Actor { state: PlayerState::spawn(world, origin), loadout: Loadout::full(defs), health: MAX_HEALTH, alive: true, frozen: false, armor: 0.0, helmet: false, defuser: false, nvg: false }
     }
 
     pub fn stance(&self) -> Stance {
         Stance { on_ground: self.state.on_ground, ducked: self.state.ducked, speed: self.state.velocity.truncate().length() }
+    }
+
+    /// Damage after armor, CS `CBasePlayer::TakeDamage`: on an armored hit group (body and arms;
+    /// the head only with a helmet) `ratio` of the damage gets through and the armor absorbs the
+    /// rest at two damage per point; armor that runs out lets the remainder through.
+    pub fn armored(&mut self, damage: f32, ratio: f32, group: i32) -> f32 {
+        use crate::combat::group as g;
+        let covered = match group {
+            g::HEAD => self.helmet,
+            g::LEFT_LEG | g::RIGHT_LEG | g::SHIELD => false,
+            _ => true,
+        };
+        if self.armor <= 0.0 || !covered {
+            return damage;
+        }
+        const BONUS: f32 = 0.5;
+        let through = damage * ratio;
+        let absorbed = (damage - through) * BONUS;
+        if absorbed > self.armor {
+            let through = damage - self.armor / BONUS;
+            self.armor = 0.0;
+            self.helmet = false;
+            return through;
+        }
+        self.armor -= absorbed;
+        if self.armor <= 0.0 {
+            self.helmet = false;
+        }
+        through
     }
 
     /// Apply damage; returns true if this killed.
@@ -185,6 +220,24 @@ mod tests {
         }
         assert!(a.state.origin.truncate().distance(start.truncate()) < 0.01 && a.state.on_ground);
         assert!(!ev.iter().any(|e| matches!(e, WeaponEvent::Fire { .. })));
+    }
+
+    #[test]
+    fn armor_follows_cs() {
+        use crate::combat::group;
+        let defs = WeaponDefs::from_json(include_str!("../../../data/weapons.json")).unwrap().weapons;
+        let w = BoxWorld::default().with([-4096.0, -4096.0, -64.0], [4096.0, 4096.0, 0.0]);
+        let mut a = Actor::spawn(&w, Vec3::new(0.0, 0.0, 40.0), &defs);
+        a.armor = 100.0;
+        // AK-47 (ratio 0.775) to the chest: 77.5% through, the rest absorbed at 2 damage per point.
+        assert!((a.armored(36.0, 0.775, 2) - 27.9).abs() < 1e-4 && (a.armor - 95.95).abs() < 1e-4);
+        assert_eq!((a.armored(100.0, 0.775, group::HEAD), a.armored(27.0, 0.775, group::LEFT_LEG)), (100.0, 27.0));
+        a.helmet = true;
+        assert!(a.armored(100.0, 0.5, group::HEAD) < 100.0);
+        // Running out lets the rest through.
+        a.armor = 2.0;
+        assert_eq!((a.armored(100.0, 0.5, 2), a.armor, a.helmet), (96.0, 0.0, false));
+        assert_eq!(a.armored(50.0, 0.5, 2), 50.0);
     }
 
     #[test]

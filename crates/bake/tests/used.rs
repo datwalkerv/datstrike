@@ -47,7 +47,7 @@ fn common_pak_has_exactly_what_the_game_uses() {
     for n in ["snd/player/pl_step1.wav", "snd/player/die1.wav", "snd/player/headshot1.wav", "mdl/gign.mdl", "spr/wall_puff1.spr", "dcl/{shot1"] {
         assert!(pak.get(n).is_some(), "{n}");
     }
-    for n in ["mdl/w_c4.mdl", "mdl/v_c4.mdl", "snd/weapons/awp1.wav", "spr/wall_puff2.spr"] {
+    for n in ["mdl/w_c4.mdl", "mdl/v_c4.mdl", "snd/weapons/c4_beep1.wav", "spr/wall_puff2.spr"] {
         assert!(pak.get(n).is_none(), "{n} is unused");
     }
     eprintln!("common pak {} KiB, {} entries (of {} files)", raw.len() / 1024, pak.entries.len(), files.len());

@@ -2,13 +2,13 @@
 //! One WebSocket binary message carries exactly one message; the first byte is its type.
 //! Decoding is bounds-checked and returns an error on any malformed input (never panics).
 
-use crate::combat::{Loadout, WeaponState};
+use crate::combat::{Loadout, ShellStage, WeaponState};
 use crate::player::{Actor, PlayerCmd};
 use crate::pmove::PlayerState;
 use formats::reader::Reader;
 use glam::{Vec2, Vec3};
 
-pub const VERSION: u16 = 6;
+pub const VERSION: u16 = 7;
 /// Largest message a client may send (the server drops the connection above this).
 pub const MAX_CLIENT_MESSAGE: usize = 4096;
 pub const MAX_NAME: usize = 24;
@@ -50,6 +50,22 @@ pub enum ClientMsg {
     Rename { name: String },
     /// Join `team` (T, CT or `team::AUTO`) as skin `skin` (0..SKINS). The server answers with `Team`.
     JoinTeam { team: u8, skin: u8 },
+    /// Buy a weapon (its def index) or one of the `buy` items. Refusals come back as `Notice`.
+    Buy { item: u8 },
+}
+
+/// `ClientMsg::Buy` items that are not weapons.
+pub mod buy {
+    /// One pack of ammo for the primary / pistol (CS `buyammo1` / `buyammo2`, keys , and .).
+    pub const PRIMARY_AMMO: u8 = 200;
+    pub const SECONDARY_AMMO: u8 = 201;
+    /// As much as fits (CS `primammo` / `secammo`, buy menu 6 and 7).
+    pub const PRIMARY_AMMO_FULL: u8 = 202;
+    pub const SECONDARY_AMMO_FULL: u8 = 203;
+    pub const VEST: u8 = 204;
+    pub const VESTHELM: u8 = 205;
+    pub const DEFUSER: u8 = 206;
+    pub const NVG: u8 = 207;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -74,7 +90,8 @@ pub struct PlayerSnap {
 pub enum GameEvent {
     /// `alt`: fired in the weapon's secondary mode (silenced shot, knife stab).
     /// `origin`/`dir`: the bullet's eye position and spread-applied direction (for effects).
-    Shot { player: u8, weapon: u8, alt: bool, origin: Vec3, dir: Vec3 },
+    /// `pellet`: a shotgun pellet after the first (no sound or animation of its own).
+    Shot { player: u8, weapon: u8, alt: bool, pellet: bool, origin: Vec3, dir: Vec3 },
     Hit { attacker: u8, victim: u8, group: i8, damage: f32 },
     /// `killer == victim` for falls.
     Kill { killer: u8, victim: u8, weapon: u8, headshot: bool },
@@ -86,6 +103,19 @@ pub enum GameEvent {
     RoundEnd { winner: u8, reason: u8 },
     /// The match is over (`winner` as in RoundEnd); a new one starts after the final scoreboard.
     MatchEnd { winner: u8 },
+    /// `player` got an item (bought it): play `ITEM_SOUNDS[sound]` from them.
+    Item { player: u8, sound: u8 },
+}
+
+/// What CS plays when a player gets an item (`GameEvent::Item`): ammo (`GiveAmmo`), a weapon
+/// (`AddPlayerItem`), Kevlar or Kevlar+Helmet, the defuse kit (thigh pack), night vision.
+pub const ITEM_SOUNDS: [&str; 5] = ["items/9mmclip1.wav", "items/gunpickup2.wav", "items/ammopickup2.wav", "items/kevlar.wav", "items/equip_nvg.wav"];
+pub mod item_sound {
+    pub const AMMO: u8 = 0;
+    pub const WEAPON: u8 = 1;
+    pub const ARMOR: u8 = 2;
+    pub const DEFUSER: u8 = 3;
+    pub const NVG: u8 = 4;
 }
 
 /// `RoundEnd` winner when nobody won.
@@ -127,6 +157,8 @@ pub struct RoundInfo {
     pub score: [u8; 2],
     /// The receiver's money.
     pub money: u16,
+    /// The receiver may buy now: alive, in its team's buy zone, within the buy time.
+    pub can_buy: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -165,6 +197,8 @@ pub enum ServerMsg {
     /// Answer to `JoinTeam`: the player's team now; `refused` when the chosen team was full
     /// (CS `mp_limitteams 2`).
     Team { team: u8, refused: bool },
+    /// A centre-screen message for this player (CS `HUD_PRINTCENTER`, e.g. buy refusals).
+    Notice { text: String },
 }
 
 // ---- writer ----
@@ -290,29 +324,47 @@ fn write_actor(w: &mut W, a: &Actor) {
     let s = &a.state;
     w.vec3(s.origin);
     w.vec3(s.velocity);
-    w.u8(s.on_ground as u8 | (s.ducked as u8) << 1 | (a.frozen as u8) << 2);
+    w.u8(s.on_ground as u8 | (s.ducked as u8) << 1 | (a.frozen as u8) << 2 | (a.helmet as u8) << 3 | (a.defuser as u8) << 4 | (a.nvg as u8) << 5);
     w.u8(s.old_buttons);
     w.f32(a.health);
+    w.f32(a.armor);
     w.bool(a.alive);
     let l = &a.loadout;
     w.u8(l.current as u8);
+    w.u8(l.last as u8);
     w.f32(l.punch.x);
     w.f32(l.punch.y);
     w.f64(l.next_attack);
+    w.f64(l.next_attack2);
     w.bool(l.prev_attack);
     w.bool(l.prev_attack2);
     w.count(l.weapons.len());
-    for ws in &l.weapons {
+    w.u32(l.owned);
+    // Only carried weapons' states travel; the rest are default.
+    for (_, ws) in l.weapons.iter().enumerate().filter(|(i, _)| l.owns(*i)) {
         w.u16(ws.clip as u16);
-        w.u16(ws.reserve as u16);
         w.u16(ws.shots as u16);
         w.f64(ws.reload_done.unwrap_or(-1.0));
+        w.u8(match ws.shell {
+            ShellStage::None => 0,
+            ShellStage::Start => 1,
+            ShellStage::Insert => 2,
+        });
         w.f64(ws.decrease_at);
-        w.bool(ws.spraying);
         w.f32(ws.accuracy);
         w.f64(ws.last_fire);
-        w.bool(ws.kick_right);
-        w.bool(ws.alt);
+        w.u8(ws.spraying as u8 | (ws.kick_right as u8) << 1 | (ws.alt as u8) << 2 | (ws.left as u8) << 3);
+        w.u8(ws.zoom);
+        w.u8(ws.resume_zoom);
+        w.u8(ws.burst_left);
+        if ws.burst_left > 0 {
+            w.f64(ws.burst_at);
+            w.f32(ws.burst_spread);
+        }
+    }
+    w.count(l.ammo.len());
+    for &n in &l.ammo {
+        w.u16(n as u16);
     }
 }
 
@@ -323,37 +375,48 @@ fn read_actor(r: &mut R) -> Res<Actor> {
     let old_buttons = r.u8()?;
     let state = PlayerState { origin, velocity, on_ground: flags & 1 != 0, ducked: flags & 2 != 0, old_buttons };
     let health = r.f32()?;
+    let armor = r.f32()?;
     let alive = r.bool()?;
     let current = r.u8()? as usize;
+    let last = r.u8()? as usize;
     let punch = Vec2::new(r.f32()?, r.f32()?);
     let next_attack = r.f64()?;
+    let next_attack2 = r.f64()?;
     let prev_attack = r.bool()?;
     let prev_attack2 = r.bool()?;
     let n = r.u8()? as usize;
-    if current >= n.max(1) {
-        return Err("current weapon out of range".into());
+    let owned = r.u32()?;
+    if current >= n.max(1) || last >= n.max(1) || n > 32 || (n < 32 && owned >> n != 0) {
+        return Err("weapon out of range".into());
     }
-    let mut weapons = Vec::with_capacity(n);
-    for _ in 0..n {
-        let clip = r.u16()? as u32;
-        let reserve = r.u16()? as u32;
-        let shots = r.u16()? as u32;
+    let mut weapons = vec![WeaponState::default(); n];
+    for ws in weapons.iter_mut().enumerate().filter(|(i, _)| owned & (1 << i) != 0).map(|(_, w)| w) {
+        ws.clip = r.u16()? as u32;
+        ws.shots = r.u16()? as u32;
         let rd = r.f64()?;
-        weapons.push(WeaponState {
-            clip,
-            reserve,
-            shots,
-            reload_done: (rd >= 0.0).then_some(rd),
-            decrease_at: r.f64()?,
-            spraying: r.bool()?,
-            accuracy: r.f32()?,
-            last_fire: r.f64()?,
-            kick_right: r.bool()?,
-            alt: r.bool()?,
-        });
+        ws.reload_done = (rd >= 0.0).then_some(rd);
+        ws.shell = match r.u8()? {
+            0 => ShellStage::None,
+            1 => ShellStage::Start,
+            2 => ShellStage::Insert,
+            _ => return Err("bad shell stage".into()),
+        };
+        ws.decrease_at = r.f64()?;
+        ws.accuracy = r.f32()?;
+        ws.last_fire = r.f64()?;
+        let f = r.u8()?;
+        (ws.spraying, ws.kick_right, ws.alt, ws.left) = (f & 1 != 0, f & 2 != 0, f & 4 != 0, f & 8 != 0);
+        ws.zoom = r.u8()?;
+        ws.resume_zoom = r.u8()?;
+        ws.burst_left = r.u8()?;
+        if ws.burst_left > 0 {
+            ws.burst_at = r.f64()?;
+            ws.burst_spread = r.f32()?;
+        }
     }
-    let loadout = Loadout { weapons, current, punch, next_attack, prev_attack, prev_attack2 };
-    Ok(Actor { state, loadout, health, alive, frozen: flags & 4 != 0 })
+    let ammo = (0..r.u8()?).map(|_| r.u16().map(u32::from)).collect::<Res<Vec<u32>>>()?;
+    let loadout = Loadout { weapons, owned, ammo, current, last, punch, next_attack, next_attack2, prev_attack, prev_attack2 };
+    Ok(Actor { state, loadout, health, alive, frozen: flags & 4 != 0, armor, helmet: flags & 8 != 0, defuser: flags & 16 != 0, nvg: flags & 32 != 0 })
 }
 
 // ---- messages ----
@@ -399,6 +462,10 @@ impl ClientMsg {
                 w.u8(*team);
                 w.u8(*skin);
             }
+            ClientMsg::Buy { item } => {
+                w.u8(6);
+                w.u8(*item);
+            }
         }
         w.0
     }
@@ -434,6 +501,13 @@ impl ClientMsg {
                     return Err("bad team or skin".into());
                 }
                 ClientMsg::JoinTeam { team: t, skin }
+            }
+            6 => {
+                let item = r.u8()?;
+                if item >= 32 && !(buy::PRIMARY_AMMO..=buy::NVG).contains(&item) {
+                    return Err("bad buy item".into());
+                }
+                ClientMsg::Buy { item }
             }
             t => return Err(format!("unknown client message {t}")),
         };
@@ -473,6 +547,7 @@ impl ServerMsg {
                 w.u8(s.round.score[0]);
                 w.u8(s.round.score[1]);
                 w.u16(s.round.money);
+                w.bool(s.round.can_buy);
                 w.count(s.players.len());
                 for p in s.players.iter().take(255) {
                     w.u8(p.id);
@@ -489,11 +564,11 @@ impl ServerMsg {
                 w.count(s.events.len());
                 for e in s.events.iter().take(255) {
                     match *e {
-                        GameEvent::Shot { player, weapon, alt, origin, dir } => {
+                        GameEvent::Shot { player, weapon, alt, pellet, origin, dir } => {
                             w.u8(1);
                             w.u8(player);
                             w.u8(weapon);
-                            w.bool(alt);
+                            w.u8(alt as u8 | (pellet as u8) << 1);
                             w.vec3(origin);
                             w.vec3(dir);
                         }
@@ -522,6 +597,11 @@ impl ServerMsg {
                             w.u8(7);
                             w.u8(winner);
                         }
+                        GameEvent::Item { player, sound } => {
+                            w.u8(8);
+                            w.u8(player);
+                            w.u8(sound);
+                        }
                     }
                 }
             }
@@ -533,6 +613,10 @@ impl ServerMsg {
                 w.u8(6);
                 w.u8(*team);
                 w.bool(*refused);
+            }
+            ServerMsg::Notice { text } => {
+                w.u8(7);
+                w.str(text);
             }
             ServerMsg::Scores(list) => {
                 w.u8(5);
@@ -560,7 +644,7 @@ impl ServerMsg {
                 let tick = r.u32()?;
                 let ack_seq = r.u32()?;
                 let you = if r.bool()? { Some(read_actor(&mut r)?) } else { None };
-                let round = RoundInfo { phase: r.u8()?, time_left: r.f32()?, score: [r.u8()?, r.u8()?], money: r.u16()? };
+                let round = RoundInfo { phase: r.u8()?, time_left: r.f32()?, score: [r.u8()?, r.u8()?], money: r.u16()?, can_buy: r.bool()? };
                 let n = r.u8()? as usize;
                 let mut players = Vec::with_capacity(n);
                 for _ in 0..n {
@@ -574,13 +658,23 @@ impl ServerMsg {
                 let mut events = Vec::with_capacity(n);
                 for _ in 0..n {
                     events.push(match r.u8()? {
-                        1 => GameEvent::Shot { player: r.u8()?, weapon: r.u8()?, alt: r.bool()?, origin: r.vec3()?, dir: r.vec3()? },
+                        1 => {
+                            let (player, weapon, f) = (r.u8()?, r.u8()?, r.u8()?);
+                            GameEvent::Shot { player, weapon, alt: f & 1 != 0, pellet: f & 2 != 0, origin: r.vec3()?, dir: r.vec3()? }
+                        }
                         2 => GameEvent::Hit { attacker: r.u8()?, victim: r.u8()?, group: r.u8()? as i8, damage: r.f32()? },
                         3 => GameEvent::Kill { killer: r.u8()?, victim: r.u8()?, weapon: r.u8()?, headshot: r.bool()? },
                         4 => GameEvent::RoundStart,
                         5 => GameEvent::RoundLive,
                         6 => GameEvent::RoundEnd { winner: r.u8()?, reason: r.u8()? },
                         7 => GameEvent::MatchEnd { winner: r.u8()? },
+                        8 => {
+                            let (player, sound) = (r.u8()?, r.u8()?);
+                            if sound as usize >= ITEM_SOUNDS.len() {
+                                return Err("bad item sound".into());
+                            }
+                            GameEvent::Item { player, sound }
+                        }
                         t => return Err(format!("unknown event {t}")),
                     });
                 }
@@ -596,6 +690,7 @@ impl ServerMsg {
                 ServerMsg::Scores(list)
             }
             6 => ServerMsg::Team { team: r.u8()?, refused: r.bool()? },
+            7 => ServerMsg::Notice { text: r.str(255)? },
             t => return Err(format!("unknown server message {t}")),
         };
         r.end()?;
@@ -615,6 +710,14 @@ mod tests {
         let defs = WeaponDefs::from_json(include_str!("../../../data/weapons.json")).unwrap().weapons;
         let w = BoxWorld::default().with([-4096.0, -4096.0, -64.0], [4096.0, 4096.0, 0.0]);
         let mut a = Actor::spawn(&w, Vec3::new(10.0, 20.0, 40.0), &defs);
+        // A typical carry: knife, pistol, rifle.
+        a.loadout.strip();
+        for id in ["knife", "usp", "m4a1"] {
+            a.loadout.give(&defs, defs.iter().position(|d| d.id == id).unwrap());
+        }
+        a.loadout.ammo[defs.iter().find(|d| d.id == "m4a1").unwrap().ammo_index.unwrap()] = 90;
+        a.loadout.current = defs.iter().position(|d| d.id == "m4a1").unwrap();
+        (a.armor, a.helmet, a.defuser) = (73.25, true, true);
         let mut ev = Vec::new();
         for s in 1..40 {
             let c = PlayerCmd { forward: 1.0, buttons: crate::player::buttons::ATTACK, ..Default::default() };
@@ -634,21 +737,24 @@ mod tests {
             ClientMsg::Ping { client_time: 98765.4321, rtt_ms: 48 },
             ClientMsg::Rename { name: "new näme".into() },
             ClientMsg::JoinTeam { team: team::AUTO, skin: 3 },
+            ClientMsg::Buy { item: 16 },
+            ClientMsg::Buy { item: buy::NVG },
         ];
         let snap = Snapshot {
             tick: 4000,
             ack_seq: 3990,
             you: Some(actor()),
-            round: RoundInfo { phase: phase::PLANTED, time_left: 34.5, score: [7, 9], money: 16000 },
+            round: RoundInfo { phase: phase::PLANTED, time_left: 34.5, score: [7, 9], money: 16000, can_buy: true },
             players: vec![PlayerSnap { id: 3, team: team::CT, model: 2, origin: Vec3::new(1.0, 2.0, 3.0), velocity: Vec3::X * 250.0, yaw: 90.0, pitch: -10.0, ducked: true, alive: false, on_ground: false, reloading: true, weapon: 1, death_seq: 4 }],
             events: vec![
-                GameEvent::Shot { player: 3, weapon: 0, alt: true, origin: Vec3::new(1.0, 2.0, 3.0), dir: Vec3::X },
+                GameEvent::Shot { player: 3, weapon: 0, alt: true, pellet: true, origin: Vec3::new(1.0, 2.0, 3.0), dir: Vec3::X },
                 GameEvent::Hit { attacker: 3, victim: 1, group: 1, damage: 143.5 },
                 GameEvent::Kill { killer: 3, victim: 1, weapon: 0, headshot: true },
                 GameEvent::RoundStart,
                 GameEvent::RoundLive,
                 GameEvent::RoundEnd { winner: team::CT, reason: end::BOMB_DEFUSED },
                 GameEvent::MatchEnd { winner: DRAW },
+                GameEvent::Item { player: 3, sound: item_sound::NVG },
             ],
         };
         let server = vec![
@@ -659,6 +765,7 @@ mod tests {
             ServerMsg::Pong { client_time: 1.5 },
             ServerMsg::Scores(vec![ScoreEntry { id: 1, team: 0, name: "a".into(), kills: 3, deaths: 2, ping_ms: 40, alive: true }]),
             ServerMsg::Team { team: team::CT, refused: true },
+            ServerMsg::Notice { text: "You have insufficient funds!".into() },
         ];
         (client, server)
     }
@@ -708,7 +815,7 @@ mod tests {
     #[test]
     fn ten_player_snapshot_size() {
         let p = PlayerSnap { id: 0, team: 0, model: 0, origin: Vec3::ZERO, velocity: Vec3::ZERO, yaw: 0.0, pitch: 0.0, ducked: false, alive: true, on_ground: true, reloading: false, weapon: 0, death_seq: 0 };
-        let s = ServerMsg::Snapshot(Snapshot { tick: 1, ack_seq: 1, you: Some(actor()), round: RoundInfo::default(), players: vec![p; 9], events: vec![GameEvent::Shot { player: 1, weapon: 0, alt: false, origin: Vec3::ZERO, dir: Vec3::X }; 4] });
+        let s = ServerMsg::Snapshot(Snapshot { tick: 1, ack_seq: 1, you: Some(actor()), round: RoundInfo::default(), players: vec![p; 9], events: vec![GameEvent::Shot { player: 1, weapon: 0, alt: false, pellet: false, origin: Vec3::ZERO, dir: Vec3::X }; 4] });
         let n = s.encode().len();
         println!("10-player snapshot: {n} bytes, {:.1} KB/s per client at 32 Hz", n as f32 * 32.0 / 1024.0);
         assert!(n < 700, "{n} bytes");

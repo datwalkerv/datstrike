@@ -48,14 +48,42 @@ fn load_assets(dir: &Path, map: &str) -> Result<Assets, String> {
     if spawns.iter().any(|s| s.is_empty()) {
         return Err(format!("{map}: needs both T (info_player_deathmatch) and CT (info_player_start) spawns"));
     }
+    let buyzones = buyzones(&bsp, &spawns);
+    let defs = WeaponDefs::from_json(WEAPONS_JSON)?;
     Ok(Assets {
         world: Box::new(BspWorld::new(&bsp)),
-        defs: WeaponDefs::from_json(WEAPONS_JSON)?.weapons,
+        defs: defs.weapons,
+        ammo: defs.ammo,
         models,
         spawns,
+        buyzones,
         map_hash: fnv64(bsp_bytes),
         weapons_hash: fnv64(WEAPONS_JSON.as_bytes()),
     })
+}
+
+/// CS `func_buyzone` brushes as (team, mins, maxs); the entity's `team` 1/2 is T/CT, 0 both
+/// (`team::AUTO`). A map without any gets CS's fallback: 200 units around each spawn.
+fn buyzones(bsp: &Bsp, spawns: &[Vec<Vec3>; 2]) -> Vec<(u8, Vec3, Vec3)> {
+    let zones: Vec<_> = bsp
+        .entities
+        .iter()
+        .filter(|e| e.classname() == "func_buyzone")
+        .filter_map(|e| {
+            let m = bsp.models.get(e.get("model")?.strip_prefix('*')?.parse::<usize>().ok()?)?;
+            let t = match e.get("team").and_then(|t| t.parse::<u8>().ok()) {
+                Some(1) => team::T,
+                Some(2) => team::CT,
+                _ => team::AUTO,
+            };
+            Some((t, Vec3::from(m.mins), Vec3::from(m.maxs)))
+        })
+        .collect();
+    if !zones.is_empty() {
+        return zones;
+    }
+    let r = Vec3::splat(200.0);
+    (0..2).flat_map(|t| spawns[t].iter().map(move |&o| (t as u8, o - r, o + r))).collect()
 }
 
 enum Net {
@@ -140,7 +168,7 @@ async fn main() {
         bind = format!("{}:{port}", bind.rsplit_once(':').map_or("[::]", |(h, _)| h));
     }
     let assets = load_assets(Path::new(&assets_dir), &map).unwrap_or_else(|e| exit(&e));
-    println!("map {map} (hash {:016x}), {} T / {} CT spawns, weapons hash {:016x}", assets.map_hash, assets.spawns[team::T as usize].len(), assets.spawns[team::CT as usize].len(), assets.weapons_hash);
+    println!("map {map} (hash {:016x}), {} T / {} CT spawns, {} buy zones, weapons hash {:016x}", assets.map_hash, assets.spawns[team::T as usize].len(), assets.spawns[team::CT as usize].len(), assets.buyzones.len(), assets.weapons_hash);
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
     let mut rooms = Rooms::new(assets, seed);
 

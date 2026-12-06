@@ -77,9 +77,10 @@ impl Audio {
         Ok(Audio { ctx, master, data: common_pak, sounds, cache: HashMap::new(), voices_3d, voices_2d, reported_missing: HashSet::new() })
     }
 
-    /// Master volume, 0..1.
+    /// Master volume from the 0..1 slider. Gain is its square, so the slider tracks perceived
+    /// loudness: the default 0.5 is a quarter of the sounds' full level, 1 is full.
     pub fn set_volume(&self, v: f32) {
-        self.master.gain().set_value(v.clamp(0.0, 1.0));
+        self.master.gain().set_value(v.clamp(0.0, 1.0).powi(2));
     }
 
     /// Browsers start audio suspended until a user gesture.

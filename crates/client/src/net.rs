@@ -43,6 +43,8 @@ pub struct Net {
     events: Vec<GameEvent>,
     you: Option<(u32, Actor)>,
     team_refused: bool,
+    /// Centre-screen messages from the server (`ServerMsg::Notice`), not yet shown.
+    notices: Vec<String>,
     /// Round state from the newest snapshot (phase, clock, score, our money).
     pub round: RoundInfo,
 }
@@ -68,6 +70,7 @@ impl Net {
             events: Vec::new(),
             you: None,
             team_refused: false,
+            notices: Vec::new(),
             round: RoundInfo::default(),
         }
     }
@@ -97,6 +100,7 @@ impl Net {
                 }
                 self.team_refused |= refused;
             }
+            ServerMsg::Notice { text } => self.notices.push(text),
         }
         Ok(())
     }
@@ -163,6 +167,15 @@ impl Net {
     /// Ask to join `team` (T, CT or `team::AUTO`) as `skin`; the answer updates `status`.
     pub fn join_team(&mut self, team: u8, skin: u8) {
         self.outgoing.push(ClientMsg::JoinTeam { team, skin }.encode());
+    }
+
+    /// Buy a weapon (def index) or a `sim::protocol::buy` item.
+    pub fn buy(&mut self, item: u8) {
+        self.outgoing.push(ClientMsg::Buy { item }.encode());
+    }
+
+    pub fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notices)
     }
 
     /// Our team (`team::SPEC` until one is chosen, or before connecting).
