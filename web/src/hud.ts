@@ -12,6 +12,10 @@ const DIGIT_X = [0, 23, 47, 70, 95, 119, 144, 169, 192, 216];
 const DIGIT_W = 20;
 const FONT_H = 25;
 const CROSS: Rect = [48, 25, 24, 24];
+const DOLLAR: Rect = [192, 25, 18, 25];
+const PLUS: Rect = [223, 25, 17, 23];
+const MINUS: Rect = [210, 25, 13, 23];
+const STOPWATCH: Rect = [144, 72, 24, 24];
 const AMMO_ICON: Record<string, Rect> = { ak47: [72, 72, 24, 24], m4a1: [0, 96, 24, 24], glock18: [48, 72, 24, 24] };
 const KILL_ICON: Record<string, Rect> = { knife: [192, 0, 48, 16], ak47: [192, 80, 48, 16], glock18: [192, 16, 32, 16], m4a1: [192, 96, 48, 16] };
 const HEADSHOT: Rect = [0, 240, 36, 16];
@@ -19,6 +23,7 @@ const SKULL: Rect = [72, 25, 12, 12];
 
 const YELLOWISH: Rgb = [255, 160, 0];
 const REDISH: Rgb = [250, 0, 0];
+const GREENISH: Rgb = [0, 250, 0];
 const KILL_ICON_RGB: Rgb = [255, 80, 0];
 const MIN_ALPHA = 100;
 /** CS team colours: 0 terrorists, 1 counter-terrorists. */
@@ -73,6 +78,10 @@ export interface HudState {
   clip: number;
   reserve: number;
   weapon: string;
+  /** Null hides it (offline, spectating). */
+  money: number | null;
+  /** Round clock in seconds; null hides it (warmup, bomb planted, round over). */
+  timer: number | null;
 }
 
 export interface KillEntry {
@@ -87,12 +96,16 @@ export class Hud {
   private healthFade = 0;
   private ammoFade = 0;
   private last = { health: -1, clip: -2, reserve: -1, weapon: "" };
+  private lastMoney: number | null = null;
+  /** The last money change and its remaining display time (cl_dll money.cpp shows it for ~2 s). */
+  private moneyDelta = 0;
+  private moneyFade = 0;
   private lastTime = 0;
 
   private constructor(
     private canvas: HTMLCanvasElement,
     private feed: HTMLElement,
-    private sheets: { yellow: HTMLCanvasElement; red: HTMLCanvasElement },
+    private sheets: { yellow: HTMLCanvasElement; red: HTMLCanvasElement; green: HTMLCanvasElement },
     private killIcons: Record<string, string>,
   ) {
     this.ctx = canvas.getContext("2d")!;
@@ -109,7 +122,8 @@ export class Hud {
     const icons = toCanvas(decodeSpr(hud1, KILL_ICON_RGB));
     const killIcons: Record<string, string> = { headshot: crop(icons, HEADSHOT), skull: crop(toCanvas(decodeSpr(hud7, KILL_ICON_RGB)), SKULL) };
     for (const [id, r] of Object.entries(KILL_ICON)) killIcons[id] = crop(icons, r);
-    return new Hud(canvas, feed, { yellow: toCanvas(decodeSpr(hud7, YELLOWISH)), red: toCanvas(decodeSpr(hud7, REDISH)) }, killIcons);
+    const sheet = (rgb: Rgb) => toCanvas(decodeSpr(hud7, rgb));
+    return new Hud(canvas, feed, { yellow: sheet(YELLOWISH), red: sheet(REDISH), green: sheet(GREENISH) }, killIcons);
   }
 
   /** CS draws the 640 sprites 1:1 at 1024×768; scale with the window height. */
@@ -130,10 +144,16 @@ export class Hud {
     const ctx = this.ctx;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, cw, ch);
-    if (!s.alive) return;
     ctx.setTransform(dpr * k, 0, 0, dpr * k, 0, 0);
     const W = this.canvas.clientWidth / k, H = this.canvas.clientHeight / k;
     const y = H - FONT_H - FONT_H / 2;
+    // The round clock shows for the dead too (they watch the round).
+    if (s.timer !== null) this.timer(W / 2, y, s.timer);
+    if (!s.alive) {
+      ctx.globalAlpha = 1;
+      return;
+    }
+    if (s.money !== null) this.money(W, y - FONT_H * 2, s.money, dt);
 
     // Health (health.cpp): brightens on change, fades at 20/s; red and full bright when low.
     const health = Math.max(0, Math.ceil(s.health));
@@ -165,6 +185,61 @@ export class Hud {
     }
     ctx.globalAlpha = 1;
     this.last = { health, clip: s.clip, reserve: s.reserve, weapon: s.weapon };
+  }
+
+  /** Round timer (CS 1.6, bottom centre): stopwatch, minutes, a colon, two-digit seconds. */
+  private timer(cx: number, y: number, seconds: number) {
+    const t = Math.max(0, Math.ceil(seconds));
+    const [m, sec] = [Math.floor(t / 60), t % 60];
+    const sheet = this.sheets.yellow;
+    this.ctx.globalAlpha = MIN_ALPHA / 255 + 0.25;
+    let x = cx - (STOPWATCH[2] + DIGIT_W * 4) / 2;
+    this.sprite(sheet, STOPWATCH, x, y);
+    x += STOPWATCH[2] + DIGIT_W / 2;
+    this.digit(sheet, x, y, m % 10);
+    x += DIGIT_W;
+    this.ctx.fillStyle = `rgb(${YELLOWISH.join(" ")})`;
+    for (const dy of [0.3, 0.65]) this.ctx.fillRect(x + 2, y + FONT_H * dy, 3, 3);
+    x += DIGIT_W / 2;
+    this.digit(sheet, x, y, Math.floor(sec / 10));
+    this.digit(sheet, x + DIGIT_W, y, sec % 10);
+  }
+
+  /** Money (CS 1.6, right, above the ammo): flashes green when it grows and red when spent,
+   * with the change shown under it for a moment. */
+  private money(W: number, y: number, money: number, dt: number) {
+    if (this.lastMoney !== null && money !== this.lastMoney) {
+      this.moneyDelta = money - this.lastMoney;
+      this.moneyFade = 2;
+    }
+    this.lastMoney = money;
+    this.moneyFade = Math.max(0, this.moneyFade - dt);
+    const flash = this.moneyFade > 0 ? (this.moneyDelta > 0 ? this.sheets.green : this.sheets.red) : this.sheets.yellow;
+    const digits = String(Math.max(0, Math.floor(money)));
+    let x = W - DIGIT_W * (digits.length + 1) - DOLLAR[2] - DIGIT_W / 2;
+    this.ctx.globalAlpha = this.moneyFade > 0 ? 1 : MIN_ALPHA / 255 + 0.25;
+    this.sprite(flash, DOLLAR, x, y);
+    x += DOLLAR[2];
+    for (const d of digits) {
+      this.digit(flash, x, y, Number(d));
+      x += DIGIT_W;
+    }
+    if (this.moneyFade > 0) {
+      const sheet = this.moneyDelta > 0 ? this.sheets.green : this.sheets.red;
+      const delta = String(Math.abs(this.moneyDelta));
+      let dx = W - DIGIT_W * (delta.length + 1) - PLUS[2] - DIGIT_W / 2;
+      this.ctx.globalAlpha = Math.min(1, this.moneyFade);
+      this.sprite(sheet, this.moneyDelta > 0 ? PLUS : MINUS, dx, y + FONT_H + 2);
+      dx += PLUS[2];
+      for (const d of delta) {
+        this.digit(sheet, dx, y + FONT_H + 2, Number(d));
+        dx += DIGIT_W;
+      }
+    }
+  }
+
+  private digit(sheet: HTMLCanvasElement, x: number, y: number, d: number) {
+    this.sprite(sheet, [DIGIT_X[d], 0, DIGIT_W, FONT_H], x, y);
   }
 
   private sprite(sheet: HTMLCanvasElement, [sx, sy, w, h]: Rect, x: number, y: number) {

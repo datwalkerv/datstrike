@@ -4,7 +4,7 @@
 
 use sim::player::{Actor, PlayerCmd};
 use sim::pmove::TICK_RATE;
-use sim::protocol::{fnv64, ClientMsg, GameEvent, PlayerSnap, ScoreEntry, ServerMsg, Snapshot, MAX_CMDS, SNAPSHOT_EVERY, VERSION};
+use sim::protocol::{fnv64, ClientMsg, GameEvent, PlayerSnap, RoundInfo, ScoreEntry, ServerMsg, Snapshot, MAX_CMDS, SNAPSHOT_EVERY, VERSION};
 use std::collections::VecDeque;
 
 /// Other players are drawn this far in the past (ticks), so two snapshots usually bracket it.
@@ -42,6 +42,9 @@ pub struct Net {
     pub scores: Vec<ScoreEntry>,
     events: Vec<GameEvent>,
     you: Option<(u32, Actor)>,
+    team_refused: bool,
+    /// Round state from the newest snapshot (phase, clock, score, our money).
+    pub round: RoundInfo,
 }
 
 impl Net {
@@ -64,6 +67,8 @@ impl Net {
             scores: Vec::new(),
             events: Vec::new(),
             you: None,
+            team_refused: false,
+            round: RoundInfo::default(),
         }
     }
 
@@ -86,6 +91,12 @@ impl Net {
             ServerMsg::Pong { client_time } => self.rtt_ms = ((self.clock - client_time) * 1000.0) as f32,
             ServerMsg::Scores(s) => self.scores = s,
             ServerMsg::Snapshot(s) => self.snapshot(s),
+            ServerMsg::Team { team: t, refused } => {
+                if let Status::Connected { team, .. } = &mut self.status {
+                    *team = t;
+                }
+                self.team_refused |= refused;
+            }
         }
         Ok(())
     }
@@ -107,6 +118,7 @@ impl Net {
         if let Some(a) = s.you {
             self.you = Some((s.ack_seq, a));
         }
+        self.round = s.round;
         self.events.extend(s.events);
         if self.events.len() > KEEP_EVENTS {
             self.events.drain(..self.events.len() - KEEP_EVENTS);
@@ -146,6 +158,24 @@ impl Net {
 
     pub fn rename(&mut self, name: &str) {
         self.outgoing.push(ClientMsg::Rename { name: name.to_string() }.encode());
+    }
+
+    /// Ask to join `team` (T, CT or `team::AUTO`) as `skin`; the answer updates `status`.
+    pub fn join_team(&mut self, team: u8, skin: u8) {
+        self.outgoing.push(ClientMsg::JoinTeam { team, skin }.encode());
+    }
+
+    /// Our team (`team::SPEC` until one is chosen, or before connecting).
+    pub fn team(&self) -> u8 {
+        match self.status {
+            Status::Connected { team, .. } => team,
+            _ => sim::protocol::team::SPEC,
+        }
+    }
+
+    /// True once after the server refused a team choice (that team was full).
+    pub fn take_team_refused(&mut self) -> bool {
+        std::mem::take(&mut self.team_refused)
     }
 
     pub fn take_outgoing(&mut self) -> Vec<Vec<u8>> {
@@ -211,7 +241,7 @@ mod tests {
 
     fn snap(tick: u32, x: f32, yaw: f32) -> Vec<u8> {
         let p = PlayerSnap { id: 7, team: 0, model: 0, origin: Vec3::new(x, 0.0, 0.0), velocity: Vec3::ZERO, yaw, pitch: 0.0, ducked: false, alive: true, on_ground: true, reloading: false, weapon: 0, death_seq: 0 };
-        ServerMsg::Snapshot(Snapshot { tick, ack_seq: 0, you: None, players: vec![p], events: vec![] }).encode()
+        ServerMsg::Snapshot(Snapshot { tick, ack_seq: 0, you: None, round: Default::default(), players: vec![p], events: vec![] }).encode()
     }
 
     #[test]

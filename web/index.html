@@ -15,6 +15,7 @@
       <div id="hitmarker" aria-hidden="true"></div>
       <canvas id="hud-sprites" aria-hidden="true"></canvas>
       <div id="dead" role="status" hidden></div>
+      <div id="center" role="status" aria-live="polite"></div>
       <ol id="feed" aria-live="polite" aria-label="Kill feed"></ol>
       <div id="scoreboard" hidden>
         <p id="scoreboard-room"></p>
@@ -102,6 +103,18 @@
         <div class="buttons"><button type="button" class="secondary" id="loading-back" hidden>Back to menu</button></div>
       </section>
 
+      <section data-screen="team" class="vgui" aria-labelledby="team-title" hidden>
+        <header><span id="team-logo" aria-hidden="true"></span><h2 id="team-title">Select your team</h2></header>
+        <div class="vgui-body">
+          <div class="vgui-list" id="team-list"></div>
+          <div class="vgui-info">
+            <div class="vgui-picture" id="team-picture"></div>
+            <p id="team-desc"></p>
+            <p id="team-note" role="alert" hidden></p>
+          </div>
+        </div>
+      </section>
+
       <section data-screen="pause" class="window" aria-labelledby="pause-title" hidden>
         <h2 id="pause-title">Paused</h2>
         <div class="invite" hidden>
@@ -113,7 +126,7 @@
           <button id="pause-settings" type="button">Options</button>
           <button id="quit" type="button" class="secondary">Quit to menu</button>
         </div>
-        <p class="hint">WASD move · Mouse look · Click fire · Right click silencer/stab · R reload · 1–4 weapons · Space jump · Ctrl crouch · Shift walk · Tab scores · P PVS · ` perf · Esc menu</p>
+        <p class="hint">WASD move · Mouse look · Click fire · Right click silencer/stab · R reload · 1–4 weapons · M team · Space jump · Ctrl crouch · Shift walk · Tab scores · P PVS · ` perf · Esc menu</p>
       </section>
     </div>
     <script type="module" src="/src/main.ts"></script>

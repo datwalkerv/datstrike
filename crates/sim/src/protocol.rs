@@ -8,7 +8,7 @@ use crate::pmove::PlayerState;
 use formats::reader::Reader;
 use glam::{Vec2, Vec3};
 
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
 /// Largest message a client may send (the server drops the connection above this).
 pub const MAX_CLIENT_MESSAGE: usize = 4096;
 pub const MAX_NAME: usize = 24;
@@ -23,7 +23,14 @@ pub const SNAPSHOT_EVERY: u32 = 2;
 pub mod team {
     pub const T: u8 = 0;
     pub const CT: u8 = 1;
+    /// Joined but not on a team yet: never alive, not drawn.
+    pub const SPEC: u8 = 2;
+    /// `JoinTeam` only: let the server pick the smaller team.
+    pub const AUTO: u8 = 0xFF;
 }
+
+/// Player skins per team (`PLAYER_MODELS` holds the four T skins, then the four CT skins).
+pub const SKINS: u8 = 4;
 
 /// FNV-1a 64: content hash used to check that client and server load the same map/weapons.
 pub fn fnv64(data: &[u8]) -> u64 {
@@ -41,6 +48,8 @@ pub enum ClientMsg {
     Ping { client_time: f64, rtt_ms: u16 },
     /// Change the player's name mid-game.
     Rename { name: String },
+    /// Join `team` (T, CT or `team::AUTO`) as skin `skin` (0..SKINS). The server answers with `Team`.
+    JoinTeam { team: u8, skin: u8 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -69,6 +78,55 @@ pub enum GameEvent {
     Hit { attacker: u8, victim: u8, group: i8, damage: f32 },
     /// `killer == victim` for falls.
     Kill { killer: u8, victim: u8, weapon: u8, headshot: bool },
+    /// A new round: freeze time begins.
+    RoundStart,
+    /// Freeze time is over ("go go go").
+    RoundLive,
+    /// `winner`: `team::T`, `team::CT`, or `DRAW`; `reason`: one of `end`.
+    RoundEnd { winner: u8, reason: u8 },
+    /// The match is over (`winner` as in RoundEnd); a new one starts after the final scoreboard.
+    MatchEnd { winner: u8 },
+}
+
+/// `RoundEnd` winner when nobody won.
+pub const DRAW: u8 = 2;
+
+/// Why a round ended (`GameEvent::RoundEnd::reason`).
+pub mod end {
+    /// The other team was eliminated.
+    pub const ELIMINATED: u8 = 0;
+    /// The round time ran out with no bomb planted (CT win: "Target saved").
+    pub const TIME: u8 = 1;
+    pub const BOMB_EXPLODED: u8 = 2;
+    pub const BOMB_DEFUSED: u8 = 3;
+    /// Both teams have players now: the match starts.
+    pub const COMMENCING: u8 = 4;
+    /// Both teams died at once.
+    pub const DRAW: u8 = 5;
+}
+
+/// Round phases (`RoundInfo::phase`).
+pub mod phase {
+    /// Until both teams have a player: respawning deathmatch.
+    pub const WARMUP: u8 = 0;
+    pub const FREEZE: u8 = 1;
+    pub const LIVE: u8 = 2;
+    pub const PLANTED: u8 = 3;
+    pub const ROUND_END: u8 = 4;
+    /// The final scoreboard before the match restarts.
+    pub const MATCH_END: u8 = 5;
+}
+
+/// Round state as one receiver sees it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RoundInfo {
+    pub phase: u8,
+    /// Seconds until the phase ends (the round clock while live, the bomb timer once planted).
+    pub time_left: f32,
+    /// Rounds won, indexed by team (T, CT).
+    pub score: [u8; 2],
+    /// The receiver's money.
+    pub money: u16,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -78,6 +136,7 @@ pub struct Snapshot {
     pub ack_seq: u32,
     /// The receiving player's full state after `ack_seq` (prediction resets to it and replays).
     pub you: Option<Actor>,
+    pub round: RoundInfo,
     /// Every other player.
     pub players: Vec<PlayerSnap>,
     /// Events since the previous snapshot.
@@ -92,6 +151,7 @@ pub struct ScoreEntry {
     pub kills: u16,
     pub deaths: u16,
     pub ping_ms: u16,
+    pub alive: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -102,6 +162,9 @@ pub enum ServerMsg {
     Snapshot(Snapshot),
     Pong { client_time: f64 },
     Scores(Vec<ScoreEntry>),
+    /// Answer to `JoinTeam`: the player's team now; `refused` when the chosen team was full
+    /// (CS `mp_limitteams 2`).
+    Team { team: u8, refused: bool },
 }
 
 // ---- writer ----
@@ -227,7 +290,7 @@ fn write_actor(w: &mut W, a: &Actor) {
     let s = &a.state;
     w.vec3(s.origin);
     w.vec3(s.velocity);
-    w.u8(s.on_ground as u8 | (s.ducked as u8) << 1);
+    w.u8(s.on_ground as u8 | (s.ducked as u8) << 1 | (a.frozen as u8) << 2);
     w.u8(s.old_buttons);
     w.f32(a.health);
     w.bool(a.alive);
@@ -290,7 +353,7 @@ fn read_actor(r: &mut R) -> Res<Actor> {
         });
     }
     let loadout = Loadout { weapons, current, punch, next_attack, prev_attack, prev_attack2 };
-    Ok(Actor { state, loadout, health, alive })
+    Ok(Actor { state, loadout, health, alive, frozen: flags & 4 != 0 })
 }
 
 // ---- messages ----
@@ -331,6 +394,11 @@ impl ClientMsg {
                 w.u8(4);
                 w.str(name);
             }
+            ClientMsg::JoinTeam { team, skin } => {
+                w.u8(5);
+                w.u8(*team);
+                w.u8(*skin);
+            }
         }
         w.0
     }
@@ -360,6 +428,13 @@ impl ClientMsg {
             }
             3 => ClientMsg::Ping { client_time: r.f64()?, rtt_ms: r.u16()? },
             4 => ClientMsg::Rename { name: r.str(MAX_NAME * 4)? },
+            5 => {
+                let (t, skin) = (r.u8()?, r.u8()?);
+                if !matches!(t, team::T | team::CT | team::AUTO) || skin >= SKINS {
+                    return Err("bad team or skin".into());
+                }
+                ClientMsg::JoinTeam { team: t, skin }
+            }
             t => return Err(format!("unknown client message {t}")),
         };
         r.end()?;
@@ -393,6 +468,11 @@ impl ServerMsg {
                     }
                     None => w.u8(0),
                 }
+                w.u8(s.round.phase);
+                w.f32(s.round.time_left);
+                w.u8(s.round.score[0]);
+                w.u8(s.round.score[1]);
+                w.u16(s.round.money);
                 w.count(s.players.len());
                 for p in s.players.iter().take(255) {
                     w.u8(p.id);
@@ -431,12 +511,28 @@ impl ServerMsg {
                             w.u8(weapon);
                             w.bool(headshot);
                         }
+                        GameEvent::RoundStart => w.u8(4),
+                        GameEvent::RoundLive => w.u8(5),
+                        GameEvent::RoundEnd { winner, reason } => {
+                            w.u8(6);
+                            w.u8(winner);
+                            w.u8(reason);
+                        }
+                        GameEvent::MatchEnd { winner } => {
+                            w.u8(7);
+                            w.u8(winner);
+                        }
                     }
                 }
             }
             ServerMsg::Pong { client_time } => {
                 w.u8(4);
                 w.f64(*client_time);
+            }
+            ServerMsg::Team { team, refused } => {
+                w.u8(6);
+                w.u8(*team);
+                w.bool(*refused);
             }
             ServerMsg::Scores(list) => {
                 w.u8(5);
@@ -448,6 +544,7 @@ impl ServerMsg {
                     w.u16(e.kills);
                     w.u16(e.deaths);
                     w.u16(e.ping_ms);
+                    w.bool(e.alive);
                 }
             }
         }
@@ -463,6 +560,7 @@ impl ServerMsg {
                 let tick = r.u32()?;
                 let ack_seq = r.u32()?;
                 let you = if r.bool()? { Some(read_actor(&mut r)?) } else { None };
+                let round = RoundInfo { phase: r.u8()?, time_left: r.f32()?, score: [r.u8()?, r.u8()?], money: r.u16()? };
                 let n = r.u8()? as usize;
                 let mut players = Vec::with_capacity(n);
                 for _ in 0..n {
@@ -479,20 +577,25 @@ impl ServerMsg {
                         1 => GameEvent::Shot { player: r.u8()?, weapon: r.u8()?, alt: r.bool()?, origin: r.vec3()?, dir: r.vec3()? },
                         2 => GameEvent::Hit { attacker: r.u8()?, victim: r.u8()?, group: r.u8()? as i8, damage: r.f32()? },
                         3 => GameEvent::Kill { killer: r.u8()?, victim: r.u8()?, weapon: r.u8()?, headshot: r.bool()? },
+                        4 => GameEvent::RoundStart,
+                        5 => GameEvent::RoundLive,
+                        6 => GameEvent::RoundEnd { winner: r.u8()?, reason: r.u8()? },
+                        7 => GameEvent::MatchEnd { winner: r.u8()? },
                         t => return Err(format!("unknown event {t}")),
                     });
                 }
-                ServerMsg::Snapshot(Snapshot { tick, ack_seq, you, players, events })
+                ServerMsg::Snapshot(Snapshot { tick, ack_seq, you, round, players, events })
             }
             4 => ServerMsg::Pong { client_time: r.f64()? },
             5 => {
                 let n = r.u8()? as usize;
                 let mut list = Vec::with_capacity(n);
                 for _ in 0..n {
-                    list.push(ScoreEntry { id: r.u8()?, team: r.u8()?, name: r.str(255)?, kills: r.u16()?, deaths: r.u16()?, ping_ms: r.u16()? });
+                    list.push(ScoreEntry { id: r.u8()?, team: r.u8()?, name: r.str(255)?, kills: r.u16()?, deaths: r.u16()?, ping_ms: r.u16()?, alive: r.bool()? });
                 }
                 ServerMsg::Scores(list)
             }
+            6 => ServerMsg::Team { team: r.u8()?, refused: r.bool()? },
             t => return Err(format!("unknown server message {t}")),
         };
         r.end()?;
@@ -530,25 +633,32 @@ mod tests {
             ClientMsg::Input { view_tick: 12345.375, first_seq: 77, cmds },
             ClientMsg::Ping { client_time: 98765.4321, rtt_ms: 48 },
             ClientMsg::Rename { name: "new näme".into() },
+            ClientMsg::JoinTeam { team: team::AUTO, skin: 3 },
         ];
         let snap = Snapshot {
             tick: 4000,
             ack_seq: 3990,
             you: Some(actor()),
+            round: RoundInfo { phase: phase::PLANTED, time_left: 34.5, score: [7, 9], money: 16000 },
             players: vec![PlayerSnap { id: 3, team: team::CT, model: 2, origin: Vec3::new(1.0, 2.0, 3.0), velocity: Vec3::X * 250.0, yaw: 90.0, pitch: -10.0, ducked: true, alive: false, on_ground: false, reloading: true, weapon: 1, death_seq: 4 }],
             events: vec![
                 GameEvent::Shot { player: 3, weapon: 0, alt: true, origin: Vec3::new(1.0, 2.0, 3.0), dir: Vec3::X },
                 GameEvent::Hit { attacker: 3, victim: 1, group: 1, damage: 143.5 },
                 GameEvent::Kill { killer: 3, victim: 1, weapon: 0, headshot: true },
+                GameEvent::RoundStart,
+                GameEvent::RoundLive,
+                GameEvent::RoundEnd { winner: team::CT, reason: end::BOMB_DEFUSED },
+                GameEvent::MatchEnd { winner: DRAW },
             ],
         };
         let server = vec![
             ServerMsg::Welcome { id: 5, team: team::T, tick: 99, room: "K7QX2".into() },
             ServerMsg::Reject { reason: "map mismatch".into() },
             ServerMsg::Snapshot(snap),
-            ServerMsg::Snapshot(Snapshot { tick: 1, ack_seq: 0, you: None, players: vec![], events: vec![] }),
+            ServerMsg::Snapshot(Snapshot { tick: 1, ack_seq: 0, you: None, round: RoundInfo::default(), players: vec![], events: vec![] }),
             ServerMsg::Pong { client_time: 1.5 },
-            ServerMsg::Scores(vec![ScoreEntry { id: 1, team: 0, name: "a".into(), kills: 3, deaths: 2, ping_ms: 40 }]),
+            ServerMsg::Scores(vec![ScoreEntry { id: 1, team: 0, name: "a".into(), kills: 3, deaths: 2, ping_ms: 40, alive: true }]),
+            ServerMsg::Team { team: team::CT, refused: true },
         ];
         (client, server)
     }
@@ -598,7 +708,7 @@ mod tests {
     #[test]
     fn ten_player_snapshot_size() {
         let p = PlayerSnap { id: 0, team: 0, model: 0, origin: Vec3::ZERO, velocity: Vec3::ZERO, yaw: 0.0, pitch: 0.0, ducked: false, alive: true, on_ground: true, reloading: false, weapon: 0, death_seq: 0 };
-        let s = ServerMsg::Snapshot(Snapshot { tick: 1, ack_seq: 1, you: Some(actor()), players: vec![p; 9], events: vec![GameEvent::Shot { player: 1, weapon: 0, alt: false, origin: Vec3::ZERO, dir: Vec3::X }; 4] });
+        let s = ServerMsg::Snapshot(Snapshot { tick: 1, ack_seq: 1, you: Some(actor()), round: RoundInfo::default(), players: vec![p; 9], events: vec![GameEvent::Shot { player: 1, weapon: 0, alt: false, origin: Vec3::ZERO, dir: Vec3::X }; 4] });
         let n = s.encode().len();
         println!("10-player snapshot: {n} bytes, {:.1} KB/s per client at 32 Hz", n as f32 * 32.0 / 1024.0);
         assert!(n < 700, "{n} bytes");

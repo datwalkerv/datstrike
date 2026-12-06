@@ -5,6 +5,7 @@ import * as assets from "./assets";
 import * as config from "./settings";
 import { menuSounds } from "./menu-sounds";
 import { Hud, TEAM_RGB, type KillEntry } from "./hud";
+import { tgaCanvas } from "./tga";
 import type { ServerEntry } from "../api/servers";
 import weaponsJson from "../../data/weapons.json?raw";
 
@@ -25,10 +26,55 @@ const hud = {
   hit: $<HTMLDivElement>("hitmarker"),
   sprites: $<HTMLCanvasElement>("hud-sprites"),
   dead: $<HTMLDivElement>("dead"),
+  center: $<HTMLDivElement>("center"),
   feed: $<HTMLOListElement>("feed"),
   scoreboard: $<HTMLDivElement>("scoreboard"),
 };
 const weaponIds = (JSON.parse(weaponsJson) as { weapons: { id: string }[] }).weapons.map((w) => w.id);
+
+// ---- teams (protocol `team`: 0 T, 1 CT, 2 spectator, 255 auto) ----
+const SPEC = 2;
+// protocol `phase`
+const PHASE_WARMUP = 0;
+const PHASE_FREEZE = 1;
+const PHASE_LIVE = 2;
+const AUTO = 255;
+/** Class menu per team, in `PLAYER_MODELS` skin order: VGUI picture, CS class name, a short blurb. */
+const CLASSES = [
+  [
+    ["terror", "Phoenix Connexion", "A ruthless Eastern European cell, notorious for its bombings."],
+    ["leet", "L337 Krew", "Middle Eastern bank robbers turned hired guns, fast and fearless."],
+    ["arctic", "Arctic Avengers", "A Swedish faction in white winter gear, at home in the cold."],
+    ["guerilla", "Guerilla Warfare", "Jungle fighters from the Middle East, used to fighting on their own terms."],
+  ],
+  [
+    ["urban", "SEAL Team 6", "The US Navy's elite counter-terrorism unit, ready to deploy worldwide."],
+    ["gsg9", "GSG-9", "Germany's federal police tactical unit, formed after the 1972 Munich crisis."],
+    ["sas", "SAS", "The British Special Air Service, veterans of the 1980 Iranian Embassy siege."],
+    ["gign", "GIGN", "France's gendarmerie intervention group, specialists in hostage rescue."],
+  ],
+] as const;
+const vguiUrls = import.meta.glob<string>("@ui/vgui/*.tga", { query: "?url", import: "default", eager: true });
+const vguiCache = new Map<string, Promise<HTMLCanvasElement>>();
+/** A canvas with the CS VGUI picture `name` (gfx/vgui/<name>.tga), filled in once decoded;
+ * `tint` recolours it keeping its alpha (the CS logo is drawn in the menu's amber). */
+function vgui(name: string, tint?: string): HTMLCanvasElement {
+  const c = document.createElement("canvas");
+  const url = Object.entries(vguiUrls).find(([k]) => k.endsWith(`/${name}.tga`))?.[1];
+  if (!url) return c;
+  if (!vguiCache.has(url)) vguiCache.set(url, tgaCanvas(url));
+  vguiCache.get(url)!.then((src) => {
+    [c.width, c.height] = [src.width, src.height];
+    const g = c.getContext("2d")!;
+    g.drawImage(src, 0, 0);
+    if (tint) {
+      g.globalCompositeOperation = "source-in";
+      g.fillStyle = tint;
+      g.fillRect(0, 0, c.width, c.height);
+    }
+  }, (e) => console.warn(`vgui/${name}.tga`, e));
+  return c;
+}
 // The HUD sprite sheets load at boot alongside the engine.
 const hudReady = Hud.load(hud.sprites, hud.feed);
 
@@ -38,7 +84,7 @@ const input = new Input(canvas);
 let game: { engine: Engine; ws: WebSocket | null } | null = null;
 
 // ---- screens ----
-type Screen = "main" | "settings" | "loading" | "pause";
+type Screen = "main" | "settings" | "loading" | "pause" | "team";
 /** "game" while the overlay is hidden and the player is in control. */
 let current: Screen | "game" = "main";
 /** Where Settings/Servers' Back returns to. */
@@ -307,9 +353,10 @@ $("reset-settings").onclick = () => {
 };
 $("fullscreen").onclick = () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()).catch(() => {});
 
-interface ScoreRow { id: number; team: number; name: string; kills: number; deaths: number; ping: number; me: boolean }
+interface ScoreRow { id: number; team: number; name: string; kills: number; deaths: number; ping: number; me: boolean; alive: boolean }
 
-function drawScoreboard(json: string) {
+/** `score`: rounds won by T and CT (shown in the team rows, as in CS 1.6). */
+function drawScoreboard(json: string, score: ArrayLike<number> = [0, 0]) {
   const rows = JSON.parse(json) as ScoreRow[];
   const body = hud.scoreboard.querySelector("tbody")!;
   const cells = (tr: HTMLTableRowElement, values: (string | number)[]) => {
@@ -327,8 +374,8 @@ function drawScoreboard(json: string) {
       if (!members.length) return [];
       const head = cells(document.createElement("tr"), [
         `${team === 1 ? "Counter-Terrorists" : "Terrorists"}  ·  ${members.length} player${members.length > 1 ? "s" : ""}`,
-        members.reduce((n, r) => n + r.kills, 0),
-        members.reduce((n, r) => n + r.deaths, 0),
+        score[team],
+        "",
         "",
       ]);
       head.className = "team";
@@ -336,9 +383,10 @@ function drawScoreboard(json: string) {
       return [
         head,
         ...members.map((r) => {
-          const tr = cells(document.createElement("tr"), [r.name, r.kills, r.deaths, r.ping]);
+          const tr = cells(document.createElement("tr"), [r.alive ? r.name : `${r.name}  · Dead`, r.kills, r.deaths, r.ping]);
+          if (!r.alive) tr.classList.add("dead");
           tr.style.color = TEAM_RGB[team];
-          if (r.me) tr.className = "me";
+          if (r.me) tr.classList.add("me");
           return tr;
         }),
       ];
@@ -428,11 +476,24 @@ function csCrosshair(weapon: string, clip: number, alt: number, speed: number, o
 }
 
 /** Update the HUD from `Engine::hud()`: see crates/client/src/web/mod.rs for the layout. */
-function drawHud(view: Hud, h: Float32Array | number[], weapon: string, now: number) {
+/** `round`: `Engine::round_state()` when online, else null (offline practice has no rounds). */
+function drawHud(view: Hud, h: Float32Array | number[], weapon: string, now: number, spectating: boolean, round: Float32Array | null, watching: string) {
   const [health, alive, clip, reserve, , , , , hit, respawnIn, alt, speed, onGround, ducked] = h;
-  view.draw({ health, alive: alive > 0, clip, reserve, weapon }, now);
+  const phase = round?.[0] ?? PHASE_WARMUP;
+  const timed = phase === PHASE_FREEZE || phase === PHASE_LIVE;
+  view.draw({ health, alive: alive > 0, clip, reserve, weapon, money: round ? round[4] : null, timer: timed ? round![1] : null }, now);
   hud.dead.hidden = alive > 0;
-  if (!alive) setText(hud.dead, `You died · respawning in ${Math.ceil(respawnIn)}`);
+  if (!alive)
+    setText(
+      hud.dead,
+      spectating
+        ? "Spectating · press M to join a team"
+        : phase === PHASE_WARMUP
+          ? `You died · respawning in ${Math.ceil(respawnIn)}`
+          : watching
+            ? `Spectating ${watching} · click for the next teammate`
+            : "You died · wait for the next round",
+    );
   hud.crosshair.hidden = !alive;
   const dpr = canvas.width / canvas.clientWidth;
   const dt = Math.min(0.1, Math.max(0, (now - xh.last) / 1000));
@@ -515,9 +576,75 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
     engine.resume_audio();
     input.lock().catch(() => {});
   };
-  play.onclick = start;
-  $("resume").onclick = start;
-  canvas.onclick = start;
+
+  // Team and class menus (online), laid out like CS 1.6's VGUI: numbered buttons on the left, the
+  // hovered choice's picture and blurb on the right. Picking a class sends JoinTeam and resumes.
+  const teamList = $("team-list");
+  const teamPicture = $("team-picture");
+  const teamDesc = $("team-desc");
+  const teamNote = $("team-note");
+  const spectating = () => !!server && engine.net_team() === SPEC;
+  $("team-logo").replaceChildren(vgui("CS_logo", "#ffb400"));
+  type Item = { key: number; label: string; picture?: string; desc?: string; act: () => void } | "gap";
+  const preview = (picture?: string, desc = "") => {
+    teamPicture.replaceChildren(...(picture ? [vgui(picture)] : []));
+    teamPicture.hidden = !picture;
+    teamDesc.textContent = desc;
+  };
+  const menu = (title: string, items: Item[]) => {
+    $("team-title").textContent = title;
+    const buttons = items.map((it) => {
+      if (it === "gap") return Object.assign(document.createElement("div"), { className: "gap" });
+      const b = document.createElement("button");
+      b.type = "button";
+      b.dataset.key = String(it.key);
+      b.textContent = `${it.key} ${it.label}`;
+      b.onclick = it.act;
+      b.onmouseenter = b.onfocus = () => preview(it.picture, it.desc);
+      return b;
+    });
+    if (!spectating()) {
+      const cancel = Object.assign(document.createElement("button"), { type: "button", className: "cancel", textContent: "Cancel" });
+      cancel.onclick = start;
+      buttons.push(cancel);
+    }
+    teamList.replaceChildren(...buttons);
+    const first = items.find((it) => it !== "gap");
+    preview(first?.picture, first?.desc);
+    teamList.querySelector("button")?.focus();
+  };
+  const randomSkin = () => Math.floor(Math.random() * CLASSES[0].length);
+  const choose = (team: number, skin: number) => {
+    engine.net_join_team(team, skin);
+    start();
+  };
+  const pickTeam = (team: number) => {
+    if (team === AUTO) return choose(AUTO, randomSkin());
+    // CS numbers the CT auto-select 6 (5 is the VIP on as_ maps).
+    const auto = team ? 6 : 5;
+    menu("Choose a class", [
+      ...CLASSES[team].map(([picture, label, desc], i) => ({ key: i + 1, label, picture, desc, act: () => choose(team, i) })),
+      "gap",
+      { key: auto, label: "Auto-select", picture: team ? "ct_random" : "t_random", desc: "Pick a random class.", act: () => choose(team, randomSkin()) },
+    ]);
+  };
+  const openTeamMenu = (note = "") => {
+    menu("Select your team", [
+      { key: 1, label: "Terrorist Forces", picture: "terror", desc: "Plant the bomb at a bomb site, or eliminate the Counter-Terrorists.", act: () => pickTeam(0) },
+      { key: 2, label: "CT Forces", picture: "urban", desc: "Stop the bomb from being planted, defuse it, or eliminate the Terrorists.", act: () => pickTeam(1) },
+      "gap",
+      { key: 5, label: "Auto-select", picture: "t_random", desc: "Join the team with fewer players.", act: () => pickTeam(AUTO) },
+    ]);
+    teamNote.hidden = !note;
+    teamNote.textContent = note;
+    show("team"); // before releasing the mouse, so the pause menu doesn't open
+    if (input.locked) document.exitPointerLock();
+  };
+  const resume = () => (spectating() ? openTeamMenu() : start());
+
+  play.onclick = () => (server ? (engine.resume_audio(), openTeamMenu()) : start());
+  $("resume").onclick = resume;
+  canvas.onclick = resume;
   // Keys the browser keeps for itself outside fullscreen (Ctrl+W) ask before leaving a game.
   addEventListener("beforeunload", (e) => quitting || e.preventDefault());
   document.addEventListener("pointerlockchange", () => {
@@ -529,10 +656,12 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
     if (e.code === "KeyV" && input.locked) engine.set_noclip(!engine.noclip());
     const slot = /^Digit([1-9])$/.exec(e.code);
     if (slot && input.locked) engine.select_weapon(Number(slot[1]) - 1);
+    if (slot && current === "team") teamList.querySelector<HTMLButtonElement>(`button[data-key="${slot[1]}"]`)?.click();
+    if (e.code === "KeyM" && input.locked && server) openTeamMenu();
     if (e.code === "Backquote") hud.fps.style.visibility = (perfEl.hidden = !perfEl.hidden) ? "" : "hidden";
     if (e.code === "Tab" && input.locked) {
       e.preventDefault();
-      if (!e.repeat) drawScoreboard(engine.scores_json());
+      if (!e.repeat) drawScoreboard(engine.scores_json(), engine.round_state().subarray(2, 4));
       hud.scoreboard.hidden = false;
     }
   });
@@ -543,6 +672,7 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
 
   let last = performance.now();
   let nextOverlay = 0;
+  let centerUntil = 0;
   const frame = (now: number) => {
     const dt = (now - last) / 1000;
     last = now;
@@ -551,7 +681,17 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
     const t0 = performance.now();
     engine.frame(dt, input.takeButtons(), yaw, pitch);
     perf.record(dt * 1000, performance.now() - t0);
-    drawHud(hudView, engine.hud(), weaponIds[engine.current_weapon()] ?? "", now);
+    const round = server ? engine.round_state() : null;
+    drawHud(hudView, engine.hud(), weaponIds[engine.current_weapon()] ?? "", now, spectating(), round, engine.spectating_name());
+    for (const c of engine.take_center()) {
+      setText(hud.center, c);
+      centerUntil = now + 5000;
+    }
+    if (centerUntil && now >= centerUntil) {
+      setText(hud.center, "");
+      centerUntil = 0;
+    }
+    if (engine.net_take_team_refused()) openTeamMenu("That team is full: pick the other one or Auto-Select.");
     for (const k of engine.take_feed()) hudView.pushKill(JSON.parse(k) as KillEntry);
     if (ws?.readyState === WebSocket.OPEN) for (const m of engine.net_take()) ws.send(m);
     if (!roomShown && server && engine.net_room()) {
@@ -565,7 +705,7 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
       setText(hud.fps, `${s.fps.toFixed(0)} fps`);
       const st = engine.stats();
       const heap = jsHeapMB();
-      if (!hud.scoreboard.hidden) drawScoreboard(engine.scores_json());
+      if (!hud.scoreboard.hidden) drawScoreboard(engine.scores_json(), engine.round_state().subarray(2, 4));
       const net = st[14]
         ? `\nnet ping ${st[15].toFixed(0)} ms  snapshots ${st[16]}  gaps ${st[17]}  pred err ${st[18].toFixed(2)}`
         : server

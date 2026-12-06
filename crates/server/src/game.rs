@@ -8,7 +8,8 @@ use sim::player::{run_cmd, time_of, Actor, PlayerCmd};
 use sim::playeranim::{death_sequence, AnimInput, AnimScratch, PlayerAnim, DEATH_SEQUENCES};
 use sim::pmove::{TICK_DT, TICK_RATE};
 use sim::solids::WithPlayers;
-use sim::protocol::{team, ClientMsg, GameEvent, PlayerSnap, ScoreEntry, ServerMsg, Snapshot, MAX_NAME, MAX_PLAYERS, SNAPSHOT_EVERY, VERSION};
+use crate::rules::{Action, Rules, KILL_REWARD, MAX_MONEY, START_MONEY};
+use sim::protocol::{phase, team, ClientMsg, GameEvent, PlayerSnap, RoundInfo, ScoreEntry, ServerMsg, Snapshot, MAX_NAME, MAX_PLAYERS, SKINS, SNAPSHOT_EVERY, VERSION};
 use sim::trace::Collide;
 use sim::weapons::WeaponDef;
 use std::collections::{BTreeMap, VecDeque};
@@ -23,12 +24,14 @@ const MAX_CMDS_PER_TICK: usize = 8;
 const MAX_QUEUE: usize = 128;
 /// Kill-feed / weapon id used for falls.
 pub const WORLD: u8 = 255;
+/// CS `mp_limitteams`: how many players one team may have more than the other.
+const LIMIT_TEAMS: usize = 2;
 
 /// Everything the server loads once: collision, weapons, player models (for hitboxes), spawns.
 pub struct Assets {
     pub world: Box<dyn Collide + Send>,
     pub defs: Vec<WeaponDef>,
-    /// Indexed by the model number sent to clients: terror, leet (T), urban, gign (CT).
+    /// Indexed by the model number sent to clients (`sim::player::PLAYER_MODELS`).
     pub models: Vec<Mdl>,
     /// Spawn points per team.
     pub spawns: [Vec<Vec3>; 2],
@@ -52,6 +55,8 @@ struct History {
 struct Player {
     name: String,
     team: u8,
+    /// Chosen skin (0..SKINS); `model` follows it at the next spawn.
+    skin: u8,
     model: u8,
     actor: Actor,
     /// Highest command sequence received / applied.
@@ -68,6 +73,7 @@ struct Player {
     kills: u16,
     deaths: u16,
     ping_ms: u16,
+    money: u32,
 }
 
 pub struct Game {
@@ -79,6 +85,7 @@ pub struct Game {
     spawn_cursor: [usize; 2],
     scratch: AnimScratch,
     bones: Vec<Vec<Mat4>>,
+    rules: Rules,
 }
 
 fn clean_name(raw: &str) -> String {
@@ -99,7 +106,7 @@ fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
 impl Game {
     /// `a` is shared by every room on the server.
     pub fn new(a: Rc<Assets>) -> Game {
-        Game { a, players: BTreeMap::new(), tick: 0, events: Vec::new(), rng: 0x1234_5678, spawn_cursor: [0, 0], scratch: AnimScratch::default(), bones: Vec::new() }
+        Game { a, players: BTreeMap::new(), tick: 0, events: Vec::new(), rng: 0x1234_5678, spawn_cursor: [0, 0], scratch: AnimScratch::default(), bones: Vec::new(), rules: Rules::default() }
     }
 
     pub fn player_count(&self) -> usize {
@@ -144,17 +151,18 @@ impl Game {
             return Err("weapon data differs from the server's".into());
         }
         let id = (0..MAX_PLAYERS as u8).find(|i| !self.players.contains_key(i)).ok_or("server full")?;
-        let count = |t| self.players.values().filter(|p| p.team == t).count();
-        let team = if count(team::T) <= count(team::CT) { team::T } else { team::CT };
         let name = self.unique_name(name, id);
-        let origin = self.spawn_point(team);
-        let actor = Actor::spawn(&*self.a.world, origin, &self.a.defs);
+        // Spectating until the player picks a team (`JoinTeam`).
+        let team = team::SPEC;
+        let mut actor = Actor::spawn(&*self.a.world, self.a.spawns[0].first().copied().unwrap_or_default(), &self.a.defs);
+        actor.alive = false;
         self.players.insert(
             id,
             Player {
                 name,
                 team,
-                model: team * 2 + id % 2,
+                skin: 0,
+                model: 0,
                 actor,
                 last_queued: 0,
                 last_seq: 0,
@@ -169,6 +177,7 @@ impl Game {
                 kills: 0,
                 deaths: 0,
                 ping_ms: 0,
+                money: START_MONEY,
             },
         );
         Ok((id, ServerMsg::Welcome { id, team, tick: self.tick, room: String::new() }))
@@ -184,6 +193,38 @@ impl Game {
         }
     }
 
+    /// Move `id` to `want` (T, CT or AUTO) with `skin`. CS rules: a team may not get more than
+    /// `LIMIT_TEAMS` players ahead (`mp_limitteams`); switching while alive is a suicide; the skin
+    /// shows from the next spawn; a spectator spawns at once in warmup or freeze time, otherwise
+    /// at the next round.
+    fn join_team(&mut self, id: u8, want: u8, skin: u8) -> Option<ServerMsg> {
+        let current = self.players.get(&id)?.team;
+        let count = |t| self.players.iter().filter(|(&o, p)| o != id && p.team == t).count();
+        let (t, ct) = (count(team::T), count(team::CT));
+        let want = if want == team::AUTO { if t <= ct { team::T } else { team::CT } } else { want };
+        let (mine, other) = if want == team::T { (t, ct) } else { (ct, t) };
+        if want != current && mine >= other + LIMIT_TEAMS {
+            return Some(ServerMsg::Team { team: current, refused: true });
+        }
+        let p = self.players.get_mut(&id)?;
+        p.skin = skin;
+        if want == current {
+            return Some(ServerMsg::Team { team: current, refused: false });
+        }
+        let alive = p.actor.alive;
+        p.team = want;
+        if current == team::SPEC {
+            if self.rules.spawning() {
+                self.respawn(id, false);
+            }
+        } else if alive {
+            p.actor.damage(f32::INFINITY);
+            let variant = self.random();
+            self.kill(id, id, WORLD, 0, false, variant);
+        }
+        Some(ServerMsg::Team { team: want, refused: false })
+    }
+
     pub fn leave(&mut self, id: u8) {
         self.players.remove(&id);
     }
@@ -195,9 +236,12 @@ impl Game {
             self.players.get_mut(&id)?.name = name;
             return None;
         }
+        if let ClientMsg::JoinTeam { team, skin } = m {
+            return self.join_team(id, team, skin);
+        }
         let p = self.players.get_mut(&id)?;
         match m {
-            ClientMsg::Hello { .. } | ClientMsg::Rename { .. } => None,
+            ClientMsg::Hello { .. } | ClientMsg::Rename { .. } | ClientMsg::JoinTeam { .. } => None,
             ClientMsg::Ping { client_time, rtt_ms } => {
                 p.ping_ms = rtt_ms;
                 Some(ServerMsg::Pong { client_time })
@@ -312,8 +356,12 @@ impl Game {
             v.anim.die(&self.a.models[v.model as usize], DEATH_SEQUENCES[v.death_seq as usize]);
         }
         if killer != victim {
+            let rewarded = self.rules.phase != phase::WARMUP;
             if let Some(k) = self.players.get_mut(&killer) {
                 k.kills += 1;
+                if rewarded {
+                    k.money = (k.money + KILL_REWARD).min(MAX_MONEY);
+                }
             }
         }
         self.events.push(GameEvent::Kill { killer, victim, weapon, headshot: hit_group == group::HEAD });
@@ -364,18 +412,75 @@ impl Game {
         }
     }
 
-    fn respawn(&mut self, id: u8) {
-        let Some(team) = self.players.get(&id).map(|p| p.team) else { return };
+    /// Put `id` at a free spawn of its team with full health, frozen during freeze time.
+    /// `keep_loadout`: a round survivor keeps its weapons and ammo (CS).
+    fn respawn(&mut self, id: u8, keep_loadout: bool) {
+        let Some(team) = self.players.get(&id).map(|p| p.team).filter(|&t| t != team::SPEC) else { return };
         let origin = self.spawn_point(team);
         let mut actor = Actor::spawn(&*self.a.world, origin, &self.a.defs);
+        actor.frozen = self.rules.phase == phase::FREEZE;
         let p = self.players.get_mut(&id).expect("present");
-        // Keep the player's clock: weapon timers are measured in its command sequence.
-        let mut ev = Vec::new();
-        actor.loadout.current = usize::MAX;
-        actor.loadout.select(&self.a.defs, p.last_cmd.weapon as usize, time_of(p.last_seq), &mut ev);
+        if keep_loadout {
+            actor.loadout = p.actor.loadout.clone();
+        } else {
+            // Keep the player's clock: weapon timers are measured in its command sequence.
+            let mut ev = Vec::new();
+            actor.loadout.current = usize::MAX;
+            actor.loadout.select(&self.a.defs, p.last_cmd.weapon as usize, time_of(p.last_seq), &mut ev);
+        }
         p.actor = actor;
+        p.model = team * SKINS + p.skin;
         p.died_tick = None;
         p.anim = PlayerAnim::default();
+    }
+
+    /// Feed the round rules the team counts and apply what they decide.
+    fn run_rules(&mut self) {
+        let (mut players, mut alive) = ([0; 2], [0; 2]);
+        for p in self.players.values().filter(|p| p.team != team::SPEC) {
+            players[p.team as usize] += 1;
+            alive[p.team as usize] += p.actor.alive as usize;
+        }
+        for action in self.rules.tick(self.tick, players, alive) {
+            match action {
+                Action::StartRound { new_match, swap } => {
+                    self.spawn_cursor = [0, 0];
+                    // Who keeps their loadout is decided first; then everyone leaves the map so
+                    // nobody's old position blocks a spawn point.
+                    let mut placing = Vec::new();
+                    for (&id, p) in self.players.iter_mut().filter(|(_, p)| p.team != team::SPEC) {
+                        if swap {
+                            p.team = 1 - p.team;
+                        }
+                        if new_match || swap {
+                            p.money = START_MONEY;
+                        }
+                        if new_match {
+                            (p.kills, p.deaths) = (0, 0);
+                        }
+                        placing.push((id, p.actor.alive && !new_match && !swap));
+                        p.actor.alive = false;
+                    }
+                    for (id, keep) in placing {
+                        self.respawn(id, keep);
+                    }
+                    self.events.push(GameEvent::RoundStart);
+                }
+                Action::Live => {
+                    for p in self.players.values_mut() {
+                        p.actor.frozen = false;
+                    }
+                    self.events.push(GameEvent::RoundLive);
+                }
+                Action::EndRound { winner, reason, money } => {
+                    for p in self.players.values_mut().filter(|p| p.team != team::SPEC) {
+                        p.money = (p.money + money[p.team as usize]).min(MAX_MONEY);
+                    }
+                    self.events.push(GameEvent::RoundEnd { winner, reason });
+                }
+                Action::MatchEnd { winner } => self.events.push(GameEvent::MatchEnd { winner }),
+            }
+        }
     }
 
     /// Advance one tick; returns (player id, message) pairs to send.
@@ -385,11 +490,14 @@ impl Game {
         for &id in &ids {
             self.run_commands(id);
         }
-        for &id in &ids {
-            if self.players[&id].died_tick.is_some_and(|d| self.tick - d >= RESPAWN_TICKS) {
-                self.respawn(id);
+        if self.rules.phase == phase::WARMUP {
+            for &id in &ids {
+                if self.players[&id].died_tick.is_some_and(|d| self.tick - d >= RESPAWN_TICKS) {
+                    self.respawn(id, false);
+                }
             }
         }
+        self.run_rules();
         // Animation clocks and lag-compensation history.
         let tick = self.tick;
         for p in self.players.values_mut() {
@@ -418,6 +526,7 @@ impl Game {
             let all: Vec<PlayerSnap> = self
                 .players
                 .iter()
+                .filter(|(_, p)| p.team != team::SPEC)
                 .map(|(&id, p)| PlayerSnap {
                     id,
                     team: p.team,
@@ -435,13 +544,15 @@ impl Game {
                 })
                 .collect();
             let events = std::mem::take(&mut self.events);
+            let round = RoundInfo { phase: self.rules.phase, time_left: self.rules.time_left(self.tick), score: self.rules.score, money: 0 };
             for (&id, p) in &self.players {
                 let players = all.iter().filter(|s| s.id != id).cloned().collect();
-                out.push((id, ServerMsg::Snapshot(Snapshot { tick: self.tick, ack_seq: p.last_seq, you: Some(p.actor.clone()), players, events: events.clone() })));
+                let round = RoundInfo { money: p.money.min(u16::MAX as u32) as u16, ..round };
+                out.push((id, ServerMsg::Snapshot(Snapshot { tick: self.tick, ack_seq: p.last_seq, you: Some(p.actor.clone()), round, players, events: events.clone() })));
             }
         }
         if self.tick.is_multiple_of(TICK_RATE) {
-            let scores: Vec<ScoreEntry> = self.players.iter().map(|(&id, p)| ScoreEntry { id, team: p.team, name: p.name.clone(), kills: p.kills, deaths: p.deaths, ping_ms: p.ping_ms }).collect();
+            let scores: Vec<ScoreEntry> = self.players.iter().map(|(&id, p)| ScoreEntry { id, team: p.team, name: p.name.clone(), kills: p.kills, deaths: p.deaths, ping_ms: p.ping_ms, alive: p.actor.alive }).collect();
             for &id in self.players.keys() {
                 out.push((id, ServerMsg::Scores(scores.clone())));
             }
@@ -461,8 +572,9 @@ pub(crate) mod tests {
 
     pub(crate) fn assets() -> Option<Assets> {
         let mut models = Vec::new();
-        for m in ["terror", "leet", "urban", "gign"] {
-            let p = format!("{}/../../assets/models/players/{m}/{m}.mdl", env!("CARGO_MANIFEST_DIR"));
+        for f in sim::player::PLAYER_MODELS {
+            let m = f.trim_end_matches(".mdl");
+            let p = format!("{}/../../assets/models/players/{m}/{f}", env!("CARGO_MANIFEST_DIR"));
             let Ok(d) = std::fs::read(&p) else {
                 eprintln!("SKIP: {p}");
                 return None;
@@ -483,6 +595,20 @@ pub(crate) mod tests {
 
     pub(crate) fn hello(name: &str) -> ClientMsg {
         ClientMsg::Hello { version: VERSION, map_hash: 1, weapons_hash: 2, name: name.into(), room: String::new() }
+    }
+
+    /// Tick through "Game commencing" and freeze time until the round is live.
+    fn go_live(g: &mut Game) {
+        while g.rules.phase != phase::LIVE {
+            g.tick();
+        }
+    }
+
+    /// Join and auto-pick a team (T, CT, T, ... like the old auto-balance); returns the id.
+    fn enter(g: &mut Game, name: &str) -> u8 {
+        let (id, _) = g.join(&hello(name)).unwrap();
+        assert!(matches!(g.message(id, ClientMsg::JoinTeam { team: team::AUTO, skin: 0 }), Some(ServerMsg::Team { refused: false, .. })));
+        id
     }
 
     /// Send one command per tick for `ticks` ticks from each listed player; returns all events.
@@ -515,8 +641,12 @@ pub(crate) mod tests {
         assert!(g.join(&ClientMsg::Hello { version: VERSION, map_hash: 7, weapons_hash: 2, name: "x".into(), room: String::new() }).is_err());
         let (a, wa) = g.join(&hello("alice")).unwrap();
         let (b, _) = g.join(&hello("alice")).unwrap();
-        assert_eq!(wa, ServerMsg::Welcome { id: a, team: team::T, tick: 0, room: String::new() });
-        assert_eq!((g.players[&a].team, g.players[&b].team), (team::T, team::CT));
+        assert_eq!(wa, ServerMsg::Welcome { id: a, team: team::SPEC, tick: 0, room: String::new() });
+        assert!(!g.players[&a].actor.alive, "spectators are not in the world");
+        assert_eq!(g.message(a, ClientMsg::JoinTeam { team: team::AUTO, skin: 2 }), Some(ServerMsg::Team { team: team::T, refused: false }));
+        assert_eq!(g.message(b, ClientMsg::JoinTeam { team: team::AUTO, skin: 1 }), Some(ServerMsg::Team { team: team::CT, refused: false }));
+        assert!(g.players[&a].actor.alive, "joining from spectator spawns at once");
+        assert_eq!((g.players[&a].model, g.players[&b].model), (2, SKINS + 1), "model = team * SKINS + skin");
         assert_ne!(g.players[&a].name, g.players[&b].name, "names are made unique");
         let (c, _) = g.join(&hello("\u{7}  ")).unwrap();
         assert_eq!(g.players[&c].name, "player");
@@ -529,6 +659,52 @@ pub(crate) mod tests {
         assert_eq!(g.players[&c].name, format!("alice({c})"));
     }
 
+    #[test]
+    fn joining_mid_round_waits_for_the_next_round() {
+        let Some(a) = assets() else { return };
+        let mut g = Game::new(Rc::new(a));
+        let t = enter(&mut g, "t");
+        enter(&mut g, "ct");
+        go_live(&mut g);
+        assert!(!g.players[&t].actor.frozen);
+        let late = enter(&mut g, "late");
+        assert!(!g.players[&late].actor.alive, "joined while live: spectate until the next round");
+        // Time runs out: CT wins; the next round spawns the latecomer, frozen.
+        while g.rules.phase != phase::FREEZE {
+            g.tick();
+        }
+        assert!(g.players[&late].actor.alive && g.players[&late].actor.frozen);
+        assert_eq!(g.rules.score, [0, 1]);
+    }
+
+    #[test]
+    fn team_limits_and_switching() {
+        let Some(a) = assets() else { return };
+        let mut g = Game::new(Rc::new(a));
+        let join_t = |g: &mut Game, name: &str| {
+            let (id, _) = g.join(&hello(name)).unwrap();
+            (id, g.message(id, ClientMsg::JoinTeam { team: team::T, skin: 0 }))
+        };
+        let (t1, _) = join_t(&mut g, "t1");
+        let (_, r) = join_t(&mut g, "t2");
+        assert_eq!(r, Some(ServerMsg::Team { team: team::T, refused: false }));
+        // 2 T vs 0 CT: a third T would be 3 ahead (limit 2).
+        let (t3, r) = join_t(&mut g, "t3");
+        assert_eq!(r, Some(ServerMsg::Team { team: team::SPEC, refused: true }));
+        assert_eq!(g.message(t3, ClientMsg::JoinTeam { team: team::AUTO, skin: 3 }), Some(ServerMsg::Team { team: team::CT, refused: false }));
+        // Switching while alive is a suicide; the new team and skin apply at the respawn.
+        let deaths = g.players[&t1].deaths;
+        assert_eq!(g.message(t1, ClientMsg::JoinTeam { team: team::CT, skin: 1 }), Some(ServerMsg::Team { team: team::CT, refused: false }));
+        assert!(!g.players[&t1].actor.alive);
+        assert_eq!(g.players[&t1].deaths, deaths + 1);
+        for _ in 0..RESPAWN_TICKS + 1 {
+            g.tick();
+        }
+        assert!(g.players[&t1].actor.alive);
+        assert_eq!(g.players[&t1].model, SKINS + 1);
+        assert!(g.players[&t1].actor.state.origin.x > 400.0, "respawned at a CT spawn");
+    }
+
     /// T at x=0 looks east (yaw 0) at the CT 500 units away, aiming at the chest (eye level is the neck).
     fn aim_east(id: u8, _seq: u32, shooter: u8, fire: bool) -> PlayerCmd {
         let attack = if id == shooter && fire { buttons::ATTACK } else { 0 };
@@ -539,8 +715,9 @@ pub(crate) mod tests {
     fn players_cannot_walk_through_each_other() {
         let Some(a) = assets() else { return };
         let mut g = Game::new(Rc::new(a));
-        let (t, _) = g.join(&hello("t")).unwrap();
-        let (ct, _) = g.join(&hello("ct")).unwrap();
+        let t = enter(&mut g, "t");
+        let ct = enter(&mut g, "ct");
+        go_live(&mut g);
         // Walk head-on for 4 s: without collision they would pass each other.
         play(&mut g, 256, |id, s| PlayerCmd { forward: 1.0, ..aim_east(id, s, t, false) }, &[t, ct], 0.0);
         let (tx, ctx) = (g.players[&t].actor.state.origin.x, g.players[&ct].actor.state.origin.x);
@@ -548,27 +725,36 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn shooting_damages_kills_scores_and_respawns() {
+    fn shooting_damages_kills_scores_and_ends_the_round() {
         let Some(a) = assets() else { return };
         let mut g = Game::new(Rc::new(a));
-        let (t, _) = g.join(&hello("t")).unwrap();
-        let (ct, _) = g.join(&hello("ct")).unwrap();
+        let t = enter(&mut g, "t");
+        let ct = enter(&mut g, "ct");
+        go_live(&mut g);
         play(&mut g, 64, |id, s| aim_east(id, s, t, false), &[t, ct], 0.0); // deploy time
         let events = play(&mut g, 128, |id, s| aim_east(id, s, t, true), &[t, ct], 0.0);
         assert!(events.iter().any(|e| matches!(e, GameEvent::Hit { attacker, victim, .. } if *attacker == t && *victim == ct)), "{events:?}");
         assert!(events.iter().any(|e| matches!(e, GameEvent::Kill { killer, victim, .. } if *killer == t && *victim == ct)));
         assert!(!g.players[&ct].actor.alive);
         assert_eq!((g.players[&t].kills, g.players[&ct].deaths), (1, 1));
+        // The CT team is eliminated: T wins the round, with kill and win money (CT gets the loss bonus).
+        assert!(events.contains(&GameEvent::RoundEnd { winner: team::T, reason: sim::protocol::end::ELIMINATED }), "{events:?}");
+        assert_eq!((g.players[&t].money, g.players[&ct].money), (START_MONEY + KILL_REWARD + 3250, START_MONEY + 1400));
+        assert_eq!(g.rules.score, [1, 0]);
+        // No respawn mid-round; the next round brings everyone back, frozen.
         play(&mut g, RESPAWN_TICKS + 2, |id, s| aim_east(id, s, t, false), &[t, ct], 0.0);
-        assert!(g.players[&ct].actor.alive && g.players[&ct].actor.health == 100.0);
+        assert!(!g.players[&ct].actor.alive);
+        play(&mut g, crate::rules::ROUND_END_TICKS, |id, s| aim_east(id, s, t, false), &[t, ct], 0.0);
+        assert!(g.players[&ct].actor.alive && g.players[&ct].actor.health == 100.0 && g.players[&ct].actor.frozen);
     }
 
     #[test]
     fn lag_compensation_hits_where_the_shooter_saw_the_target() {
         let Some(a) = assets() else { return };
         let mut g = Game::new(Rc::new(a));
-        let (t, _) = g.join(&hello("t")).unwrap();
-        let (ct, _) = g.join(&hello("ct")).unwrap();
+        let t = enter(&mut g, "t");
+        let ct = enter(&mut g, "ct");
+        go_live(&mut g);
         // The CT strafes sideways for half a second, leaving the T's line of fire.
         play(&mut g, 64, |id, _| PlayerCmd { yaw: if id == t { 0.0 } else { 180.0 }, weapon: 0, ..Default::default() }, &[t, ct], 0.0);
         let start = g.tick;
@@ -607,8 +793,9 @@ pub(crate) mod tests {
     fn stab(ct_yaw: f32) -> Option<(f32, bool)> {
         let a = assets()?;
         let mut g = Game::new(Rc::new(a));
-        let (t, _) = g.join(&hello("t")).unwrap();
-        let (ct, _) = g.join(&hello("ct")).unwrap();
+        let t = enter(&mut g, "t");
+        let ct = enter(&mut g, "ct");
+        go_live(&mut g);
         let knife = g.a.defs.iter().position(|d| d.id == "knife").unwrap() as u8;
         // Walk east until the player boxes touch (CT stands still), aiming at the chest.
         let walk = |id: u8, _| if id == t { PlayerCmd { forward: 1.0, yaw: 0.0, pitch: 20.0, weapon: knife, ..Default::default() } } else { PlayerCmd { yaw: ct_yaw, weapon: knife, ..Default::default() } };
@@ -635,9 +822,10 @@ pub(crate) mod tests {
     fn friendly_fire_is_off() {
         let Some(a) = assets() else { return };
         let mut g = Game::new(Rc::new(a));
-        let (t1, _) = g.join(&hello("t1")).unwrap();
-        let (_, _) = g.join(&hello("ct")).unwrap();
-        let (t2, _) = g.join(&hello("t2")).unwrap();
+        let t1 = enter(&mut g, "t1");
+        enter(&mut g, "ct");
+        let t2 = enter(&mut g, "t2");
+        go_live(&mut g);
         assert_eq!(g.players[&t2].team, team::T);
         // t2 spawns 100 units north of t1; t1 looks north at it.
         let cmd = |id: u8, _| PlayerCmd { yaw: 90.0, buttons: if id == t1 { buttons::ATTACK } else { 0 }, weapon: 0, ..Default::default() };
@@ -652,7 +840,7 @@ pub(crate) mod tests {
     fn command_flood_cannot_speed_up_movement() {
         let Some(a) = assets() else { return };
         let mut g = Game::new(Rc::new(a));
-        let (id, _) = g.join(&hello("speedy")).unwrap();
+        let id = enter(&mut g, "speedy");
         // 64 commands per tick for one second of server time.
         let run = PlayerCmd { forward: 1.0, weapon: 0, ..Default::default() };
         let mut seq = 1;
@@ -670,8 +858,8 @@ pub(crate) mod tests {
     fn snapshots_carry_state_at_32_hz() {
         let Some(a) = assets() else { return };
         let mut g = Game::new(Rc::new(a));
-        let (a_id, _) = g.join(&hello("a")).unwrap();
-        let (b_id, _) = g.join(&hello("b")).unwrap();
+        let a_id = enter(&mut g, "a");
+        let b_id = enter(&mut g, "b");
         let mut snaps = 0;
         for _ in 0..64 {
             g.message(a_id, ClientMsg::Input { view_tick: 0.0, first_seq: g.players[&a_id].last_queued + 1, cmds: vec![PlayerCmd::default()] });

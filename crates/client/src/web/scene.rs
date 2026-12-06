@@ -95,6 +95,8 @@ pub struct Scene {
     held_bones: Vec<Mat4>,
     sounds: Vec<String>,
     rng: u32,
+    /// The remote player being spectated in first person: not drawn (the camera is inside it).
+    pub hidden_remote: Option<u8>,
 }
 
 fn load_model(gpu: &Gpu, pass: &mut ModelPass, pak: &Pak, name: &str, index: &mut HashMap<String, usize>, models: &mut Vec<Loaded>) -> Result<usize, String> {
@@ -154,6 +156,7 @@ impl Scene {
             held_bones: Vec::new(),
             sounds: Vec::new(),
             rng: 0x2F6B_1D3A,
+            hidden_remote: None,
         })
     }
 
@@ -212,7 +215,9 @@ impl Scene {
 
     /// Update networked players from interpolated snapshots (adds, removes, deaths, respawns).
     pub fn sync_remotes(&mut self, snaps: &[PlayerSnap]) {
-        self.remotes.retain(|r| snaps.iter().any(|s| s.id == r.id));
+        // A new team or skin (applied at respawn) needs a new puppet.
+        let model_of = |id: u8| snaps.iter().find(|s| s.id == id).map(|s| (s.model as usize).min(PLAYER_MODELS.len() - 1));
+        self.remotes.retain(|r| model_of(r.id) == Some(r.model));
         for s in snaps {
             if !self.remotes.iter().any(|r| r.id == s.id) {
                 let p = self.puppet(s.id, s.model as usize, s.weapon as usize);
@@ -402,7 +407,7 @@ impl Scene {
             .filter(|o| o.distance(near) > 40.0)
             .collect();
         spawns.sort_by(|a, b| a.distance(near).total_cmp(&b.distance(near)));
-        let setups: [(usize, Vec3, bool); 4] = [(0, Vec3::ZERO, false), (1, Vec3::new(150.0, 0.0, 0.0), false), (2, Vec3::new(75.0, 0.0, 0.0), true), (3, Vec3::ZERO, false)];
+        let setups: [(usize, Vec3, bool); 4] = [(0, Vec3::ZERO, false), (5, Vec3::new(150.0, 0.0, 0.0), false), (2, Vec3::new(75.0, 0.0, 0.0), true), (7, Vec3::ZERO, false)];
         for (i, ((model, velocity, ducked), origin)) in setups.into_iter().zip(spawns).enumerate() {
             let mut d = self.puppet(i as u8, model, model % self.weapons.len());
             d.yaw = (near - origin).truncate().to_angle().to_degrees();
@@ -423,7 +428,8 @@ impl Scene {
             directional: 0.4,
         };
 
-        for sp in self.dummies.iter_mut().chain(self.remotes.iter_mut()) {
+        let hidden = self.hidden_remote;
+        for sp in self.dummies.iter_mut().chain(self.remotes.iter_mut().filter(|r| Some(r.id) != hidden)) {
             let pm = &self.models[sp.model];
             if sp.bones.is_empty() || !frustum.intersects_aabb(sp.origin - Vec3::splat(40.0), sp.origin + Vec3::splat(40.0)) {
                 continue;

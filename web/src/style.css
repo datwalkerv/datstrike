@@ -114,6 +114,7 @@ progress { width: 20rem; height: 12px; accent-color: var(--label); }
 #hitmarker { position: absolute; left: 50%; top: 50%; width: 18px; height: 18px; margin: -9px 0 0 -9px; opacity: 0;
   background: linear-gradient(45deg, transparent 45%, #fff 45% 55%, transparent 55%), linear-gradient(-45deg, transparent 45%, #fff 45% 55%, transparent 55%);
   -webkit-mask: radial-gradient(circle, transparent 4px, #000 4px); mask: radial-gradient(circle, transparent 4px, #000 4px); }
+#center { position: absolute; top: 22%; width: 100%; text-align: center; font: bold 22px "Trebuchet MS", sans-serif; color: rgb(255 180 0); text-shadow: 0 1px 3px #000; pointer-events: none; }
 #dead { position: absolute; top: 30%; width: 100%; text-align: center; font-size: 16px; color: rgb(255 160 0); text-shadow: 0 1px 2px #000; }
 
 /* Death notices (deathmsg.cpp): top right, names in team colours around the weapon icon. */
@@ -131,8 +132,36 @@ progress { width: 20rem; height: 12px; accent-color: var(--label); }
 #scoreboard td:not(:first-child), #scoreboard th:not(:first-child) { text-align: right; width: 4.5rem; }
 #scoreboard tr.team td { padding-top: 0.8rem; font-weight: bold; border-bottom: 1px solid currentColor; }
 #scoreboard tr.me { background: rgba(255, 255, 255, 0.1); }
+#scoreboard tr.dead { opacity: 0.55; }
 
 .invite { display: flex; flex-direction: column; align-items: flex-start; gap: 0.4rem; }
 .invite p { margin: 0; }
 .room-code { color: var(--label); letter-spacing: 0.2em; font-size: 1.2rem; }
 #scoreboard-room { margin: 0 0 0.5rem; color: rgb(255 160 0); }
+
+/* Team and class menus: CS 1.6's VGUI (dark rounded panel, amber text, outlined buttons). */
+#overlay[data-screen="team"] { background: none; }
+.vgui {
+  --amber: #ffb400; --amber-dim: rgba(255, 180, 0, 0.45);
+  position: relative; width: min(70rem, 86vw); height: min(51rem, 92vh); display: flex; flex-direction: column;
+  background: rgba(0, 0, 0, 0.72); border-radius: 14px; color: var(--amber);
+  font: bold 13px "Trebuchet MS", Verdana, sans-serif; text-transform: uppercase;
+}
+.vgui header { display: flex; align-items: center; gap: 2rem; padding: 0.8rem 1.6rem; border-bottom: 1px solid var(--amber-dim); }
+.vgui header canvas { height: 4rem; width: auto; }
+.vgui h2 { margin: 0; font-size: 1.95rem; letter-spacing: 0.02em; color: var(--amber); }
+.vgui-body { flex: 1; display: grid; grid-template-columns: 17.5rem 1fr; gap: 2.5rem; padding: 5rem 8% 2rem; min-height: 0; }
+.vgui-list { display: flex; flex-direction: column; gap: 1.4rem; }
+.vgui-list .gap { height: 3.4rem; }
+#overlay .vgui-list button {
+  font: inherit; text-transform: inherit; color: var(--amber); text-align: left; min-width: 0; padding: 0.55rem 0.4rem;
+  background: rgba(0, 0, 0, 0.25); border: 1px solid var(--amber-dim);
+}
+#overlay .vgui-list button:hover, #overlay .vgui-list button:focus-visible { color: #fff; border-color: var(--amber); outline: none; background: rgba(255, 180, 0, 0.12); }
+#overlay .vgui-list button.cancel { margin-top: auto; }
+.vgui-info { display: flex; flex-direction: column; gap: 3.5rem; min-width: 0; }
+.vgui-picture { width: min(100%, 31rem); aspect-ratio: 256 / 196; border: 1px solid var(--amber-dim); background: rgba(0, 0, 0, 0.5); }
+.vgui-picture canvas { width: 100%; height: 100%; display: block; }
+body:has(#overlay[data-screen="team"]) #dead { display: none; }
+#team-desc, #team-note { margin: 0; max-width: 24rem; font-weight: normal; text-transform: none; line-height: 1.25; }
+#team-note { color: #ff7050; font-weight: bold; }

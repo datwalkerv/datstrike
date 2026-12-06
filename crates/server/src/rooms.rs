@@ -140,7 +140,10 @@ mod tests {
         let (other, _, _) = r.join(&hello_room("c", "")).unwrap();
         assert_ne!(other, code);
         assert_eq!(r.counts(), (2, 3));
-        // Each room's snapshots list only its own players.
+        for id in [a_id, b_id] {
+            r.message(&code, id, ClientMsg::JoinTeam { team: sim::protocol::team::AUTO, skin: 0 });
+        }
+        // Each room's snapshots list only its own players (on a team; spectators aren't sent).
         for (room, _, m) in ticks(&mut r, 2) {
             if let ServerMsg::Snapshot(s) = m {
                 let n = if room == code { 1 } else { 0 }; // others besides the receiver

@@ -56,11 +56,13 @@ pub struct Actor {
     pub loadout: Loadout,
     pub health: f32,
     pub alive: bool,
+    /// Freeze time (set by the server): can look and switch weapons, but not move or fire.
+    pub frozen: bool,
 }
 
 impl Actor {
     pub fn spawn(world: &dyn Collide, origin: glam::Vec3, defs: &[WeaponDef]) -> Actor {
-        Actor { state: PlayerState::spawn(world, origin), loadout: Loadout::new(defs), health: MAX_HEALTH, alive: true }
+        Actor { state: PlayerState::spawn(world, origin), loadout: Loadout::new(defs), health: MAX_HEALTH, alive: true, frozen: false }
     }
 
     pub fn stance(&self) -> Stance {
@@ -92,8 +94,10 @@ pub struct StepResult {
     pub fell_to_death: bool,
 }
 
-/// Player model files, indexed by the `model` number in snapshots (T: 0-1, CT: 2-3).
-pub const PLAYER_MODELS: [&str; 4] = ["terror.mdl", "leet.mdl", "urban.mdl", "gign.mdl"];
+/// Player model files, indexed by the `model` number in snapshots: `team * SKINS + skin`, in CS's
+/// class menu order (T: Phoenix Connexion, L337 Krew, Arctic Avengers, Guerilla Warfare;
+/// CT: SEAL Team 6, GSG-9, SAS, GIGN).
+pub const PLAYER_MODELS: [&str; 8] = ["terror.mdl", "leet.mdl", "arctic.mdl", "guerilla.mdl", "urban.mdl", "gsg9.mdl", "sas.mdl", "gign.mdl"];
 
 /// Run one command for a living player (dead players ignore input).
 pub fn run_cmd(world: &dyn Collide, defs: &[WeaponDef], a: &mut Actor, cmd: &PlayerCmd, seq: u32, events: &mut Vec<WeaponEvent>) -> StepResult {
@@ -107,7 +111,9 @@ pub fn run_cmd(world: &dyn Collide, defs: &[WeaponDef], a: &mut Actor, cmd: &Pla
     }
     let vars = MoveVars { max_speed: a.loadout.max_speed(defs), ..MoveVars::default() };
     let before = a.state;
-    let mv = UserCmd { forward: cmd.forward, side: cmd.side, yaw: cmd.yaw, pitch: cmd.pitch, buttons: cmd.buttons & (pmove::buttons::JUMP | pmove::buttons::DUCK | pmove::buttons::WALK) };
+    // Frozen: no walking or jumping (crouching is allowed, as in CS freeze time).
+    let (forward, side, move_buttons) = if a.frozen { (0.0, 0.0, pmove::buttons::DUCK) } else { (cmd.forward, cmd.side, pmove::buttons::JUMP | pmove::buttons::DUCK | pmove::buttons::WALK) };
+    let mv = UserCmd { forward, side, yaw: cmd.yaw, pitch: cmd.pitch, buttons: cmd.buttons & move_buttons };
     pmove(world, &vars, &mut a.state, &mv, TICK_DT);
     if !before.on_ground && a.state.on_ground {
         let speed = -before.velocity.z;
@@ -118,8 +124,8 @@ pub fn run_cmd(world: &dyn Collide, defs: &[WeaponDef], a: &mut Actor, cmd: &Pla
         }
     }
     let inp = WeaponInput {
-        attack: cmd.buttons & buttons::ATTACK != 0,
-        attack2: cmd.buttons & buttons::ATTACK2 != 0,
+        attack: cmd.buttons & buttons::ATTACK != 0 && !a.frozen,
+        attack2: cmd.buttons & buttons::ATTACK2 != 0 && !a.frozen,
         reload: cmd.buttons & buttons::RELOAD != 0,
         stance: a.stance(),
         eye: a.state.eye(),
@@ -164,6 +170,21 @@ mod tests {
         assert_eq!((a.clone(), ev.clone()), run());
         assert_eq!(a.loadout.current, 2);
         assert!(ev.iter().any(|e| matches!(e, WeaponEvent::Fire { .. })));
+    }
+
+    #[test]
+    fn frozen_players_cannot_move_or_fire() {
+        let defs = WeaponDefs::from_json(include_str!("../../../data/weapons.json")).unwrap().weapons;
+        let w = BoxWorld::default().with([-4096.0, -4096.0, -64.0], [4096.0, 4096.0, 0.0]);
+        let mut a = Actor::spawn(&w, Vec3::new(0.0, 0.0, 40.0), &defs);
+        a.frozen = true;
+        let start = a.state.origin;
+        let mut ev = Vec::new();
+        for i in 1..64 {
+            run_cmd(&w, &defs, &mut a, &PlayerCmd { forward: 1.0, buttons: buttons::ATTACK | buttons::JUMP, ..Default::default() }, i, &mut ev);
+        }
+        assert!(a.state.origin.truncate().distance(start.truncate()) < 0.01 && a.state.on_ground);
+        assert!(!ev.iter().any(|e| matches!(e, WeaponEvent::Fire { .. })));
     }
 
     #[test]

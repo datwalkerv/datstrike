@@ -1,4 +1,4 @@
-# DatStrike network protocol (version 5)
+# DatStrike network protocol (version 6)
 
 The code is in `crates/sim/src/protocol.rs`, the server in `crates/server`, and the client in `crates/client/src/net.rs` (the page owns the socket).
 
@@ -34,6 +34,7 @@ The code is in `crates/sim/src/protocol.rs`, the server in `crates/server`, and 
 | 2 | Input | `view_tick f64, first_seq u32, count u8 (≤64), count × cmd` |
 | 3 | Ping | `client_time f64, rtt_ms u16` |
 | 4 | Rename | `name str` (cleaned and made unique like the Hello name; shown from the next Scores) |
+| 5 | JoinTeam | `team u8 (0 T, 1 CT, 255 auto: the smaller team), skin u8 (0–3)`. Answered with Team |
 
 `cmd` = `forward i8, side i8` (move intent ×127), `yaw f32, pitch f32` (degrees), `buttons u8` (1 jump, 2 duck, 4 walk, 8 attack, 16 reload, 32 attack2: right click, the silencer toggle or knife stab) and `weapon u8` (the weapon the player wants out). That's 12 bytes.
 
@@ -45,23 +46,28 @@ Commands are numbered: the commands in one Input have sequence numbers `first_se
 
 | type | message | fields |
 |---|---|---|
-| 1 | Welcome | `id u8, team u8 (0 T, 1 CT), tick u32, room str` |
+| 1 | Welcome | `id u8, team u8 (0 T, 1 CT, 2 spectator: always 2 now, see JoinTeam), tick u32, room str` |
 | 2 | Reject | `reason str` |
-| 3 | Snapshot | `tick u32, ack_seq u32, has_you u8, [you: actor], count u8, count × player, count u8, count × event` |
+| 3 | Snapshot | `tick u32, ack_seq u32, has_you u8, [you: actor], round, count u8, count × player, count u8, count × event` |
 | 4 | Pong | `client_time f64` (echoed) |
-| 5 | Scores | `count u8, count × (id u8, team u8, name str, kills u16, deaths u16, ping_ms u16)` (once per second) |
+| 5 | Scores | `count u8, count × (id u8, team u8, name str, kills u16, deaths u16, ping_ms u16, alive u8)` (once per second) |
+| 6 | Team | `team u8, refused u8` (the answer to JoinTeam: the team now; refused when the chosen team was full) |
 
 - `actor` is the receiver's full authoritative state after command `ack_seq`:
   - Movement: origin, velocity, flags (on ground, ducked), previous buttons.
-  - Health and alive.
+  - Health, alive and frozen (freeze time: no moving or firing, ducking allowed).
   - The whole weapon loadout: current weapon, punch, timers, the previous attack/attack2 buttons, and per weapon the clip, reserve, spray count, reload end, accuracy state, kick direction and `alt` (silencer on).
+- `round`: `phase u8 (0 warmup, 1 freeze, 2 live, 3 bomb planted, 4 round end, 5 match end), time_left f32 (seconds left in the phase), score_t u8, score_ct u8, money u16` (the receiver's own money).
 - `player` (38 bytes): `id, team, model, origin vec3, velocity vec3, yaw f32, pitch f32, flags u8 (1 ducked, 2 alive, 4 on ground, 8 reloading), weapon u8, death_seq u8`.
 - `event`:
   - `1 Shot(player, weapon, alt u8, origin vec3, dir vec3)`. `alt` is a silenced M4A1 shot or a knife stab, so others hear the right sound; `origin`/`dir` are the bullet ray (eye and spread-applied direction), so others draw its tracer, hole and puff.
   - `2 Hit(attacker, victim, group i8, damage f32)`
   - `3 Kill(killer, victim, weapon, headshot)`. For a fall, `killer == victim` and `weapon = 255`.
+  - `4 RoundStart`, `5 RoundLive` (freeze time is over).
+  - `6 RoundEnd(winner u8 (0 T, 1 CT, 2 draw), reason u8)`. Reasons: 0 eliminated, 1 time ran out, 2 bomb exploded, 3 bomb defused, 4 game commencing, 5 draw.
+  - `7 MatchEnd(winner u8)`.
 
-Measured size: a snapshot for a 10-player game (own actor, 9 players, 4 events) is **560 bytes**, about **17.5 KB/s** down per client. The size test is `protocol::tests::ten_player_snapshot_size`. Upstream is about 64 Input messages per second of 22 bytes (one command each), plus WebSocket framing.
+Measured size: a snapshot for a 10-player game (own actor, 9 players, 4 events) is **674 bytes**, about **21.1 KB/s** down per client. The size test is `protocol::tests::ten_player_snapshot_size`. Upstream is about 64 Input messages per second of 22 bytes (one command each), plus WebSocket framing.
 
 ## Simulation model
 
@@ -83,7 +89,14 @@ Measured size: a snapshot for a 10-player game (own actor, 9 players, 4 events) 
   - It uses a per-tick history of origin, angles, velocity, stance, weapon and the animation clock (`PlayerAnim` is `Copy`, so past poses are reproduced exactly). The hitboxes are posed from that history, and the world trace uses the present.
 - **No friendly fire:** teammates block bullets but take no damage.
 - **Players are solid:** movement collides with every other living player's box, standing (32×32×72) or crouched (32×32×36). The client predicts against other players where it draws them. A box the mover already overlaps is ignored, so players who spawn inside each other can walk apart.
-- **Respawn:** 3 s after death, at the next free spawn of the team. T players use `info_player_deathmatch` and CT players `info_player_start`. Teams are balanced on join.
+- **Teams:** players join as spectators (not in the world, not in snapshots) and pick a team and skin with JoinTeam. The `model` is `team × 4 + skin`, in `sim::player::PLAYER_MODELS` order (T: terror, leet, arctic, guerilla; CT: urban, gsg9, sas, gign). As in CS (`mp_limitteams 2`), a team may not get more than 2 players ahead of the other. A spectator spawns at once; switching while alive is a suicide; a new skin shows from the next spawn.
+- **Rounds** (`crates/server/src/rules.rs`, competitive CS 1.6 settings):
+  - Warmup until both teams have a player: respawn 3 s after death, no money. Then "Game Commencing!" (3 s) starts the match.
+  - Each round: freeze 6 s, live 1:45 (35 s once the bomb is planted), result 5 s. Everyone respawns at the round start; survivors keep their loadout. Players who die, or join a team mid-round, wait for the next one.
+  - Win: the other team eliminated, or CT on time running out (bomb not planted).
+  - Money (CS values, capped at $16000): $800 start, kill $300, win $3250 ($3500 for the bomb), loss $1400 + $500 per further loss (at most $3400), +$800 to Ts who planted and lost.
+  - Halftime after 15 rounds: teams swap, money resets. First to 16 wins; at 15–15 it's a draw. The final result shows for 10 s, then a new match.
+  - Spawns: T players use `info_player_deathmatch` and CT players `info_player_start`.
 
 ## Rooms
 

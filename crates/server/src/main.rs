@@ -5,6 +5,7 @@
 
 mod game;
 mod rooms;
+mod rules;
 
 use formats::{bsp::Bsp, mdl::Mdl, pak::Pak};
 use futures_util::{SinkExt, StreamExt};

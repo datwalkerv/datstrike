@@ -15,7 +15,8 @@ use crate::effects::{Atlas, EffectVertex, Effects, TRACER_OFFSET};
 use crate::net::{Net, Status};
 use crate::player::{LocalPlayer, MoveEvent};
 use sim::combat::{fall_damage, group, hit_damage, hitscan, WeaponEvent};
-use sim::protocol::{GameEvent, PlayerSnap};
+use sim::pmove::PlayerState;
+use sim::protocol::{end, phase, team, GameEvent, PlayerSnap};
 use sim::solids::WithPlayers;
 use sim::trace::{BspWorld, Collide, Hull};
 use sim::weapons::WeaponDef;
@@ -30,6 +31,27 @@ const PHASES: usize = 7;
 const PHASE_NAMES: [&str; PHASES] = ["net", "move", "events", "animate", "vis", "queue", "render"];
 
 /// Other living players as (origin, ducked), as currently drawn: what you see is what you bump into.
+/// Seconds of death view before spectating a teammate.
+const SPECTATE_DELAY: f32 = 2.0;
+
+/// CS's centre text and radio for a round result.
+fn round_end_text(winner: u8, reason: u8) -> (&'static str, Option<&'static str>) {
+    let radio = match winner {
+        team::T => Some("radio/terwin.wav"),
+        team::CT => Some("radio/ctwin.wav"),
+        _ => Some("radio/rounddraw.wav"),
+    };
+    match reason {
+        end::COMMENCING => ("Game Commencing!", None),
+        end::TIME => ("Target Saved!", radio),
+        end::BOMB_EXPLODED => ("Target Successfully Bombed!", radio),
+        end::BOMB_DEFUSED => ("Bomb Defused!", radio),
+        _ if winner == team::T => ("Terrorists Win!", radio),
+        _ if winner == team::CT => ("Counter-Terrorists Win!", radio),
+        _ => ("Round Draw!", radio),
+    }
+}
+
 fn solid_players(snaps: &[PlayerSnap], me: Option<u8>) -> Vec<(Vec3, bool)> {
     snaps.iter().filter(|p| p.alive && Some(p.id) != me).map(|p| (p.origin, p.ducked)).collect()
 }
@@ -65,6 +87,14 @@ pub struct Engine {
     remote_snaps: Vec<PlayerSnap>,
     /// Kill-feed lines not yet shown by the page.
     feed: Vec<String>,
+    /// Centre-screen announcements not yet shown ("Terrorists Win!").
+    center: Vec<String>,
+    /// The teammate watched while dead (online, during rounds).
+    spectating: Option<u8>,
+    /// Buttons held last frame (edge detection for spectator clicks).
+    last_buttons: u32,
+    /// Seconds dead (the death view shows briefly before spectating starts).
+    dead_time: f32,
     kills: u32,
     headshots: u32,
     /// Seconds left on the hit-confirmation marker.
@@ -157,6 +187,10 @@ impl Engine {
             net: None,
             remote_snaps: Vec::new(),
             feed: Vec::new(),
+            center: Vec::new(),
+            spectating: None,
+            last_buttons: 0,
+            dead_time: 0.0,
             kills: 0,
             headshots: 0,
             hit_marker: 0.0,
@@ -228,6 +262,7 @@ impl Engine {
         let me = self.net.as_ref().and_then(Net::id);
         let world = WithPlayers::new(&self.collision, solid_players(&self.remote_snaps, me));
         self.cam.origin = self.player.update(&world, &self.defs, dt, buttons, self.cam.yaw, self.cam.pitch);
+        self.update_spectator(dt, buttons);
         if let Some(net) = &mut self.net {
             let (first, cmds) = self.player.take_outgoing();
             net.send_input(first, &cmds);
@@ -276,6 +311,30 @@ impl Engine {
         lap(&mut self.phase_max, 5);
         self.render();
         lap(&mut self.phase_max, 6);
+    }
+
+    /// Dead during a round (online): after a moment, watch a living teammate in first person;
+    /// clicking switches to the next one (CS spectating, limited to your team).
+    fn update_spectator(&mut self, dt: f32, buttons: u32) {
+        let pressed = buttons & !self.last_buttons;
+        self.last_buttons = buttons;
+        self.dead_time = if self.player.alive() { 0.0 } else { self.dead_time + dt };
+        let mine = self.net.as_ref().filter(|n| n.round.phase != phase::WARMUP).map(|n| n.team()).filter(|&t| t != team::SPEC);
+        let Some(mine) = mine.filter(|_| self.dead_time > SPECTATE_DELAY) else {
+            self.spectating = None;
+            self.scene.hidden_remote = None;
+            return;
+        };
+        let mates: Vec<&PlayerSnap> = self.remote_snaps.iter().filter(|s| s.alive && s.team == mine).collect();
+        let current = self.spectating.and_then(|id| mates.iter().position(|s| s.id == id));
+        let i = if pressed & crate::player::buttons::ATTACK != 0 { current.map_or(0, |i| i + 1) } else { current.unwrap_or(0) };
+        let target = if mates.is_empty() { None } else { Some(mates[i % mates.len()]) };
+        self.spectating = target.map(|s| s.id);
+        self.scene.hidden_remote = self.spectating;
+        if let Some(s) = target {
+            self.cam.origin = PlayerState { origin: s.origin, ducked: s.ducked, ..Default::default() }.eye();
+            (self.cam.yaw, self.cam.pitch) = (s.yaw, s.pitch);
+        }
     }
 
     /// Place the camera (degrees). Used by spectating and by automated render checks.
@@ -330,6 +389,23 @@ impl Engine {
         }
     }
 
+    /// Ask to join `team` (0 T, 1 CT, 255 auto) as `skin` (0-3).
+    pub fn net_join_team(&mut self, team: u8, skin: u8) {
+        if let Some(net) = &mut self.net {
+            net.join_team(team, skin);
+        }
+    }
+
+    /// Our team: 0 T, 1 CT, 2 spectator (also offline and before connecting).
+    pub fn net_team(&self) -> u8 {
+        self.net.as_ref().map_or(sim::protocol::team::SPEC, |n| n.team())
+    }
+
+    /// True once after the server refused a team choice because that team was full.
+    pub fn net_take_team_refused(&mut self) -> bool {
+        self.net.as_mut().is_some_and(|n| n.take_team_refused())
+    }
+
     /// The code of the room joined (empty until connected).
     pub fn net_room(&self) -> String {
         match self.net.as_ref().map(|n| &n.status) {
@@ -380,9 +456,29 @@ impl Engine {
         let me = net.id();
         let list: Vec<serde_json::Value> = rows
             .iter()
-            .map(|r| serde_json::json!({ "id": r.id, "team": r.team, "name": r.name, "kills": r.kills, "deaths": r.deaths, "ping": r.ping_ms, "me": Some(r.id) == me }))
+            .map(|r| serde_json::json!({ "id": r.id, "team": r.team, "name": r.name, "kills": r.kills, "deaths": r.deaths, "ping": r.ping_ms, "me": Some(r.id) == me, "alive": r.alive }))
             .collect();
         serde_json::Value::Array(list).to_string()
+    }
+
+    /// [phase, seconds left, T score, CT score, money, spectating] (`sim::protocol::phase`;
+    /// all 0 offline). `spectating` is 1 while watching a teammate (`spectating_name`).
+    pub fn round_state(&self) -> Vec<f32> {
+        let Some(r) = self.net.as_ref().map(|n| n.round) else { return vec![0.0; 6] };
+        vec![r.phase as f32, r.time_left, r.score[0] as f32, r.score[1] as f32, r.money as f32, self.spectating.is_some() as u32 as f32]
+    }
+
+    /// The name of the teammate being spectated (empty if none).
+    pub fn spectating_name(&self) -> String {
+        match (&self.net, self.spectating) {
+            (Some(n), Some(id)) => n.name_of(id),
+            _ => String::new(),
+        }
+    }
+
+    /// Centre-screen announcements since the last call ("" clears the current one).
+    pub fn take_center(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.center)
     }
 
     /// Kill-feed entries since the last call, each a JSON object:
@@ -538,6 +634,28 @@ impl Engine {
                     });
                     self.feed.push(entry.to_string());
                 }
+                GameEvent::RoundStart => self.center.push(String::new()),
+                GameEvent::RoundLive => {
+                    let go = ["com_go", "letsgo", "locknload", "moveout"][n as usize % 4];
+                    if let Some(a) = &mut self.audio {
+                        a.play(&format!("radio/{go}.wav"), None, 1.0);
+                    }
+                }
+                GameEvent::RoundEnd { winner, reason } => {
+                    let (text, radio) = round_end_text(winner, reason);
+                    self.center.push(text.into());
+                    if let (Some(r), Some(a)) = (radio, &mut self.audio) {
+                        a.play(r, None, 1.0);
+                    }
+                }
+                GameEvent::MatchEnd { winner } => self.center.push(
+                    match winner {
+                        team::T => "Terrorists win the match!",
+                        team::CT => "Counter-Terrorists win the match!",
+                        _ => "The match is a draw!",
+                    }
+                    .into(),
+                ),
             }
         }
         for (player, weapon, alt, origin, dir) in shots {
