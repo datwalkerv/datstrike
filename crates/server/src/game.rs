@@ -247,9 +247,11 @@ pub struct Game {
     c4_guy: usize,
     /// Centre messages for single players, sent with the next tick.
     notices: Vec<(u8, String)>,
+    /// CS `mp_startmoney`: money at join and at a match restart (a room setting).
+    pub start_money: u32,
 }
 
-fn clean_name(raw: &str) -> String {
+pub fn clean_name(raw: &str) -> String {
     let s: String = raw.chars().filter(|c| !c.is_control()).take(MAX_NAME).collect();
     let s = s.trim().to_string();
     if s.is_empty() {
@@ -267,11 +269,15 @@ fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
 impl Game {
     /// `a` is shared by every room on the server.
     pub fn new(a: Rc<Assets>) -> Game {
-        Game { a, players: BTreeMap::new(), tick: 0, events: Vec::new(), rng: 0x1234_5678, spawn_cursor: [0, 0], scratch: AnimScratch::default(), bones: Vec::new(), rules: Rules::default(), items: Vec::new(), grenades: Vec::new(), next_item: 0, bomb: None, c4_guy: 0, notices: Vec::new() }
+        Game { a, players: BTreeMap::new(), tick: 0, events: Vec::new(), rng: 0x1234_5678, spawn_cursor: [0, 0], scratch: AnimScratch::default(), bones: Vec::new(), rules: Rules::default(), items: Vec::new(), grenades: Vec::new(), next_item: 0, bomb: None, c4_guy: 0, notices: Vec::new(), start_money: START_MONEY }
     }
 
     pub fn player_count(&self) -> usize {
         self.players.len()
+    }
+
+    pub fn phase(&self) -> u8 {
+        self.rules.phase
     }
 
     fn random(&mut self) -> u32 {
@@ -338,7 +344,7 @@ impl Game {
                 kills: 0,
                 deaths: 0,
                 ping_ms: 0,
-                money: START_MONEY,
+                money: self.start_money,
                 nvg_on: false,
                 nvg_next: 0,
             },
@@ -422,7 +428,7 @@ impl Game {
         }
         let p = self.players.get_mut(&id)?;
         match m {
-            ClientMsg::Hello { .. } | ClientMsg::Rename { .. } | ClientMsg::JoinTeam { .. } | ClientMsg::Buy { .. } | ClientMsg::Drop | ClientMsg::NightVision => None,
+            ClientMsg::Hello { .. } | ClientMsg::Rename { .. } | ClientMsg::JoinTeam { .. } | ClientMsg::Buy { .. } | ClientMsg::Drop | ClientMsg::NightVision | ClientMsg::ListRooms { .. } => None,
             ClientMsg::Ping { client_time, rtt_ms } => {
                 p.ping_ms = rtt_ms;
                 Some(ServerMsg::Pong { client_time })
@@ -1172,7 +1178,7 @@ impl Game {
                 let mut placing = Vec::new();
                 for (&id, p) in self.players.iter_mut().filter(|(_, p)| p.team != team::SPEC) {
                     if new_match {
-                        p.money = START_MONEY;
+                        p.money = self.start_money;
                     }
                     if new_match {
                         (p.kills, p.deaths) = (0, 0);
@@ -1361,7 +1367,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn hello(name: &str) -> ClientMsg {
-        ClientMsg::Hello { version: VERSION, map_hash: 1, weapons_hash: 2, name: name.into(), room: String::new() }
+        ClientMsg::Hello { version: VERSION, map_hash: 1, weapons_hash: 2, name: name.into(), room: String::new(), settings: Default::default() }
     }
 
     /// The AK-47's definition index (the tests' gun).
@@ -1419,8 +1425,8 @@ pub(crate) mod tests {
     fn join_checks_version_and_content_and_balances_teams() {
         let Some(a) = assets() else { return };
         let mut g = Game::new(Rc::new(a));
-        assert!(g.join(&ClientMsg::Hello { version: 99, map_hash: 1, weapons_hash: 2, name: "x".into(), room: String::new() }).is_err());
-        assert!(g.join(&ClientMsg::Hello { version: VERSION, map_hash: 7, weapons_hash: 2, name: "x".into(), room: String::new() }).is_err());
+        assert!(g.join(&ClientMsg::Hello { version: 99, map_hash: 1, weapons_hash: 2, name: "x".into(), room: String::new(), settings: Default::default() }).is_err());
+        assert!(g.join(&ClientMsg::Hello { version: VERSION, map_hash: 7, weapons_hash: 2, name: "x".into(), room: String::new(), settings: Default::default() }).is_err());
         let (a, wa) = g.join(&hello("alice")).unwrap();
         let (b, _) = g.join(&hello("alice")).unwrap();
         assert_eq!(wa, ServerMsg::Welcome { id: a, team: team::SPEC, tick: 0, room: String::new() });

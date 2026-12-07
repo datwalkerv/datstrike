@@ -16,7 +16,7 @@ use crate::net::{Net, Status};
 use crate::player::{LocalPlayer, MoveEvent};
 use sim::combat::{fall_damage, group, hit_damage, hitscan, melee_hit, WeaponEvent};
 use sim::pmove::PlayerState;
-use sim::protocol::{end, item_sound, phase, team, GameEvent, PlayerSnap};
+use sim::protocol::{end, item_sound, phase, team, ClientMsg, GameEvent, PlayerSnap, RoomSettings, ServerMsg, VERSION};
 use sim::solids::WithPlayers;
 use sim::trace::{BspWorld, Collide, Hull};
 use sim::weapons::{GrenadeKind, WeaponDef, C4_TIMER};
@@ -59,6 +59,29 @@ fn solid_players(snaps: &[PlayerSnap], me: Option<u8>) -> Vec<(Vec3, bool)> {
 #[wasm_bindgen(start)]
 fn start() {
     std::panic::set_hook(Box::new(|info| web_sys::console::error_1(&format!("panic: {info}").into())));
+}
+
+/// The first message of a room-list connection (`ListRooms`); the page decodes the answer with
+/// `decode_rooms`.
+#[wasm_bindgen]
+pub fn rooms_request() -> Vec<u8> {
+    ClientMsg::ListRooms { version: VERSION }.encode()
+}
+
+/// The answer to `rooms_request` as JSON: `{maps, rooms: [{code, name, map, players, max, phase}]}`
+/// or `{error}` (a rejection or a bad message).
+#[wasm_bindgen]
+pub fn decode_rooms(bytes: &[u8]) -> String {
+    match ServerMsg::decode(bytes) {
+        Ok(ServerMsg::Rooms { maps, rooms }) => {
+            let rooms: Vec<_> = rooms.iter().map(|r| serde_json::json!({ "code": r.code, "name": r.name, "map": r.map, "players": r.players, "max": r.max, "phase": r.phase })).collect();
+            serde_json::json!({ "maps": maps, "rooms": rooms })
+        }
+        Ok(ServerMsg::Reject { reason }) => serde_json::json!({ "error": reason }),
+        Ok(_) => serde_json::json!({ "error": "unexpected answer" }),
+        Err(e) => serde_json::json!({ "error": e }),
+    }
+    .to_string()
 }
 
 #[wasm_bindgen]
@@ -444,9 +467,12 @@ impl Engine {
 
     /// Begin joining a server as `name`. The page owns the WebSocket: it forwards received binary
     /// messages to `net_receive` and sends everything `net_take` returns.
-    /// Start joining: `room` is a room code, or empty to create a room.
-    pub fn net_connect(&mut self, name: String, room: String) {
-        self.net = Some(Net::new(&name, &room, &self.map_bsp, &self.weapons_json));
+    /// Start joining: `room` is a room code, or empty to create a room with the other arguments
+    /// (`map` empty is the server's map).
+    #[allow(clippy::too_many_arguments)] // flat arguments are the plain wasm-bindgen boundary
+    pub fn net_connect(&mut self, name: String, room: String, room_name: String, public: bool, max_players: u8, start_money: u16, map: String) {
+        let settings = RoomSettings { name: room_name, public, max_players, start_money, map };
+        self.net = Some(Net::new(&name, &room, settings, &self.map_bsp, &self.weapons_json));
     }
 
     /// Change the player's name on the server (the scoreboard shows it at the next scores update).

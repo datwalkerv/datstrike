@@ -8,7 +8,7 @@ use crate::pmove::PlayerState;
 use formats::reader::Reader;
 use glam::{Vec2, Vec3};
 
-pub const VERSION: u16 = 9;
+pub const VERSION: u16 = 10;
 /// Largest message a client may send (the server drops the connection above this).
 pub const MAX_CLIENT_MESSAGE: usize = 4096;
 pub const MAX_NAME: usize = 24;
@@ -39,8 +39,9 @@ pub fn fnv64(data: &[u8]) -> u64 {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientMsg {
-    /// `room`: the code of the room to join; empty creates a new room.
-    Hello { version: u16, map_hash: u64, weapons_hash: u64, name: String, room: String },
+    /// `room`: the code of the room to join; empty creates a new room with `settings`
+    /// (ignored when joining).
+    Hello { version: u16, map_hash: u64, weapons_hash: u64, name: String, room: String, settings: RoomSettings },
     /// Consecutive commands `first_seq, first_seq + 1, ...`. `view_tick` is the (fractional) server
     /// tick the client was rendering other players at: the server rewinds to it for hit tests.
     Input { view_tick: f64, first_seq: u32, cmds: Vec<PlayerCmd> },
@@ -56,6 +57,41 @@ pub enum ClientMsg {
     Drop,
     /// Toggle night vision (CS `nightvision`, key N); the server answers with an `Item` sound.
     NightVision,
+    /// Sent instead of `Hello` on a fresh connection: the server answers with `Rooms` (or
+    /// `Reject` on a version mismatch) and closes.
+    ListRooms { version: u16 },
+}
+
+/// A new room's settings (the server validates them).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoomSettings {
+    /// Shown in the room list; empty gets "<player>'s room".
+    pub name: String,
+    /// Listed in `Rooms`; a private room is joined by code only.
+    pub public: bool,
+    pub max_players: u8,
+    /// CS `mp_startmoney`.
+    pub start_money: u16,
+    /// Map name (e.g. "de_dust2"); empty is the server's map.
+    pub map: String,
+}
+
+impl Default for RoomSettings {
+    fn default() -> Self {
+        RoomSettings { name: String::new(), public: true, max_players: 16, start_money: 800, map: String::new() }
+    }
+}
+
+/// One public room in `Rooms`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoomInfo {
+    pub code: String,
+    pub name: String,
+    pub map: String,
+    pub players: u8,
+    pub max: u8,
+    /// A `phase` value.
+    pub phase: u8,
 }
 
 /// A weapon lying in (or flying through) the world, dropped by a player.
@@ -249,6 +285,8 @@ pub enum ServerMsg {
     Team { team: u8, refused: bool },
     /// A centre-screen message for this player (CS `HUD_PRINTCENTER`, e.g. buy refusals).
     Notice { text: String },
+    /// Answer to `ListRooms`: the maps a new room can use and the public rooms.
+    Rooms { maps: Vec<String>, rooms: Vec<RoomInfo> },
 }
 
 // ---- writer ----
@@ -475,13 +513,18 @@ impl ClientMsg {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = W::default();
         match self {
-            ClientMsg::Hello { version, map_hash, weapons_hash, name, room } => {
+            ClientMsg::Hello { version, map_hash, weapons_hash, name, room, settings } => {
                 w.u8(1);
                 w.u16(*version);
                 w.u64(*map_hash);
                 w.u64(*weapons_hash);
                 w.str(name);
                 w.str(room);
+                w.str(&settings.name);
+                w.bool(settings.public);
+                w.u8(settings.max_players);
+                w.u16(settings.start_money);
+                w.str(&settings.map);
             }
             ClientMsg::Input { view_tick, first_seq, cmds } => {
                 w.u8(2);
@@ -518,6 +561,10 @@ impl ClientMsg {
             }
             ClientMsg::Drop => w.u8(7),
             ClientMsg::NightVision => w.u8(8),
+            ClientMsg::ListRooms { version } => {
+                w.u8(9);
+                w.u16(*version);
+            }
         }
         w.0
     }
@@ -528,7 +575,14 @@ impl ClientMsg {
         }
         let mut r = R::new(b);
         let m = match r.u8()? {
-            1 => ClientMsg::Hello { version: r.u16()?, map_hash: r.u64()?, weapons_hash: r.u64()?, name: r.str(MAX_NAME * 4)?, room: r.room()? },
+            1 => ClientMsg::Hello {
+                version: r.u16()?,
+                map_hash: r.u64()?,
+                weapons_hash: r.u64()?,
+                name: r.str(MAX_NAME * 4)?,
+                room: r.room()?,
+                settings: RoomSettings { name: r.str(MAX_NAME * 4)?, public: r.bool()?, max_players: r.u8()?, start_money: r.u16()?, map: r.str(64)? },
+            },
             2 => {
                 let view_tick = r.f64()?;
                 let first_seq = r.u32()?;
@@ -563,6 +617,7 @@ impl ClientMsg {
             }
             7 => ClientMsg::Drop,
             8 => ClientMsg::NightVision,
+            9 => ClientMsg::ListRooms { version: r.u16()? },
             t => return Err(format!("unknown client message {t}")),
         };
         r.end()?;
@@ -719,6 +774,22 @@ impl ServerMsg {
                 w.u8(7);
                 w.str(text);
             }
+            ServerMsg::Rooms { maps, rooms } => {
+                w.u8(8);
+                w.count(maps.len());
+                for m in maps.iter().take(255) {
+                    w.str(m);
+                }
+                w.count(rooms.len());
+                for i in rooms.iter().take(255) {
+                    w.str(&i.code);
+                    w.str(&i.name);
+                    w.str(&i.map);
+                    w.u8(i.players);
+                    w.u8(i.max);
+                    w.u8(i.phase);
+                }
+            }
             ServerMsg::Scores(list) => {
                 w.u8(5);
                 w.count(list.len());
@@ -811,6 +882,15 @@ impl ServerMsg {
             }
             6 => ServerMsg::Team { team: r.u8()?, refused: r.bool()? },
             7 => ServerMsg::Notice { text: r.str(255)? },
+            8 => {
+                let maps = (0..r.u8()?).map(|_| r.str(255)).collect::<Res<_>>()?;
+                let n = r.u8()?;
+                let mut rooms = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    rooms.push(RoomInfo { code: r.str(255)?, name: r.str(255)?, map: r.str(255)?, players: r.u8()?, max: r.u8()?, phase: r.u8()? });
+                }
+                ServerMsg::Rooms { maps, rooms }
+            }
             t => return Err(format!("unknown server message {t}")),
         };
         r.end()?;
@@ -852,7 +932,15 @@ mod tests {
             PlayerCmd { forward: 0.0, side: 0.0, yaw: 0.0, pitch: 89.0, buttons: 0, weapon: 0 },
         ];
         let client = vec![
-            ClientMsg::Hello { version: VERSION, map_hash: 0xDEAD_BEEF_0123_4567, weapons_hash: 42, name: "Ünïcode name".into(), room: "K7QX2".into() },
+            ClientMsg::Hello { version: VERSION, map_hash: 0xDEAD_BEEF_0123_4567, weapons_hash: 42, name: "Ünïcode name".into(), room: "K7QX2".into(), settings: RoomSettings::default() },
+            ClientMsg::Hello {
+                version: VERSION,
+                map_hash: 1,
+                weapons_hash: 2,
+                name: "a".into(),
+                room: String::new(),
+                settings: RoomSettings { name: "Röom".into(), public: false, max_players: 4, start_money: 5000, map: "de_dust2".into() },
+            },
             ClientMsg::Input { view_tick: 12345.375, first_seq: 77, cmds },
             ClientMsg::Ping { client_time: 98765.4321, rtt_ms: 48 },
             ClientMsg::Rename { name: "new näme".into() },
@@ -862,6 +950,7 @@ mod tests {
             ClientMsg::Buy { item: buy::SHIELD },
             ClientMsg::Drop,
             ClientMsg::NightVision,
+            ClientMsg::ListRooms { version: VERSION },
         ];
         let snap = Snapshot {
             tick: 4000,
@@ -897,6 +986,8 @@ mod tests {
             ServerMsg::Scores(vec![ScoreEntry { id: 1, team: 0, name: "a".into(), kills: 3, deaths: 2, ping_ms: 40, alive: true, bomb: true }]),
             ServerMsg::Team { team: team::CT, refused: true },
             ServerMsg::Notice { text: "You have insufficient funds!".into() },
+            ServerMsg::Rooms { maps: vec!["de_dust2".into()], rooms: vec![RoomInfo { code: "K7QX2".into(), name: "Test".into(), map: "de_dust2".into(), players: 1, max: 4, phase: phase::LIVE }] },
+            ServerMsg::Rooms { maps: vec![], rooms: vec![] },
         ];
         (client, server)
     }
@@ -936,7 +1027,7 @@ mod tests {
         let mut nan = ClientMsg::Ping { client_time: 0.0, rtt_ms: 0 }.encode();
         nan[1..9].copy_from_slice(&f64::NAN.to_le_bytes());
         assert!(ClientMsg::decode(&nan).is_err(), "non-finite numbers are rejected");
-        let hello = |room: &str| ClientMsg::Hello { version: VERSION, map_hash: 1, weapons_hash: 2, name: "a".into(), room: room.into() }.encode();
+        let hello = |room: &str| ClientMsg::Hello { version: VERSION, map_hash: 1, weapons_hash: 2, name: "a".into(), room: room.into(), settings: RoomSettings::default() }.encode();
         assert!(ClientMsg::decode(&hello("")).is_ok(), "empty room = create");
         assert!(ClientMsg::decode(&hello("k7qx2")).is_err(), "lowercase code");
         assert!(ClientMsg::decode(&hello("K7-X2")).is_err(), "punctuation");

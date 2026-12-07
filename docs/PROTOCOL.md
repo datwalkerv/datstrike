@@ -1,4 +1,4 @@
-# DatStrike network protocol (version 9)
+# DatStrike network protocol (version 10)
 
 The code is in `crates/sim/src/protocol.rs`, the server in `crates/server`, and the client in `crates/client/src/net.rs` (the page owns the socket).
 
@@ -24,13 +24,13 @@ The code is in `crates/sim/src/protocol.rs`, the server in `crates/server`, and 
 - **Map:** `map_hash` is FNV-1a 64 of the map's BSP bytes (`map.bsp` in the baked pak).
 - **Weapons:** `weapons_hash` is FNV-1a 64 of `data/weapons.json`. Both sides must simulate identical maps and weapons, because prediction depends on it.
 - **Name:** control characters are stripped, the name is cut to 24 characters, and it's made unique by appending the id.
-- **Room:** an empty `room` creates a new room, and anything else joins the room with that code. `Welcome` returns the code. See Rooms below.
+- **Room:** an empty `room` creates a new room with the Hello's settings, and anything else joins the room with that code (the settings are then ignored). `Welcome` returns the code. See Rooms below.
 
 ## Client → server
 
 | type | message | fields |
 |---|---|---|
-| 1 | Hello | `version u16, map_hash u64, weapons_hash u64, name str, room str` (room: empty, or ≤ 8 of `A–Z 0–9`) |
+| 1 | Hello | `version u16, map_hash u64, weapons_hash u64, name str, room str` (room: empty, or ≤ 8 of `A–Z 0–9`), then the new room's settings: `room_name str, public u8, max_players u8 (2–16), start_money u16 (800–16000), map str` (empty: the server's map) |
 | 2 | Input | `view_tick f64, first_seq u32, count u8 (≤64), count × cmd` |
 | 3 | Ping | `client_time f64, rtt_ms u16` |
 | 4 | Rename | `name str` (cleaned and made unique like the Hello name; shown from the next Scores) |
@@ -38,6 +38,7 @@ The code is in `crates/sim/src/protocol.rs`, the server in `crates/server`, and 
 | 6 | Buy | `item u8` (a weapon's def index, or 202–208: ammo, Kevlar, Kevlar+Helmet, defuse kit, night vision, tactical shield). Refusals come back as Notice |
 | 7 | Drop | (none): drop the weapon in hand |
 | 8 | NightVision | (none): switch night vision on or off. Living owners only, at most every 0.3 s; answered with an Item event (sound 5 on, 6 off) |
+| 9 | ListRooms | `version u16`: sent instead of Hello on a fresh connection. Answered with Rooms (or Reject on a version mismatch), then the server closes the connection |
 
 `cmd` = `forward i8, side i8` (move intent ×127), `yaw f32, pitch f32` (degrees), `buttons u8` (1 jump, 2 duck, 4 walk, 8 attack, 16 reload, 32 attack2: right click, the silencer toggle or knife stab, 64 use: defusing the bomb) and `weapon u8` (the weapon the player wants out). That's 12 bytes.
 
@@ -55,6 +56,8 @@ Commands are numbered: the commands in one Input have sequence numbers `first_se
 | 4 | Pong | `client_time f64` (echoed) |
 | 5 | Scores | `count u8, count × (id u8, team u8, name str, kills u16, deaths u16, ping_ms u16, alive u8, bomb u8)` (once per second; `bomb`: carries the C4) |
 | 6 | Team | `team u8, refused u8` (the answer to JoinTeam: the team now; refused when the chosen team was full) |
+| 7 | Notice | `text str` (a centre-screen message, e.g. a buy refusal) |
+| 8 | Rooms | `count u8, count × map str` (maps a new room can use), `count u8, count × (code str, name str, map str, players u8, max u8, phase u8)` (public rooms only) |
 
 - `actor` is the receiver's full authoritative state after command `ack_seq`:
   - Movement: origin, velocity, flags (1 on ground, 2 ducked, 4 frozen, 8 helmet, 16 defuse kit, 32 night vision, 64 tactical shield, 128 shield raised), previous buttons.
@@ -115,10 +118,11 @@ Measured size: a snapshot for a 10-player game (own actor, 9 players, 4 events) 
 - One server process hosts up to **64 rooms**, each an independent game: its own players, tick, events and scores.
 - Every room shares the map and models loaded once at startup.
 - Codes are 5 characters from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`. Confusable characters are left out because codes are read aloud and typed.
-- A room holds at most **16 players**.
+- The creator picks the room's settings: name (empty: "<player>'s room"), public or private, max players (2–16), start money ($800–$16000, CS `mp_startmoney`, also used at a match restart) and map (only the loaded one).
+- Public rooms are listed by ListRooms; a private room is joined only by code or link.
 - A room exists only after its creator's Hello passes every check, so bad Hellos can't fill the server.
 - An empty room stays joinable for 60 s, so a reload or a late invite still finds it, and is then removed.
-- Rejections: `no room CODE`, `room CODE is full`, `server is full, try again later`.
+- Rejections: `no room CODE`, `room CODE is full`, `server is full, try again later`, `no map NAME`, and out-of-range max players or start money.
 
 ## Measuring
 

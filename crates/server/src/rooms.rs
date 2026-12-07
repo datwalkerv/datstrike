@@ -1,9 +1,11 @@
 //! Rooms: independent games on one server, found by a short code. An empty Hello room creates a
-//! room; a code joins it. Rooms share the loaded map and models; empty rooms expire.
+//! room with the Hello's settings; a code joins it. Public rooms are listed (`ListRooms`). Rooms
+//! share the loaded map and models; empty rooms expire.
 
-use crate::game::{Assets, Game};
+use crate::game::{clean_name, Assets, Game};
+use crate::rules::{MAX_MONEY, START_MONEY};
 use sim::pmove::TICK_RATE;
-use sim::protocol::{ClientMsg, ServerMsg};
+use sim::protocol::{ClientMsg, RoomInfo, RoomSettings, ServerMsg};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -18,18 +20,37 @@ pub const CODE_LEN: usize = 5;
 struct Room {
     game: Game,
     empty_ticks: u32,
+    settings: RoomSettings,
 }
 
 pub struct Rooms {
     assets: Rc<Assets>,
+    /// The loaded map's name: the only map a room can use.
+    map: String,
     rooms: BTreeMap<String, Room>,
     rng: u64,
 }
 
 impl Rooms {
     /// `seed` varies the codes between server runs (any nonzero value).
-    pub fn new(assets: Assets, seed: u64) -> Rooms {
-        Rooms { assets: Rc::new(assets), rooms: BTreeMap::new(), rng: seed | 1 }
+    pub fn new(assets: Assets, map: &str, seed: u64) -> Rooms {
+        Rooms { assets: Rc::new(assets), map: map.into(), rooms: BTreeMap::new(), rng: seed | 1 }
+    }
+
+    /// A create's settings, cleaned (name, map) or rejected (out of range, unknown map).
+    fn settings(&self, s: &RoomSettings, player: &str) -> Result<RoomSettings, String> {
+        if !(2..=ROOM_PLAYERS as u8).contains(&s.max_players) {
+            return Err(format!("max players must be 2 to {ROOM_PLAYERS}"));
+        }
+        if !(START_MONEY..=MAX_MONEY).contains(&(s.start_money as u32)) {
+            return Err(format!("start money must be {START_MONEY} to {MAX_MONEY}"));
+        }
+        if !s.map.is_empty() && s.map != self.map {
+            return Err(format!("no map {}", s.map));
+        }
+        let blank = s.name.chars().all(|c| c.is_control() || c.is_whitespace());
+        let name = if blank { format!("{}'s room", clean_name(player)) } else { clean_name(&s.name) };
+        Ok(RoomSettings { name, map: self.map.clone(), ..s.clone() })
     }
 
     fn new_code(&mut self) -> String {
@@ -51,20 +72,22 @@ impl Rooms {
     /// Handle a Hello: create a room (empty code) or join one. Returns the room code, the player id
     /// and the Welcome (carrying the code), or a rejection reason.
     pub fn join(&mut self, hello: &ClientMsg) -> Result<(String, u8, ServerMsg), String> {
-        let ClientMsg::Hello { room, .. } = hello else { return Err("expected hello".into()) };
+        let ClientMsg::Hello { room, name, settings, .. } = hello else { return Err("expected hello".into()) };
         let (code, joined) = if room.is_empty() {
             if self.rooms.len() >= MAX_ROOMS {
                 return Err("server is full, try again later".into());
             }
+            let settings = self.settings(settings, name)?;
             let mut game = Game::new(self.assets.clone());
+            game.start_money = settings.start_money as u32;
             // Only a successful join creates the room: bad hellos can't fill the server.
             let joined = game.join(hello)?;
             let code = self.new_code();
-            self.rooms.insert(code.clone(), Room { game, empty_ticks: 0 });
+            self.rooms.insert(code.clone(), Room { game, empty_ticks: 0, settings });
             (code, joined)
         } else {
             let r = self.rooms.get_mut(room).ok_or_else(|| format!("no room {room}"))?;
-            if r.game.player_count() >= ROOM_PLAYERS {
+            if r.game.player_count() >= r.settings.max_players as usize {
                 return Err(format!("room {room} is full"));
             }
             (room.clone(), r.game.join(hello)?)
@@ -101,6 +124,17 @@ impl Rooms {
         });
     }
 
+    /// Answer to `ListRooms`: the public rooms.
+    pub fn list(&self) -> ServerMsg {
+        let rooms = self
+            .rooms
+            .iter()
+            .filter(|(_, r)| r.settings.public)
+            .map(|(code, r)| RoomInfo { code: code.clone(), name: r.settings.name.clone(), map: r.settings.map.clone(), players: r.game.player_count() as u8, max: r.settings.max_players, phase: r.game.phase() })
+            .collect();
+        ServerMsg::Rooms { maps: vec![self.map.clone()], rooms }
+    }
+
     /// (rooms, players)
     pub fn counts(&self) -> (usize, usize) {
         (self.rooms.len(), self.rooms.values().map(|r| r.game.player_count()).sum())
@@ -115,7 +149,7 @@ mod tests {
 
     fn hello_room(name: &str, room: &str) -> ClientMsg {
         match hello(name) {
-            ClientMsg::Hello { version, map_hash, weapons_hash, name, .. } => ClientMsg::Hello { version, map_hash, weapons_hash, name, room: room.into() },
+            ClientMsg::Hello { version, map_hash, weapons_hash, name, settings, .. } => ClientMsg::Hello { version, map_hash, weapons_hash, name, room: room.into(), settings },
             _ => unreachable!(),
         }
     }
@@ -131,7 +165,7 @@ mod tests {
     #[test]
     fn create_join_and_isolation() {
         let Some(a) = assets() else { return };
-        let mut r = Rooms::new(a, 42);
+        let mut r = Rooms::new(a, "de_dust2", 42);
         let (code, a_id, welcome) = r.join(&hello_room("a", "")).unwrap();
         assert_eq!(code.len(), CODE_LEN);
         assert!(matches!(welcome, ServerMsg::Welcome { ref room, .. } if *room == code));
@@ -157,7 +191,7 @@ mod tests {
     #[test]
     fn rejections() {
         let Some(a) = assets() else { return };
-        let mut r = Rooms::new(a, 7);
+        let mut r = Rooms::new(a, "de_dust2", 7);
         assert_eq!(r.join(&hello_room("x", "ZZZZZ")).unwrap_err(), "no room ZZZZZ");
         let (code, _, _) = r.join(&hello_room("p0", "")).unwrap();
         for i in 1..ROOM_PLAYERS {
@@ -166,7 +200,7 @@ mod tests {
         assert!(r.join(&hello_room("late", &code)).unwrap_err().contains("full"));
         // A bad hello (wrong map) creates no room.
         let bad = match hello_room("bad", "") {
-            ClientMsg::Hello { version, weapons_hash, name, room, .. } => ClientMsg::Hello { version, map_hash: 999, weapons_hash, name, room },
+            ClientMsg::Hello { version, weapons_hash, name, room, settings, .. } => ClientMsg::Hello { version, map_hash: 999, weapons_hash, name, room, settings },
             _ => unreachable!(),
         };
         assert!(r.join(&bad).is_err());
@@ -177,10 +211,48 @@ mod tests {
         assert!(r.join(&hello_room("over", "")).unwrap_err().contains("server is full"));
     }
 
+    fn create(name: &str, settings: RoomSettings) -> ClientMsg {
+        match hello_room(name, "") {
+            ClientMsg::Hello { version, map_hash, weapons_hash, name, room, .. } => ClientMsg::Hello { version, map_hash, weapons_hash, name, room, settings },
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn settings_listing_and_limits() {
+        let Some(a) = assets() else { return };
+        let mut r = Rooms::new(a, "de_dust2", 3);
+        let s = RoomSettings { name: "  Test ".into(), public: true, max_players: 2, start_money: 5000, map: "de_dust2".into() };
+        let (code, id, _) = r.join(&create("host", s.clone())).unwrap();
+        r.join(&create("priv", RoomSettings { public: false, ..s.clone() })).unwrap();
+        let (unnamed, _, _) = r.join(&create("bob", RoomSettings { name: " ".into(), ..s.clone() })).unwrap();
+        let ServerMsg::Rooms { maps, rooms } = r.list() else { panic!() };
+        assert_eq!(maps, ["de_dust2"]);
+        assert_eq!(rooms.len(), 2, "the private room isn't listed");
+        let info = rooms.iter().find(|i| i.code == code).unwrap();
+        assert_eq!((info.name.as_str(), info.map.as_str(), info.players, info.max, info.phase), ("Test", "de_dust2", 1, 2, sim::protocol::phase::WARMUP));
+        assert_eq!(rooms.iter().find(|i| i.code == unnamed).unwrap().name, "bob's room");
+        assert_eq!(r.rooms[&code].game.start_money, 5000);
+        r.message(&code, id, ClientMsg::JoinTeam { team: sim::protocol::team::AUTO, skin: 0 });
+        let money = ticks(&mut r, 2).into_iter().find_map(|(c, _, m)| match m {
+            ServerMsg::Snapshot(s) if c == code => Some(s.round.money),
+            _ => None,
+        });
+        assert_eq!(money, Some(5000));
+        r.join(&hello_room("second", &code)).unwrap();
+        assert_eq!(r.join(&hello_room("third", &code)).unwrap_err(), format!("room {code} is full"));
+        let n = r.counts().0;
+        for bad in [RoomSettings { max_players: 1, ..s.clone() }, RoomSettings { max_players: 17, ..s.clone() }, RoomSettings { start_money: 799, ..s.clone() }, RoomSettings { start_money: 16001, ..s.clone() }] {
+            assert!(r.join(&create("x", bad)).is_err());
+        }
+        assert_eq!(r.join(&create("x", RoomSettings { map: "de_aztec".into(), ..s })).unwrap_err(), "no map de_aztec");
+        assert_eq!(r.counts().0, n, "rejected creates make no room");
+    }
+
     #[test]
     fn empty_rooms_expire() {
         let Some(a) = assets() else { return };
-        let mut r = Rooms::new(a, 9);
+        let mut r = Rooms::new(a, "de_dust2", 9);
         let (code, id, _) = r.join(&hello_room("a", "")).unwrap();
         r.leave(&code, id);
         ticks(&mut r, EMPTY_ROOM_TICKS - 1);

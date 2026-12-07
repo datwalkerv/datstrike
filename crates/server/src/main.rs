@@ -13,7 +13,7 @@ use game::Assets;
 use rooms::Rooms;
 use glam::Vec3;
 use sim::pmove::TICK_RATE;
-use sim::protocol::{fnv64, team, ClientMsg, ServerMsg, MAX_CLIENT_MESSAGE};
+use sim::protocol::{fnv64, team, ClientMsg, ServerMsg, MAX_CLIENT_MESSAGE, VERSION};
 use sim::trace::BspWorld;
 use sim::weapons::WeaponDefs;
 use std::collections::HashMap;
@@ -170,7 +170,7 @@ async fn main() {
     let assets = load_assets(Path::new(&assets_dir), &map).unwrap_or_else(|e| exit(&e));
     println!("map {map} (hash {:016x}), {} T / {} CT spawns, {} buy zones, weapons hash {:016x}", assets.map_hash, assets.spawns[team::T as usize].len(), assets.spawns[team::CT as usize].len(), assets.buyzones.len(), assets.weapons_hash);
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
-    let mut rooms = Rooms::new(assets, seed);
+    let mut rooms = Rooms::new(assets, &map, seed);
 
     let listener = TcpListener::bind(&bind).await.unwrap_or_else(|e| exit(&format!("bind {bind}: {e}")));
     println!("listening on ws://{bind}");
@@ -215,6 +215,12 @@ async fn main() {
                         }
                     };
                     match &conn.player {
+                        None if matches!(msg, ClientMsg::ListRooms { .. }) => {
+                            let ClientMsg::ListRooms { version } = msg else { unreachable!() };
+                            let reply = if version == VERSION { rooms.list() } else { ServerMsg::Reject { reason: format!("protocol version {version}, server runs {VERSION}") } };
+                            let _ = conn.out.try_send(reply.encode());
+                            drop_conns.push(c);
+                        }
                         None => match rooms.join(&msg) {
                             Ok((room, id, welcome)) => {
                                 println!("conn {c}: joined room {room} as player {id}");

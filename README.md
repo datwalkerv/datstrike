@@ -24,7 +24,7 @@
 - **⏱️ Real CS Rounds**: CS 1.6 defaults: 5:00 rounds, 6 s freeze time, 1:30 to buy, $800 to start, the CS money and loss bonus, and a 20-minute match.
 - **🛡️ Armor That Works**: Kevlar soaks damage with each gun's armor penetration, the helmet saves your head, and legs are never covered, exactly as in CS.
 - **🧑‍🤝‍🧑 Teams and Classes**: Pick Terrorists or Counter-Terrorists and one of the 8 original skins. Dead players spectate their living teammates.
-- **🔗 Rooms by Link**: Create a room and send the invite link or code. Friends join straight in, no lobby and no sign-up.
+- **🔗 Rooms**: Create a room with your own name, max players and start money. Public rooms show up in Join Room; private ones are joined by invite link or code. No sign-up.
 - **📡 Authoritative Server**: The server decides every hit, rewinding players to what you saw (lag compensation). Your own movement is predicted, so it reacts instantly.
 - **🖥️ The Original HUD**: Health, armor, ammo, money and the round timer drawn from the game's own sprites, with the kill feed, scoreboard and radio calls.
 - **⚙️ Your Settings**: Sensitivity, FOV, volume, brightness, crosshair and key bindings, saved in your browser.

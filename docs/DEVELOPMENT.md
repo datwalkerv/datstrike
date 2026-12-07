@@ -156,7 +156,7 @@ The Vite dev server serves `assets/baked/` at `/dev-assets/`; `pnpm build` ships
 - **`DATSTRIKE_SERVERS`** (Vercel env var): a JSON array of servers, for example `[{"name":"Frankfurt","url":"wss://datstrike.fly.dev"}]`. Entries that aren't `ws:`/`wss:` URLs are dropped. An https page can only reach `wss://` servers, and the page says so instead of failing silently.
 - **Limits:**
   - One map (de_dust2).
-  - There are no bots, so there is no offline mode in the menu (`?play` in dev only). Rooms aren't listed publicly: players join by code or link.
+  - There are no bots, so there is no offline mode in the menu (`?play` in dev only). Only public rooms are listed in Join Room, and only the selected region's server; private rooms are joined by code or link.
   - Quit to menu reloads the page.
 
 ## Optimization and deployment notes (M8)

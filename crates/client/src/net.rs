@@ -4,7 +4,7 @@
 
 use sim::player::{Actor, PlayerCmd};
 use sim::pmove::TICK_RATE;
-use sim::protocol::{fnv64, ClientMsg, GameEvent, ItemSnap, PlayerSnap, RoundInfo, ScoreEntry, ServerMsg, Snapshot, MAX_CMDS, SNAPSHOT_EVERY, VERSION};
+use sim::protocol::{fnv64, ClientMsg, GameEvent, ItemSnap, PlayerSnap, RoomSettings, RoundInfo, ScoreEntry, ServerMsg, Snapshot, MAX_CMDS, SNAPSHOT_EVERY, VERSION};
 use std::collections::VecDeque;
 
 /// Other players are drawn this far in the past (ticks), so two snapshots usually bracket it.
@@ -52,9 +52,9 @@ pub struct Net {
 
 impl Net {
     /// Start the handshake for `name`, proving we load the same map and weapons as the server.
-    /// `room`: the code to join, or empty to create a room.
-    pub fn new(name: &str, room: &str, map_bsp: &[u8], weapons_json: &str) -> Net {
-        let hello = ClientMsg::Hello { version: VERSION, map_hash: fnv64(map_bsp), weapons_hash: fnv64(weapons_json.as_bytes()), name: name.to_string(), room: room.to_string() };
+    /// `room`: the code to join, or empty to create a room with `settings`.
+    pub fn new(name: &str, room: &str, settings: RoomSettings, map_bsp: &[u8], weapons_json: &str) -> Net {
+        let hello = ClientMsg::Hello { version: VERSION, map_hash: fnv64(map_bsp), weapons_hash: fnv64(weapons_json.as_bytes()), name: name.to_string(), room: room.to_string(), settings };
         Net {
             status: Status::Connecting,
             outgoing: vec![hello.encode()],
@@ -102,6 +102,7 @@ impl Net {
                 self.team_refused |= refused;
             }
             ServerMsg::Notice { text } => self.notices.push(text),
+            ServerMsg::Rooms { .. } => {}
         }
         Ok(())
     }
@@ -291,7 +292,7 @@ mod tests {
 
     #[test]
     fn events_wait_for_the_interpolated_players() {
-        let mut n = Net::new("me", "", b"map", "{}");
+        let mut n = Net::new("me", "", RoomSettings::default(), b"map", "{}");
         n.receive(&ServerMsg::Welcome { id: 3, team: 1, tick: 100, room: "AB234".into() }.encode(), 0.0).unwrap();
         n.receive(&snap(100, 0.0, 0.0), 0.0).unwrap();
         let shot = GameEvent::Shot { player: 7, weapon: 1, alt: false, pellet: false, origin: Vec3::ZERO, dir: Vec3::X };
@@ -305,7 +306,7 @@ mod tests {
     #[test]
     fn handshake_then_interpolates_between_snapshots() {
         let t = 0.0;
-        let mut n = Net::new("me", "", b"map", "{}");
+        let mut n = Net::new("me", "", RoomSettings::default(), b"map", "{}");
         let hello = ClientMsg::decode(&n.take_outgoing()[0]).unwrap();
         assert!(matches!(hello, ClientMsg::Hello { map_hash, .. } if map_hash == fnv64(b"map")));
         n.receive(&ServerMsg::Welcome { id: 3, team: 1, tick: 100, room: "AB234".into() }.encode(), t).unwrap();
@@ -333,7 +334,7 @@ mod tests {
     #[test]
     fn input_and_ping_are_sent_only_when_connected() {
         let t = 2.5;
-        let mut n = Net::new("me", "", b"map", "{}");
+        let mut n = Net::new("me", "", RoomSettings::default(), b"map", "{}");
         n.take_outgoing();
         n.send_input(1, &[PlayerCmd::default()]);
         n.advance(2.0, 2.0);
@@ -353,7 +354,7 @@ mod tests {
     #[test]
     fn rejection_is_reported() {
         let t = 0.0;
-        let mut n = Net::new("me", "", b"map", "{}");
+        let mut n = Net::new("me", "", RoomSettings::default(), b"map", "{}");
         n.receive(&ServerMsg::Reject { reason: "map differs".into() }.encode(), t).unwrap();
         assert_eq!(n.status, Status::Rejected("map differs".into()));
         assert!(n.receive(&[99], 0.0).is_err());

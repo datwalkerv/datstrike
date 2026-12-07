@@ -80,7 +80,12 @@ progress { width: 20rem; height: 12px; accent-color: var(--label); }
 #overlay .menu button:disabled { color: #8c8c8c; opacity: 1; }
 .main h1 { position: absolute; left: 2.2rem; bottom: 1.6rem; margin: 0; font: italic bold 34px/1 Verdana, Tahoma, sans-serif;
   letter-spacing: 0.02em; color: #e3c050; text-shadow: 0 2px 0 #3a2a00, 0 0 10px rgba(0, 0, 0, 0.6); }
-.main .join { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(26rem, calc(100vw - 2rem)); box-sizing: border-box; }
+.main .join { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(30rem, calc(100vw - 2rem)); box-sizing: border-box; }
+#overlay table.rooms { min-width: 0; width: 100%; font-size: 12px; }
+table.rooms th { text-align: left; font-weight: normal; color: var(--label); padding: 0.2rem 0.6rem; }
+table.rooms tbody tr { cursor: pointer; }
+table.rooms tbody tr:hover, table.rooms tbody tr:focus-visible { color: #fff; outline: 1px dotted var(--fg); }
+table.rooms tr.full { color: var(--muted); cursor: not-allowed; }
 .main .github { position: absolute; top: 1.2rem; right: 1.2rem; color: #fff; opacity: 0.35; transition: opacity 0.15s; line-height: 0; }
 .main .github:hover, .main .github:focus-visible { opacity: 0.85; }
 #room-code { text-transform: uppercase; flex: 1; min-width: 0; }

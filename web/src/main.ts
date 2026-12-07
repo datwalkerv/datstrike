@@ -1,4 +1,4 @@
-import init, { Engine } from "./wasm/client.js";
+import init, { Engine, rooms_request, decode_rooms } from "./wasm/client.js";
 import { Input } from "./input";
 import { Perf, jsHeapMB } from "./perf";
 import * as assets from "./assets";
@@ -144,7 +144,7 @@ $("quit").onclick = toMenu;
 
 // ---- game data ----
 // Downloads and builds the world while the menu shows, so Play is instant.
-const playButtons = [$<HTMLButtonElement>("create-room"), ...$<HTMLFormElement>("join-room").querySelectorAll<HTMLButtonElement>("button[type=submit]")];
+const playButtons = [$<HTMLButtonElement>("create-room"), ...document.querySelectorAll<HTMLButtonElement>("#join-room button[type=submit], #create-form button[type=submit]")];
 const dataStatus = $("data-status");
 let engineReady: Promise<Engine>;
 /** Startup timings (ms since navigation start), for the perf overlay and the measurements in docs/DEVELOPMENT.md. */
@@ -220,10 +220,99 @@ function parseRoom(text: string): [string, string | undefined] | null {
   return /^[A-Z0-9]{1,8}$/.test(code) ? [code, server] : null;
 }
 
-$("create-room").onclick = () => {
+interface RoomInfo { code: string; name: string; map: string; players: number; max: number; phase: number }
+interface RoomList { maps: string[]; rooms: RoomInfo[] }
+/** A new room's settings (the server checks them). */
+interface RoomSettings { name: string; public: boolean; maxPlayers: number; startMoney: number; map: string }
+const PHASE_NAMES = ["Warmup", "Freeze time", "Live", "Bomb planted", "Round over", "Match over"];
+
+/** Ask `server` for its maps and public rooms: a short-lived connection (`ListRooms`). */
+async function fetchRooms(server: string): Promise<RoomList> {
+  await engineReady; // the wasm module encodes the request
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(server);
+    ws.binaryType = "arraybuffer";
+    const timer = setTimeout(() => (ws.close(), reject(new Error("The server did not answer."))), 5000);
+    const done = () => (clearTimeout(timer), ws.close());
+    ws.onopen = () => ws.send(new Uint8Array(rooms_request())); // a copy typed as ArrayBuffer-backed
+    ws.onmessage = (e) => {
+      done();
+      const r = JSON.parse(decode_rooms(new Uint8Array(e.data as ArrayBuffer))) as RoomList & { error?: string };
+      if (r.error) reject(new Error(`Server rejected: ${r.error}`));
+      else resolve(r);
+    };
+    ws.onerror = () => (done(), reject(new Error(`Cannot reach ${server}.`)));
+  });
+}
+
+const roomList = $("room-list");
+const roomsStatus = $("rooms-status");
+async function refreshRooms() {
   const server = chosenServer();
-  if (server) startGame(server, "");
+  if (!server) return;
+  roomsStatus.textContent = "Loading rooms…";
+  roomList.replaceChildren();
+  let list: RoomList;
+  try {
+    list = await fetchRooms(server);
+  } catch (e) {
+    roomsStatus.textContent = e instanceof Error ? e.message : String(e);
+    return;
+  }
+  roomsStatus.textContent = list.rooms.length ? "" : "No public rooms. Create one, or enter a code.";
+  roomList.replaceChildren(
+    ...list.rooms.map((r) => {
+      const tr = document.createElement("tr");
+      for (const v of [r.name, r.map, `${r.players}/${r.max}`, PHASE_NAMES[r.phase] ?? ""]) tr.insertCell().textContent = v;
+      if (r.players >= r.max) tr.className = "full";
+      else {
+        tr.tabIndex = 0;
+        tr.onclick = () => startGame(server, r.code);
+        tr.onkeydown = (e) => e.key === "Enter" && startGame(server, r.code);
+      }
+      return tr;
+    }),
+  );
+}
+$("rooms-refresh").onclick = refreshRooms;
+
+const createWindow = $("create-window");
+const createStatus = $("create-status");
+const createHint = createStatus.textContent;
+const createMap = $<HTMLSelectElement>("create-map");
+const closeCreate = () => {
+  createWindow.hidden = true;
+  $("create-room").focus();
 };
+$("create-room").onclick = async () => {
+  const server = chosenServer();
+  if (!server) return;
+  $<HTMLInputElement>("create-name").value = `${settings.name}'s room`;
+  createWindow.hidden = false;
+  $("create-name").focus();
+  createMap.replaceChildren();
+  createStatus.textContent = createHint;
+  try {
+    createMap.replaceChildren(...(await fetchRooms(server)).maps.map((m) => new Option(m, m)));
+  } catch (e) {
+    createStatus.textContent = e instanceof Error ? e.message : String(e);
+  }
+};
+$<HTMLFormElement>("create-form").onsubmit = (e) => {
+  e.preventDefault();
+  const server = chosenServer();
+  if (!server) return;
+  const num = (id: string) => Number($<HTMLInputElement>(id).value);
+  startGame(server, "", {
+    name: $<HTMLInputElement>("create-name").value.trim(),
+    public: $<HTMLInputElement>("create-public").checked,
+    maxPlayers: num("create-max"),
+    startMoney: num("create-money"),
+    map: createMap.value,
+  });
+};
+$("create-cancel").onclick = closeCreate;
+createWindow.onkeydown = (e) => e.key === "Escape" && closeCreate();
 $<HTMLFormElement>("join-room").onsubmit = (e) => {
   e.preventDefault();
   const input = $<HTMLInputElement>("room-code");
@@ -357,6 +446,7 @@ menuSounds(overlay, () => settings.vol ** 2); // the same loudness curve as the 
 $("menu-join").onclick = () => {
   joinWindow.hidden = false;
   $("room-code").focus();
+  refreshRooms();
 };
 $("join-cancel").onclick = closeJoin;
 joinWindow.onkeydown = (e) => e.key === "Escape" && closeJoin();
@@ -412,13 +502,14 @@ function drawScoreboard(json: string, score: ArrayLike<number> = [0, 0]) {
 }
 
 /** Join `url`. The page owns the socket; the engine encodes/decodes the protocol. */
-function connect(engine: Engine, url: string, name: string, room: string, onStatus: (s: string) => void): WebSocket {
+function connect(engine: Engine, url: string, name: string, room: string, create: RoomSettings | undefined, onStatus: (s: string) => void): WebSocket {
   const ws = new WebSocket(url);
   ws.binaryType = "arraybuffer";
   let opened = false;
   ws.onopen = () => {
     opened = true;
-    engine.net_connect(name, room);
+    const c = create ?? { name: "", public: true, maxPlayers: 16, startMoney: 800, map: "" };
+    engine.net_connect(name, room, c.name, c.public, c.maxPlayers, c.startMoney, c.map);
     // Send the hello now: a background tab gets no animation frames to flush it.
     for (const m of engine.net_take()) ws.send(m);
   };
@@ -543,8 +634,9 @@ function fitCanvas(): boolean {
   return true;
 }
 
-/** Join `room` on `server` (`room` empty: create one). `server` null: offline (dev only, `?play`). */
-async function startGame(server: string | null, room = "") {
+/** Join `room` on `server` (`room` empty: create one with `create`). `server` null: offline (dev only, `?play`). */
+async function startGame(server: string | null, room = "", create?: RoomSettings) {
+  joinWindow.hidden = createWindow.hidden = true;
   backTo = "main";
   show("loading");
   $("loading-back").hidden = true;
@@ -581,7 +673,7 @@ async function startGame(server: string | null, room = "") {
   applySettings();
   if (server) {
     localStorage.setItem("datstrike.name", settings.name);
-    game.ws = connect(engine, server, settings.name, room, (msg) => {
+    game.ws = connect(engine, server, settings.name, room, create, (msg) => {
       if (input.locked) document.exitPointerLock();
       fail(msg);
     });
