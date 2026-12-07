@@ -14,7 +14,7 @@ use crate::camera::Camera;
 use crate::effects::{Atlas, EffectVertex, Effects, TRACER_OFFSET};
 use crate::net::{Net, Status};
 use crate::player::{LocalPlayer, MoveEvent};
-use sim::combat::{fall_damage, group, hit_damage, hitscan, WeaponEvent};
+use sim::combat::{fall_damage, group, hit_damage, hitscan, melee_hit, WeaponEvent};
 use sim::pmove::PlayerState;
 use sim::protocol::{end, phase, team, GameEvent, PlayerSnap};
 use sim::solids::WithPlayers;
@@ -798,7 +798,8 @@ impl Engine {
         let c = def.mode(alt).combat;
         if c.clip.is_none() {
             // Melee: only the sound, from our own trace (the server decides the damage).
-            let hit = hitscan(&self.collision, self.scene.targets().chain(self.scene.remote_targets(shooter)), origin, dir, c.range);
+            let line = hitscan(&self.collision, self.scene.targets().chain(self.scene.remote_targets(shooter)), origin, dir, c.range);
+            let hit = melee_hit(&self.collision, line, self.scene.remote_boxes(shooter), origin, dir, c.range);
             let at = if view { None } else { Some(origin) };
             self.scene.melee_sound(weapon, alt, hit.target.is_some(), hit.world, at, &mut self.audio);
             return;

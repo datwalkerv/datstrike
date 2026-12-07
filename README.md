@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./docs/icon.svg" width="10%" alt="datstrike" style="border-radius: 16px; box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);" />
+<img src="./web/public/favicon.svg" width="10%" alt="datstrike" style="border-radius: 16px; box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);" />
 
 # datstrike
 

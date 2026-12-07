@@ -1,24 +1,26 @@
-# Fly.io config for the game server. One machine = one game: deploy with `fly deploy --ha=false`
-# (two machines would split players into separate games). Clients connect with wss://<app>.fly.dev.
-app = "datstrike"
-primary_region = "fra"
+# fly.toml app configuration file generated for datstrike on 2026-12-06T22:47:24+02:00
+#
+# See https://docs.fly.io/reference/configuration for information about how to use this file.
+#
+
+app = 'datstrike'
+primary_region = 'fra'
 
 [build]
-  dockerfile = "Dockerfile"
+  dockerfile = 'Dockerfile'
 
 [http_service]
   internal_port = 27015
   force_https = true
-  # A game server holds live state: never stop it while idle.
-  auto_stop_machines = "off"
+  auto_stop_machines = 'stop'
   auto_start_machines = true
   min_machines_running = 1
 
   [http_service.concurrency]
-    type = "connections"
-    soft_limit = 32
+    type = 'connections'
     hard_limit = 64
+    soft_limit = 32
 
 [[vm]]
-  size = "shared-cpu-1x"
-  memory = "256mb"
+  size = 'shared-cpu-1x'
+  memory = '256mb'

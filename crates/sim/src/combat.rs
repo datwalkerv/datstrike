@@ -12,6 +12,7 @@ pub const MAX_HEALTH: f32 = 100.0;
 
 /// Studio hitgroups.
 pub mod group {
+    pub const GENERIC: i32 = 0;
     pub const HEAD: i32 = 1;
     pub const STOMACH: i32 = 3;
     pub const LEFT_LEG: i32 = 6;
@@ -108,6 +109,7 @@ pub struct WeaponState {
     pub(crate) burst_left: u8,
     pub(crate) burst_at: f64,
     pub(crate) burst_spread: f32,
+    pub(crate) burst_interval: f32,
 }
 
 impl WeaponState {
@@ -606,9 +608,10 @@ impl Loadout {
                     events.push(WeaponEvent::Zoom { weapon: i, level: 0 });
                 }
             }
-            Some(Secondary::Burst { first, burst_spread, .. }) if alt && c.clip.is_some() => {
+            Some(Secondary::Burst { first, interval, burst_spread, .. }) if alt && c.clip.is_some() => {
                 w.burst_left = 2;
                 w.burst_at = t + *first as f64;
+                w.burst_interval = *interval;
                 w.burst_spread = burst_spread.unwrap_or(spread);
             }
             _ => {}
@@ -653,7 +656,7 @@ impl Loadout {
         events.push(WeaponEvent::Fire { weapon: i, origin: inp.eye, dir, alt: true, pellet: 0, left: false, last: w.clip == 1 });
         w.clip -= 1;
         w.burst_left -= 1;
-        w.burst_at += 0.1;
+        w.burst_at += w.burst_interval as f64;
         if w.burst_left == 0 {
             (w.burst_at, w.burst_spread) = (0.0, 0.0);
         }
@@ -728,10 +731,46 @@ pub fn hitscan<'a>(world: &dyn Collide, targets: impl IntoIterator<Item = Target
     best
 }
 
+/// CS knife reach (`Swing`/`Stab`): when the `line` hitscan misses, the same line is traced
+/// with the duck hull (`head_hull`), against the world and every player box `(id, origin, ducked)`.
+/// That reaches the floor when looking down; a player found this way is hit in the generic group.
+pub fn melee_hit(world: &dyn Collide, line: Hit, players: impl IntoIterator<Item = (usize, Vec3, bool)>, origin: Vec3, dir: Vec3, range: f32) -> Hit {
+    if line.target.is_some() || line.world {
+        return line;
+    }
+    let tr = world.trace(origin, origin + dir * range, Hull::Duck);
+    let mut best = Hit { distance: tr.fraction * range, point: tr.end, target: None, world: tr.fraction < 1.0 };
+    let (lo, hi) = Hull::Duck.extents();
+    for (id, at, ducked) in players {
+        let (pl, ph) = if ducked { Hull::Duck } else { Hull::Stand }.extents();
+        if let Some(d) = ray_box(&Mat4::from_translation(at), pl + lo, ph + hi, origin, dir).filter(|&d| d < best.distance) {
+            best = Hit { distance: d, point: origin + dir * d, target: Some((id, group::GENERIC)), world: false };
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::boxworld::BoxWorld;
+
+    #[test]
+    fn knife_reaches_the_floor_and_a_near_miss_through_the_hull() {
+        // Floor at z=0; standing eye 64 up (centre 36 + view 17 = 53 here, still beyond 48 straight down).
+        let world = BoxWorld::default().with([-512.0, -512.0, -64.0], [512.0, 512.0, 0.0]);
+        let eye = Vec3::new(0.0, 0.0, 53.0);
+        let line = hitscan(&world, [], eye, -Vec3::Z, 48.0);
+        assert!(!line.world, "the line alone stops short of the floor");
+        let hit = melee_hit(&world, line, [], eye, -Vec3::Z, 48.0);
+        assert!(hit.world && hit.target.is_none(), "the hull reaches it: {hit:?}");
+        // A player whose box edge is 12 units beside the swing line (centre 28 off; box + hull = 32).
+        let dir = Vec3::X;
+        let other = (5, Vec3::new(40.0, 28.0, 36.0), false);
+        let line = hitscan(&world, [], eye, dir, 48.0);
+        assert_eq!(melee_hit(&world, line, [other], eye, dir, 48.0).target, Some((5, group::GENERIC)));
+        assert_eq!(melee_hit(&world, line, [(5, Vec3::new(40.0, 90.0, 36.0), false)], eye, dir, 48.0).target, None, "too far to the side");
+    }
     use crate::weapons::WeaponDefs;
 
     const DT: f32 = 1.0 / 64.0;
@@ -1073,5 +1112,22 @@ mod tests {
         let ev = run(&mut l, &d, 133, 30, |_| false, false);
         assert_eq!(fires(&ev), 2, "two follow-up shots on their own");
         assert_eq!(l.weapons[famas].clip, 25 - 3);
+    }
+
+    #[test]
+    fn glock_burst_fires_on_three_consecutive_ticks_and_rebursts_when_held() {
+        let d = defs();
+        let mut l = Loadout::full(&d);
+        let glock = idx(&d, "glock18");
+        let mut ev = Vec::new();
+        l.select(&d, glock, 0.0, &mut ev);
+        run2(&mut l, &d, 100, 1, |_| true);
+        run2(&mut l, &d, 101, 30, |_| false);
+        // CS FireRemaining has no time check for the Glock: one shot per frame.
+        let per_tick: Vec<usize> = (131..134).map(|k| fires(&run(&mut l, &d, k, 1, |_| true, false))).collect();
+        assert_eq!(per_tick, vec![1, 1, 1]);
+        // Held: the next burst after the 0.5 s cycle (32 ticks), not before.
+        assert_eq!(fires(&run(&mut l, &d, 134, 28, |_| true, false)), 0);
+        assert_eq!(fires(&run(&mut l, &d, 162, 6, |_| true, false)), 3);
     }
 }

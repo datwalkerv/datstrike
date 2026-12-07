@@ -337,6 +337,15 @@ impl Scene {
         if let (Some(snd), Some(a)) = (self.pick(&list), audio.as_mut()) {
             a.play(snd, at, 1.0);
         }
+        // CS TEXTURETYPE_PlaySound: the surface's material sound with it.
+        // shortcut: dust2 has no materials.txt entries, so every surface is concrete; parse
+        // materials.txt (and look up the hit texture) when a second map ships.
+        if world && !player {
+            let step = format!("player/pl_step{}.wav", 1 + self.random(2));
+            if let Some(a) = audio.as_mut() {
+                a.play(&step, at, 0.9);
+            }
+        }
     }
 
     /// Advance viewmodel and dummy animations (and dummy respawns); play viewmodel sound events.
@@ -375,6 +384,11 @@ impl Scene {
     /// Where a networked player's muzzle is (as last drawn).
     pub fn remote_muzzle(&self, id: u8) -> Option<Vec3> {
         self.remotes.iter().find(|r| r.id == id).and_then(|r| r.muzzle)
+    }
+
+    /// Living networked players except `except` as `(id, origin, ducked)`, for the knife's hull trace.
+    pub fn remote_boxes(&self, except: Option<u8>) -> impl Iterator<Item = (usize, Vec3, bool)> + '_ {
+        self.remotes.iter().filter(move |r| r.alive && Some(r.id) != except).map(|r| (r.id as usize, r.origin, r.ducked))
     }
 
     /// Living networked players except `except` as targets, for where effects stop (not damage).

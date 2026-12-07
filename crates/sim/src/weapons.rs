@@ -83,10 +83,11 @@ pub enum Secondary {
     /// A different attack (CS knife stab) with this mode's numbers.
     Attack { sequences: Sequences, sounds: Sounds, combat: Combat },
     /// Toggles 3-round burst (CS FAMAS, Glock): while on, each trigger pull fires this mode's
-    /// shot and then two more, `first` and then 0.1 s apart (CS `FireRemaining`). The follow-up
+    /// shot and then two more, `first` and then `interval` s apart (CS `FireRemaining`: FAMAS 0.05
+    /// then 0.1; the Glock's has no time check, so its follow-ups come on the next ticks: 0, 0). The follow-up
     /// shots use `burst_spread` (or the first shot's spread when `None`) and
     /// `burst_range_modifier`, with no recoil.
-    Burst { toggle_time: f32, first: f32, burst_spread: Option<f32>, burst_range_modifier: f32, sequences: Sequences, sounds: Sounds, combat: Combat },
+    Burst { toggle_time: f32, first: f32, #[serde(default = "burst_interval")] interval: f32, burst_spread: Option<f32>, burst_range_modifier: f32, sequences: Sequences, sounds: Sounds, combat: Combat },
     /// Scope (CS snipers, AUG, SG552): right click cycles through `fov` (degrees; unzoomed is 90).
     /// While zoomed the weapon uses `max_speed`/`cycle_time` if given; unzoomed, `unscoped`
     /// `[base, scale]` is added to the spread. `resume`: a shot unzooms and the zoom comes back
@@ -284,6 +285,10 @@ pub enum Accuracy {
     /// (`max` for the first shot). `fresh`: the shot uses the accuracy computed for it (G3SG1);
     /// otherwise the one left by the previous shot (SG550).
     Sniper { rate: f32, offset: f32, max: f32, fresh: bool },
+}
+
+fn burst_interval() -> f32 {
+    0.1
 }
 
 fn three() -> u32 {

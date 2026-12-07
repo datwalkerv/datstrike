@@ -3,7 +3,7 @@
 
 use formats::mdl::Mdl;
 use glam::{Mat4, Vec3};
-use sim::combat::{angle_vectors, group, hit_damage, hitscan, Target, WeaponEvent};
+use sim::combat::{angle_vectors, group, hit_damage, hitscan, melee_hit, Target, WeaponEvent};
 use sim::player::{run_cmd, time_of, Actor, PlayerCmd};
 use sim::playeranim::{death_sequence, AnimInput, AnimScratch, PlayerAnim, DEATH_SEQUENCES};
 use sim::pmove::{TICK_DT, TICK_RATE};
@@ -513,10 +513,10 @@ impl Game {
     }
 
     /// Resolve one shot by `shooter` as seen at `view_tick`.
-    /// Origin and yaw of player `p` at fractional tick `t` (nearest history entry).
-    fn placement_at(p: &Player, t: f64) -> Option<(Vec3, f32)> {
+    /// Where player `p` was at fractional tick `t` (nearest history entry).
+    fn history_at(p: &Player, t: f64) -> Option<&History> {
         let i = p.history.partition_point(|e| (e.tick as f64) <= t);
-        p.history.get(i.saturating_sub(1)).or(p.history.back()).map(|h| (h.origin, h.yaw))
+        p.history.get(i.saturating_sub(1)).or(p.history.back())
     }
 
     #[allow(clippy::too_many_arguments)] // one shot's full description
@@ -540,12 +540,17 @@ impl Game {
         let targets = ids.iter().zip(&bones).map(|(&id, b)| Target { id: id as usize, hitboxes: &self.a.models[self.players[&id].model as usize].hitboxes, bones: b });
         let c = self.a.defs[weapon].mode(alt).combat;
         let armor_ratio = c.armor_ratio;
-        let hit = hitscan(&*self.a.world, targets, origin, dir, c.range);
+        let mut hit = hitscan(&*self.a.world, targets, origin, dir, c.range);
+        if c.clip.is_none() {
+            // Knife: CS retries a missed line with the duck hull (reaches the floor and near misses).
+            let boxes = ids.iter().filter_map(|&id| Self::history_at(&self.players[&id], t).map(|h| (id as usize, h.origin, h.ducked)));
+            hit = melee_hit(&*self.a.world, hit, boxes, origin, dir, c.range);
+        }
         let mut dmg = hit.target.map(|(_, g)| hit_damage(c, hit.distance, g));
         // CS knife backstab: the victim faces away from the attacker (2D dot of their facing with
         // the attacker-to-victim line > 0.8), at the time the attacker saw them.
         if let (Some(mult), Some((victim, _)), Some(d)) = (c.backstab, hit.target, dmg.as_mut()) {
-            if let Some((at, yaw)) = self.players.get(&(victim as u8)).and_then(|v| Self::placement_at(v, t)) {
+            if let Some(&History { origin: at, yaw, .. }) = self.players.get(&(victim as u8)).and_then(|v| Self::history_at(v, t)) {
                 let los = (at - origin).truncate().normalize_or_zero();
                 let facing = glam::Vec2::from_angle(yaw.to_radians());
                 if los.dot(facing) > 0.8 {

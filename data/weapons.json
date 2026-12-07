@@ -177,7 +177,6 @@
       },
       "sounds": {
         "fire": [
-          "weapons/glock18-1.wav",
           "weapons/glock18-2.wav"
         ],
         "empty": "weapons/dryfire_pistol.wav"
@@ -238,7 +237,8 @@
       "secondary": {
         "kind": "burst",
         "toggle_time": 0.3,
-        "first": 0.1,
+        "first": 0,
+        "interval": 0,
         "burst_spread": 0.05,
         "burst_range_modifier": 0.9,
         "sequences": {
@@ -246,15 +246,13 @@
           "draw": "draw",
           "reload": "reload",
           "shoot": [
-            "shoot",
-            "shoot2"
+            "shoot"
           ],
           "shoot_empty": "shoot_empty"
         },
         "sounds": {
           "fire": [
-            "weapons/glock18-1.wav",
-            "weapons/glock18-2.wav"
+            "weapons/glock18-1.wav"
           ],
           "empty": "weapons/dryfire_pistol.wav"
         },
@@ -1870,7 +1868,8 @@
         },
         "sounds": {
           "fire": [
-            "weapons/famas-burst.wav"
+            "weapons/famas-1.wav",
+            "weapons/famas-2.wav"
           ],
           "empty": "weapons/dryfire_rifle.wav"
         },
