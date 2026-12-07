@@ -634,8 +634,9 @@ impl Loadout {
         let w = &mut self.weapons[i];
         if inp.attack {
             // CS: a grenade can't be thrown with the shield raised.
-            if !w.pin && !w.thrown && count > 0 && t >= self.next_attack && !self.shield_up {
-                w.pin = true;
+            // CS checks only m_flStartThrow: the next pin can come out before the redraw.
+            if !w.pin && count > 0 && t >= self.next_attack && !self.shield_up {
+                (w.pin, w.thrown) = (true, false);
                 w.idle_at = t + 0.5;
                 events.push(WeaponEvent::PullPin { weapon: i });
             }
@@ -1058,6 +1059,24 @@ mod tests {
         l.select(&d, knife, 7.0, &mut Vec::new());
         l.select(&d, flash, 7.5, &mut Vec::new());
         assert_eq!(thrown_at(&run(&mut l, &d, 512, 128, |_| false, false)), None);
+    }
+
+    #[test]
+    fn holding_fire_after_a_throw_pulls_the_next_pin_at_half_a_second_like_cs() {
+        let d = defs();
+        let (knife, flash) = (idx(&d, "knife"), idx(&d, "flashbang"));
+        let mut l = Loadout::empty(&d);
+        l.give(&d, knife);
+        l.give(&d, flash);
+        l.ammo[d[flash].ammo_index.unwrap()] = 2;
+        l.current = flash;
+        run(&mut l, &d, 0, 64, |_| true, false);
+        // Let go for one tick (thrown), then hold again: the pin comes out at the 0.5 s
+        // m_flNextPrimaryAttack, before the 0.75 s idle step would retire the flashbang.
+        let ev = run(&mut l, &d, 64, 64, |k| k > 64, false);
+        assert!(matches!(ev[0], WeaponEvent::Throw { .. }), "{ev:?}");
+        assert_eq!(&ev[1..], [WeaponEvent::PullPin { weapon: flash }], "{ev:?}");
+        assert_eq!(l.current, flash);
     }
 
     #[test]
