@@ -175,6 +175,11 @@ impl Net {
         self.outgoing.push(ClientMsg::Buy { item }.encode());
     }
 
+    /// Toggle night vision (CS `nightvision`).
+    pub fn night_vision(&mut self) {
+        self.outgoing.push(ClientMsg::NightVision.encode());
+    }
+
     /// Drop the weapon in hand (CS `drop`).
     pub fn drop_weapon(&mut self) {
         self.outgoing.push(ClientMsg::Drop.encode());

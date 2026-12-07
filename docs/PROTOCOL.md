@@ -35,6 +35,9 @@ The code is in `crates/sim/src/protocol.rs`, the server in `crates/server`, and 
 | 3 | Ping | `client_time f64, rtt_ms u16` |
 | 4 | Rename | `name str` (cleaned and made unique like the Hello name; shown from the next Scores) |
 | 5 | JoinTeam | `team u8 (0 T, 1 CT, 255 auto: the smaller team), skin u8 (0–3)`. Answered with Team |
+| 6 | Buy | `item u8` (a weapon's def index, or 202–207: ammo, Kevlar, Kevlar+Helmet, defuse kit, night vision). Refusals come back as Notice |
+| 7 | Drop | (none): drop the weapon in hand |
+| 8 | NightVision | (none): switch night vision on or off. Living owners only, at most every 0.3 s; answered with an Item event (sound 5 on, 6 off) |
 
 `cmd` = `forward i8, side i8` (move intent ×127), `yaw f32, pitch f32` (degrees), `buttons u8` (1 jump, 2 duck, 4 walk, 8 attack, 16 reload, 32 attack2: right click, the silencer toggle or knife stab, 64 use: defusing the bomb) and `weapon u8` (the weapon the player wants out). That's 12 bytes.
 
@@ -67,7 +70,7 @@ Commands are numbered: the commands in one Input have sequence numbers `first_se
   - `4 RoundStart`, `5 RoundLive` (freeze time is over).
   - `6 RoundEnd(winner u8 (0 T, 1 CT, 2 draw), reason u8)`. Reasons: 0 eliminated, 1 time ran out, 2 bomb exploded, 3 bomb defused, 4 game commencing, 5 draw.
   - `7 MatchEnd(winner u8)`.
-  - `8 Item(player, sound u8)`: a purchase or pickup sound.
+  - `8 Item(player, sound u8)`: a purchase or pickup sound, or night vision switching on (5) or off (6).
   - `9 Throw(player, weapon)`: a grenade leaves the hand (the thrower's team hears "Fire in the hole!"), or the C4 starts arming (the third-person animation only).
   - `10 Bounce(weapon, origin vec3)`: a grenade hit something (sound only).
   - `11 Explode(weapon, origin vec3)`: a grenade went off. The client draws the HE fireball or the smoke cloud and plays the sounds. Damage and blindness come from the server.

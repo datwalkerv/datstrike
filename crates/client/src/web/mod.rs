@@ -16,7 +16,7 @@ use crate::net::{Net, Status};
 use crate::player::{LocalPlayer, MoveEvent};
 use sim::combat::{fall_damage, group, hit_damage, hitscan, melee_hit, WeaponEvent};
 use sim::pmove::PlayerState;
-use sim::protocol::{end, phase, team, GameEvent, PlayerSnap};
+use sim::protocol::{end, item_sound, phase, team, GameEvent, PlayerSnap};
 use sim::solids::WithPlayers;
 use sim::trace::{BspWorld, Collide, Hull};
 use sim::weapons::{GrenadeKind, WeaponDef, C4_TIMER};
@@ -104,6 +104,8 @@ pub struct Engine {
     bomb_elapsed: Option<f32>,
     /// Our defuse: started at (real seconds) and its length.
     defusing: Option<(f64, f32)>,
+    /// Night vision is on (the server's `Item` sounds switch it; off when dead or without goggles).
+    nvg: bool,
     /// Screen shake (CS `UTIL_ScreenShake`): seconds left of 1, amplitude, rng.
     shake: (f32, f32, u32),
     step_rng: u32,
@@ -206,6 +208,7 @@ impl Engine {
             blind: Blind::default(),
             bomb_elapsed: None,
             defusing: None,
+            nvg: false,
             shake: (0.0, 0.0, 1),
             step_rng: 1,
             step_left: false,
@@ -296,6 +299,7 @@ impl Engine {
         lap(&mut self.phase_max, 3);
         self.hit_marker = (self.hit_marker - dt).max(0.0);
         self.blind.advance(dt);
+        self.nvg &= self.player.alive() && self.player.actor.nvg;
         // Recoil punch moves the rendered view (and, in the simulation, the shots).
         let punch = self.player.actor.loadout.punch;
         let mut view = Camera { pitch: self.cam.pitch + punch.x, yaw: self.cam.yaw + punch.y, ..self.cam };
@@ -323,12 +327,20 @@ impl Engine {
         let frustum = Frustum::from_view_proj(&vp);
         self.vis.update(&self.bsp, &self.mesh, view.origin, &frustum, self.use_pvs);
         lap(&mut self.phase_max, 4);
+        // CS CHudNightVision::Draw: a light of radius 750..800, re-rolled every frame.
+        let nvg = if self.nvg {
+            self.step_rng = self.step_rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            750.0 + (self.step_rng >> 8) as f32 % 51.0
+        } else {
+            0.0
+        };
         let globals = Globals {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: vp.inverse().to_cols_array_2d(),
             eye: view.origin.extend(1.0).to_array(),
-            params: [self.brightness, self.gamma, 0.0, 0.0],
+            params: [self.brightness, self.gamma, nvg, 0.0],
         };
+        self.scene.nvg = nvg;
         self.gpu.queue.write_buffer(&self.gpu.globals, 0, bytemuck::bytes_of(&globals));
         self.world.prepare(&self.gpu, &self.vis);
         self.models.begin_frame();
@@ -460,6 +472,13 @@ impl Engine {
         }
     }
 
+    /// Toggle night vision (key N; online only, the server switches it).
+    pub fn night_vision(&mut self) {
+        if let Some(net) = &mut self.net {
+            net.night_vision();
+        }
+    }
+
     /// Drop the weapon in hand (key G; online only, the server owns the world's items).
     pub fn drop_weapon(&mut self) {
         if let Some(net) = &mut self.net {
@@ -564,7 +583,8 @@ impl Engine {
     /// [health, alive, clip (-1: no ammo), reserve, reloading, crosshair gap (canvas px), kills, headshots,
     ///  hit marker 0..1, seconds to respawn, alt mode, horizontal speed, on ground, ducked,
     ///  zoom FOV (90: unzoomed), the weapon has a sniper scope, armor, helmet, defuse kit,
-    ///  flashbang white 0..1, plant/defuse progress 0..1 (-1: none), C4 icon (0 none, 1 carried, 2 in a bomb site)]
+    ///  flashbang white 0..1, plant/defuse progress 0..1 (-1: none), C4 icon (0 none, 1 carried, 2 in a bomb site),
+    ///  night vision on]
     pub fn hud(&self) -> Vec<f32> {
         let p = &self.player;
         let l = &p.actor.loadout;
@@ -601,6 +621,7 @@ impl Engine {
                 Some(_) if self.collision.in_bomb_zone(p.state().origin, p.state().ducked) => 2.0,
                 Some(_) => 1.0,
             },
+            self.nvg as u32 as f32,
         ]
     }
 
@@ -787,6 +808,9 @@ impl Engine {
                     }
                 }
                 GameEvent::Item { player, sound } => {
+                    if Some(player) == me && matches!(sound, item_sound::NVG_ON | item_sound::NVG_OFF) {
+                        self.nvg = sound == item_sound::NVG_ON;
+                    }
                     let at = if Some(player) == me { None } else { self.scene.remote_origin(player) };
                     if let (Some(a), true) = (&mut self.audio, Some(player) == me || at.is_some()) {
                         a.play(sim::protocol::ITEM_SOUNDS[sound as usize], at, 1.0);

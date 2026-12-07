@@ -84,6 +84,8 @@ struct Puppet {
 }
 
 pub struct Scene {
+    /// The night-vision light radius at the eye (0: off), as in `common.wgsl`.
+    pub nvg: f32,
     models: Vec<Loaded>,
     weapons: Vec<Weapon>,
     current: usize,
@@ -152,6 +154,7 @@ impl Scene {
         }
         let view_anim = ViewAnim::new(&weapons[0].seqs);
         Ok(Scene {
+            nvg: 0.0,
             models,
             weapons,
             current: 0,
@@ -485,10 +488,12 @@ impl Scene {
 
     /// Queue all models for drawing (animation state was advanced by `animate`).
     pub fn queue(&mut self, pass: &mut ModelPass, bsp: &Bsp, cam: &Camera, aspect: f32, brightness: f32, viewmodel: bool) {
+        let nvg = self.nvg;
         let vp = cam.view_proj(aspect);
         let frustum = Frustum::from_view_proj(&vp);
         let light_for = |p: Vec3| Lighting {
-            color: light_at(bsp, p).unwrap_or(Vec3::splat(0.5)).max(Vec3::splat(MIN_LIGHT)),
+            // shortcut: night vision lights models like lightmaps (`nvg_light`), not GoldSrc's studio dlight falloff.
+            color: light_at(bsp, p).unwrap_or(Vec3::splat(0.5)).max(Vec3::splat(MIN_LIGHT)) + Vec3::new(1.0, 20.0, 1.0) * (nvg - p.distance(cam.origin)).max(0.0) / (256.0 * 255.0),
             brightness,
             dir: SUN_DIR,
             directional: 0.4,

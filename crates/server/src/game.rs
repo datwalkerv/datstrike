@@ -217,6 +217,9 @@ struct Player {
     deaths: u16,
     ping_ms: u16,
     money: u32,
+    /// Night vision switched on (CS `m_bNightVisionOn`), and the tick the next toggle is allowed.
+    nvg_on: bool,
+    nvg_next: u32,
 }
 
 pub struct Game {
@@ -329,6 +332,8 @@ impl Game {
                 deaths: 0,
                 ping_ms: 0,
                 money: START_MONEY,
+                nvg_on: false,
+                nvg_next: 0,
             },
         );
         Ok((id, ServerMsg::Welcome { id, team, tick: self.tick, room: String::new() }))
@@ -398,9 +403,13 @@ impl Game {
             self.drop_weapon(id, current, false);
             return None;
         }
+        if let ClientMsg::NightVision = m {
+            self.toggle_nvg(id);
+            return None;
+        }
         let p = self.players.get_mut(&id)?;
         match m {
-            ClientMsg::Hello { .. } | ClientMsg::Rename { .. } | ClientMsg::JoinTeam { .. } | ClientMsg::Buy { .. } | ClientMsg::Drop => None,
+            ClientMsg::Hello { .. } | ClientMsg::Rename { .. } | ClientMsg::JoinTeam { .. } | ClientMsg::Buy { .. } | ClientMsg::Drop | ClientMsg::NightVision => None,
             ClientMsg::Ping { client_time, rtt_ms } => {
                 p.ping_ms = rtt_ms;
                 Some(ServerMsg::Pong { client_time })
@@ -834,6 +843,19 @@ impl Game {
         }
     }
 
+    /// CS `nightvision`: living players only, at most every 0.3 s (the wait starts even without
+    /// the goggles); everyone near hears it switch.
+    fn toggle_nvg(&mut self, id: u8) {
+        let tick = self.tick;
+        let Some(p) = self.players.get_mut(&id).filter(|p| p.actor.alive && tick >= p.nvg_next) else { return };
+        p.nvg_next = tick + TICK_RATE * 3 / 10;
+        if p.actor.nvg {
+            p.nvg_on = !p.nvg_on;
+            let sound = if p.nvg_on { item_sound::NVG_ON } else { item_sound::NVG_OFF };
+            self.events.push(GameEvent::Item { player: id, sound });
+        }
+    }
+
     fn kill(&mut self, victim: u8, killer: u8, weapon: u8, hit_group: i32, ducked: bool, variant: u32) {
         let tick = self.tick;
         // CS PackDeadPlayerItems: the best gun (primary, else pistol) drops with its ammo.
@@ -850,6 +872,7 @@ impl Game {
             v.actor.state.velocity.x = 0.0;
             v.actor.state.velocity.y = 0.0;
             v.deaths += 1;
+            v.nvg_on = false;
             v.died_tick = Some(tick);
             v.death_seq = death_sequence(hit_group, ducked, variant);
             v.anim.die(&self.a.models[v.model as usize], DEATH_SEQUENCES[v.death_seq as usize]);
@@ -1615,6 +1638,31 @@ pub(crate) mod tests {
         g.players.get_mut(&other).unwrap().actor.state.origin = at;
         g.tick();
         assert!(g.players[&other].actor.loadout.owns(c4) && g.players[&other].actor.loadout.reserve(&g.a.defs, c4) == 1);
+    }
+
+    #[test]
+    fn night_vision_toggles_for_owners_every_0_3_seconds_and_goes_off_on_death() {
+        let Some(a) = assets() else { return };
+        let mut g = Game::new(Rc::new(a));
+        let (t, ct) = (enter(&mut g, "t"), enter(&mut g, "ct"));
+        go_live(&mut g);
+        let sounds = |g: &mut Game| g.events.drain(..).filter_map(|e| if let GameEvent::Item { player, sound } = e { Some((player, sound)) } else { None }).collect::<Vec<_>>();
+        sounds(&mut g);
+        g.message(t, ClientMsg::NightVision);
+        assert!(sounds(&mut g).is_empty(), "no goggles");
+        g.tick += TICK_RATE;
+        g.players.get_mut(&t).unwrap().actor.nvg = true;
+        g.message(t, ClientMsg::NightVision);
+        g.message(t, ClientMsg::NightVision);
+        assert_eq!(sounds(&mut g), [(t, item_sound::NVG_ON)], "the second press is inside 0.3 s");
+        g.tick += TICK_RATE * 3 / 10;
+        g.message(t, ClientMsg::NightVision);
+        assert_eq!(sounds(&mut g), [(t, item_sound::NVG_OFF)]);
+        g.tick += TICK_RATE;
+        g.message(t, ClientMsg::NightVision);
+        g.players.get_mut(&t).unwrap().actor.damage(f32::INFINITY);
+        g.kill(t, ct, 0, 0, false, 0);
+        assert!(!g.players[&t].nvg_on);
     }
 
     #[test]

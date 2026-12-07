@@ -54,6 +54,8 @@ pub enum ClientMsg {
     Buy { item: u8 },
     /// Drop the weapon in hand (CS `drop`, key G); the knife can't be dropped.
     Drop,
+    /// Toggle night vision (CS `nightvision`, key N); the server answers with an `Item` sound.
+    NightVision,
 }
 
 /// A weapon lying in (or flying through) the world, dropped by a player.
@@ -138,14 +140,17 @@ pub enum GameEvent {
 }
 
 /// What CS plays when a player gets an item (`GameEvent::Item`): ammo (`GiveAmmo`), a weapon
-/// (`AddPlayerItem`), Kevlar or Kevlar+Helmet, the defuse kit (thigh pack), night vision.
-pub const ITEM_SOUNDS: [&str; 5] = ["items/9mmclip1.wav", "items/gunpickup2.wav", "items/ammopickup2.wav", "items/kevlar.wav", "items/equip_nvg.wav"];
+/// (`AddPlayerItem`), Kevlar or Kevlar+Helmet, the defuse kit (thigh pack), night vision, and
+/// switching night vision on or off.
+pub const ITEM_SOUNDS: [&str; 7] = ["items/9mmclip1.wav", "items/gunpickup2.wav", "items/ammopickup2.wav", "items/kevlar.wav", "items/equip_nvg.wav", "items/nvg_on.wav", "items/nvg_off.wav"];
 pub mod item_sound {
     pub const AMMO: u8 = 0;
     pub const WEAPON: u8 = 1;
     pub const ARMOR: u8 = 2;
     pub const DEFUSER: u8 = 3;
     pub const NVG: u8 = 4;
+    pub const NVG_ON: u8 = 5;
+    pub const NVG_OFF: u8 = 6;
 }
 
 /// `RoundEnd` winner when nobody won.
@@ -504,6 +509,7 @@ impl ClientMsg {
                 w.u8(*item);
             }
             ClientMsg::Drop => w.u8(7),
+            ClientMsg::NightVision => w.u8(8),
         }
         w.0
     }
@@ -548,6 +554,7 @@ impl ClientMsg {
                 ClientMsg::Buy { item }
             }
             7 => ClientMsg::Drop,
+            8 => ClientMsg::NightVision,
             t => return Err(format!("unknown client message {t}")),
         };
         r.end()?;
@@ -845,6 +852,7 @@ mod tests {
             ClientMsg::Buy { item: 16 },
             ClientMsg::Buy { item: buy::NVG },
             ClientMsg::Drop,
+            ClientMsg::NightVision,
         ];
         let snap = Snapshot {
             tick: 4000,

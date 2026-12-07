@@ -186,6 +186,8 @@ body:has(#overlay[data-screen="team"]) #dead { display: none; }
 
 /* Flashbang blindness (CS UTIL_ScreenFade): white over the view and HUD; opacity set per frame. */
 #flash { position: absolute; inset: 0; pointer-events: none; background: #fff; opacity: 0; }
+/* CS night vision: FillRGBA(50, 225, 50, 110) over the screen, which GoldSrc blends additively. */
+#nvg { position: absolute; inset: 0; pointer-events: none; background: rgb(50 225 50 / 0.431); mix-blend-mode: plus-lighter; }
 
 /* Sniper scope (CS sniper_scope / scope_arc): a black frame with a circular sight and thin cross. */
 #scope { position: absolute; inset: 0; pointer-events: none;

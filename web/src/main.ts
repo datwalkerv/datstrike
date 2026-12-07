@@ -30,6 +30,7 @@ const hud = {
   center: $<HTMLDivElement>("center"),
   scope: $<HTMLDivElement>("scope"),
   flash: $<HTMLDivElement>("flash"),
+  nvg: $<HTMLDivElement>("nvg"),
   bartime: $<HTMLDivElement>("bartime"),
   feed: $<HTMLOListElement>("feed"),
   scoreboard: $<HTMLDivElement>("scoreboard"),
@@ -303,7 +304,7 @@ const ACTION_LABELS: Record<config.Action, string> = {
   JUMP: "Jump", DUCK: "Crouch", WALK: "Walk", RELOAD: "Reload", USE: "Use (defuse)",
 };
 /** Key codes reserved by the game UI. */
-const RESERVED = new Set(["Escape", "Tab", "Backquote", "KeyV", "KeyP", "KeyB", "KeyG", "KeyQ", "KeyM", "KeyF", "Comma", "Period", ...[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `Digit${n}`)]);
+const RESERVED = new Set(["Escape", "Tab", "Backquote", "KeyV", "KeyP", "KeyB", "KeyG", "KeyN", "KeyQ", "KeyM", "KeyF", "Comma", "Period", ...[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `Digit${n}`)]);
 const keyName = (code: string) => code.replace(/^Key|^Digit/, "").replace(/(Left|Right)$/, " $1");
 
 function drawBinds() {
@@ -494,8 +495,9 @@ function csCrosshair(weapon: string, clip: number, alt: number, speed: number, o
 /** Update the HUD from `Engine::hud()`: see crates/client/src/web/mod.rs for the layout. */
 /** `round`: `Engine::round_state()` when online, else null (offline practice has no rounds). */
 function drawHud(view: Hud, h: Float32Array | number[], weapon: string, now: number, spectating: boolean, round: Float32Array | null, watching: string) {
-  const [health, alive, clip, reserve, , , , , hit, respawnIn, alt, speed, onGround, ducked, zoomFov, sniper, armor, helmet, defuser, flash, progress, c4] = h;
+  const [health, alive, clip, reserve, , , , , hit, respawnIn, alt, speed, onGround, ducked, zoomFov, sniper, armor, helmet, defuser, flash, progress, c4, nvg] = h;
   hud.flash.style.opacity = String(flash);
+  hud.nvg.hidden = !(nvg > 0);
   // CS BarTime: planting or defusing.
   hud.bartime.hidden = !(alive > 0 && progress >= 0);
   hud.bartime.style.setProperty("--done", String(Math.max(0, progress)));
@@ -730,6 +732,7 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
     if (slot && input.locked && Number(slot[1]) >= 1 && Number(slot[1]) <= 5) engine.select_slot(Number(slot[1]));
     if (e.code === "KeyB" && input.locked && server && engine.round_state()[6]) openBuyMenu();
     if (e.code === "KeyG" && input.locked) engine.drop_weapon();
+    if (e.code === "KeyN" && input.locked && !e.repeat) engine.night_vision();
     if (e.code === "Comma" && input.locked) engine.buy(AMMO_PACK.primary);
     if (e.code === "Period" && input.locked) engine.buy(AMMO_PACK.secondary);
     if (e.code === "KeyQ" && input.locked) engine.select_last();
