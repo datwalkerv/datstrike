@@ -4,12 +4,12 @@
 use formats::mdl::Mdl;
 use glam::{Mat4, Vec3};
 use sim::combat::{angle_vectors, group, hit_damage, hitscan, melee_hit, Target, WeaponEvent};
-use sim::player::{run_cmd, time_of, Actor, PlayerCmd};
+use sim::player::{buttons, run_cmd, time_of, Actor, PlayerCmd};
 use sim::playeranim::{death_sequence, AnimInput, AnimScratch, PlayerAnim, DEATH_SEQUENCES};
 use sim::pmove::{TICK_DT, TICK_RATE};
 use sim::solids::WithPlayers;
 use crate::rules::{Action, Rules, BUY_TICKS, KILL_REWARD, MAX_MONEY, START_MONEY};
-use sim::protocol::{buy, item_sound, phase, team, ClientMsg, GameEvent, ItemSnap, PlayerSnap, MAX_ITEMS, RoundInfo, ScoreEntry, ServerMsg, Snapshot, MAX_NAME, MAX_PLAYERS, SKINS, SNAPSHOT_EVERY, VERSION};
+use sim::protocol::{buy, end, item_sound, phase, team, ClientMsg, GameEvent, ItemSnap, PlayerSnap, MAX_ITEMS, RoundInfo, ScoreEntry, ServerMsg, Snapshot, MAX_NAME, MAX_PLAYERS, SKINS, SNAPSHOT_EVERY, VERSION};
 use sim::trace::{Collide, Hull};
 use sim::weapons::{slot, Ammo, GrenadeKind, WeaponDef, GRENADE_FUSE};
 use std::collections::{BTreeMap, VecDeque};
@@ -59,6 +59,31 @@ struct Grenade {
     on_ground: bool,
     bounces: u32,
 }
+
+/// The planted C4 (CS `CGrenade` with `m_bIsC4`). It goes off when `Rules` says the bomb
+/// timer ran out.
+struct PlantedBomb {
+    def: usize,
+    planter: u8,
+    origin: Vec3,
+    velocity: Vec3,
+    yaw: f32,
+    on_ground: bool,
+    defuse: Option<Defuse>,
+}
+
+/// A CT defusing (CS `m_pBombDefuser`): done at `done`, cancelled unless `+use` is still held by `renew`.
+struct Defuse {
+    player: u8,
+    done: u32,
+    renew: u32,
+}
+
+/// CS `MAX_PLAYER_USE_RADIUS` and `VIEW_FIELD_NARROW`: what a player can `+use`.
+const USE_RADIUS: f32 = 64.0;
+const USE_DOT: f32 = 0.7;
+/// CS `NEXT_DEFUSE_TIME`: the use key must keep the defuse alive this often.
+const DEFUSE_RENEW_TICKS: u32 = TICK_RATE / 2;
 
 /// One tick of GoldSrc `MOVETYPE_BOUNCE` for a point (`SV_Physics_Toss` with CS `BounceTouch`):
 /// reflect with backoff `2 - friction`; once on the ground each touch keeps 0.8 of the speed and
@@ -207,6 +232,11 @@ pub struct Game {
     items: Vec<Item>,
     grenades: Vec<Grenade>,
     next_item: u16,
+    bomb: Option<PlantedBomb>,
+    /// CS `m_iC4Guy`: the bomb goes round the terrorists, one more each round.
+    c4_guy: usize,
+    /// Centre messages for single players, sent with the next tick.
+    notices: Vec<(u8, String)>,
 }
 
 fn clean_name(raw: &str) -> String {
@@ -227,7 +257,7 @@ fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
 impl Game {
     /// `a` is shared by every room on the server.
     pub fn new(a: Rc<Assets>) -> Game {
-        Game { a, players: BTreeMap::new(), tick: 0, events: Vec::new(), rng: 0x1234_5678, spawn_cursor: [0, 0], scratch: AnimScratch::default(), bones: Vec::new(), rules: Rules::default(), items: Vec::new(), grenades: Vec::new(), next_item: 0 }
+        Game { a, players: BTreeMap::new(), tick: 0, events: Vec::new(), rng: 0x1234_5678, spawn_cursor: [0, 0], scratch: AnimScratch::default(), bones: Vec::new(), rules: Rules::default(), items: Vec::new(), grenades: Vec::new(), next_item: 0, bomb: None, c4_guy: 0, notices: Vec::new() }
     }
 
     pub fn player_count(&self) -> usize {
@@ -511,16 +541,22 @@ impl Game {
         let a = Rc::clone(&self.a);
         let Some(p) = self.players.get_mut(&id) else { return };
         let l = &mut p.actor.loadout;
-        if !l.owns(def) || !matches!(a.defs[def].slot, slot::PRIMARY | slot::PISTOL) {
+        let bomb = a.defs[def].bomb.is_some();
+        if !l.owns(def) || !(matches!(a.defs[def].slot, slot::PRIMARY | slot::PISTOL) || bomb) {
             return;
         }
         let (clip, alt) = (l.weapons[def].clip, l.weapons[def].alt);
         let ammo = match a.defs[def].ammo_index {
-            Some(ai) if death => std::mem::take(&mut l.ammo[ai]),
+            Some(ai) if death || bomb => std::mem::take(&mut l.ammo[ai]),
             _ => 0,
         };
         l.remove(&a.defs, def);
         self.spawn_item(id, def, clip, alt, ammo, death);
+        if bomb {
+            // cstrike_english.txt #Game_bomb_drop, to the terrorists.
+            let text = format!("{} dropped the bomb", self.players[&id].name);
+            self.notify_team(team::T, None, &text);
+        }
     }
 
     /// Put a dropped gun in the world from player `id` (see `drop_weapon`).
@@ -558,7 +594,8 @@ impl Game {
             let taker = it.on_ground.then(|| {
                 self.players.iter().find(|(_, p)| {
                     let (o, half) = (p.actor.state.origin, Vec3::new(17.0, 17.0, if p.actor.state.ducked { 19.0 } else { 37.0 }));
-                    p.actor.alive && p.team != team::SPEC && (it.origin - o).abs().cmple(half).all() && p.actor.loadout.in_slot(&a.defs, slot).is_none()
+                    let allowed = a.defs[it.def].bomb.is_none() || p.team == team::T;
+                    allowed && p.actor.alive && p.team != team::SPEC && (it.origin - o).abs().cmple(half).all() && p.actor.loadout.in_slot(&a.defs, slot).is_none()
                 })
             });
             let Some((&id, _)) = taker.flatten() else {
@@ -573,6 +610,137 @@ impl Game {
                 l.ammo[ai] = (l.ammo[ai] + it.ammo).min(a.ammo[ai].max);
             }
             self.events.push(GameEvent::Item { player: id, sound: item_sound::WEAPON });
+            if a.defs[it.def].bomb.is_some() {
+                // cstrike_english.txt #Got_bomb and #Game_bomb_pickup.
+                self.notices.push((id, "You picked up the bomb!".into()));
+                let text = format!("{} picked up the bomb", self.players[&id].name);
+                self.notify_team(team::T, Some(id), &text);
+            }
+        }
+    }
+
+    /// A centre message to every player of `team` but `except`.
+    fn notify_team(&mut self, team: u8, except: Option<u8>, text: &str) {
+        let ids: Vec<u8> = self.players.iter().filter(|(&id, p)| p.team == team && Some(id) != except).map(|(&id, _)| id).collect();
+        self.notices.extend(ids.into_iter().map(|id| (id, text.to_string())));
+    }
+
+    /// CS `GiveC4`: the next living terrorist in turn gets the bomb.
+    fn give_c4(&mut self) {
+        let Some(c4) = self.a.defs.iter().position(|d| d.bomb.is_some()) else { return };
+        let ts: Vec<u8> = self.players.iter().filter(|(_, p)| p.team == team::T && p.actor.alive).map(|(&id, _)| id).collect();
+        if ts.is_empty() {
+            return;
+        }
+        self.c4_guy = self.c4_guy % ts.len() + 1;
+        let defs = Rc::clone(&self.a);
+        let l = &mut self.players.get_mut(&ts[self.c4_guy - 1]).expect("listed").actor.loadout;
+        l.give(&defs.defs, c4);
+        l.ammo[defs.defs[c4].ammo_index.expect("validated")] = 1;
+    }
+
+    /// The C4 was planted by `id` where it stands (CS `ShootSatchelCharge`).
+    fn plant(&mut self, id: u8, def: usize) {
+        let Some(p) = self.players.get(&id) else { return };
+        let (origin, yaw) = (p.actor.state.origin, p.last_cmd.yaw - 90.0);
+        self.bomb = Some(PlantedBomb { def, planter: id, origin, velocity: Vec3::ZERO, yaw, on_ground: false, defuse: None });
+        self.rules.bomb_planted(self.tick);
+        self.events.push(GameEvent::BombPlanted { player: id });
+    }
+
+    /// The planted bomb falls into place; CTs holding `+use` on it defuse it (CS `CGrenade::Use`,
+    /// `C4Think`, `DefuseBombStart/End`).
+    fn run_bomb(&mut self) {
+        let Some(mut b) = self.bomb.take() else { return };
+        if !b.on_ground {
+            b.on_ground = toss(&*self.a.world, &mut b.origin, &mut b.velocity, Hull::Point);
+        }
+        let tick = self.tick;
+        if let Some(d) = &b.defuse {
+            let p = self.players.get(&d.player).filter(|p| p.actor.alive);
+            let grounded = p.is_some_and(|p| p.actor.state.on_ground);
+            if p.is_none() || tick > d.renew || !grounded {
+                let id = d.player;
+                b.defuse = None;
+                if let Some(p) = self.players.get_mut(&id) {
+                    p.actor.frozen = false;
+                    if p.actor.alive && !grounded {
+                        self.notices.push((id, "You must be on the ground\nto defuse the bomb!".into()));
+                    }
+                }
+                self.events.push(GameEvent::Defuse { player: id, seconds: 0.0 });
+            } else if tick >= d.done {
+                let id = d.player;
+                if let Some(p) = self.players.get_mut(&id) {
+                    p.actor.frozen = false;
+                    p.kills += 3; // CS: frags for the defuser
+                }
+                self.events.push(GameEvent::BombDefused { player: id });
+                if let Some(action) = self.rules.bomb_defused(tick) {
+                    self.apply(action);
+                }
+                return; // the bomb is gone
+            }
+        }
+        if self.rules.phase == phase::PLANTED {
+            let center = b.origin + Vec3::Z * 4.0;
+            for (&id, p) in self.players.iter_mut().filter(|(_, p)| p.team == team::CT && p.actor.alive && p.last_cmd.buttons & buttons::USE != 0) {
+                let eye = p.actor.state.eye();
+                let (fwd, _, _) = angle_vectors(p.last_cmd.pitch, p.last_cmd.yaw);
+                if p.actor.state.origin.distance(center) > USE_RADIUS || (center - eye).normalize_or_zero().dot(fwd) <= USE_DOT {
+                    continue;
+                }
+                match &mut b.defuse {
+                    Some(d) if d.player == id => d.renew = tick + DEFUSE_RENEW_TICKS,
+                    Some(_) => {}
+                    None if !p.actor.state.on_ground => self.notices.push((id, "You must be on the ground\nto defuse the bomb!".into())),
+                    None => {
+                        let kit = p.actor.defuser;
+                        let seconds = if kit { 5.0 } else { 10.0 };
+                        p.actor.frozen = true; // CS SET_CLIENT_MAXSPEED 1, and no firing
+                        b.defuse = Some(Defuse { player: id, done: tick + (seconds * TICK_RATE as f32) as u32, renew: tick + DEFUSE_RENEW_TICKS });
+                        let text = if kit { "Defusing bomb WITH Defuse kit." } else { "Defusing bomb WITHOUT Defuse kit." };
+                        self.notices.push((id, text.into()));
+                        self.events.push(GameEvent::Defuse { player: id, seconds });
+                    }
+                }
+            }
+        }
+        self.bomb = Some(b);
+    }
+
+    /// The bomb timer ran out (CS `Detonate2`/`Explode2`): the blast hurts everyone in range,
+    /// through walls, Ts included.
+    fn explode_bomb(&mut self) {
+        let Some(b) = self.bomb.take() else { return };
+        let a = Rc::clone(&self.a);
+        let c = &a.defs[b.def].combat;
+        if let Some(d) = &b.defuse {
+            if let Some(p) = self.players.get_mut(&d.player) {
+                p.actor.frozen = false;
+            }
+        }
+        // Lifted off the floor by (dmg - 24) * 0.6 with pev->dmg 100, as the HE.
+        let spot = b.origin + Vec3::Z * 8.0;
+        let tr = a.world.trace(spot, spot - Vec3::Z * 40.0, Hull::Point);
+        let origin = if tr.fraction < 1.0 { tr.end + tr.normal * (100.0 - 24.0) * 0.6 } else { b.origin };
+        self.events.push(GameEvent::Explode { weapon: b.def as u8, origin });
+        if let Some(p) = self.players.get_mut(&b.planter) {
+            p.kills += 3; // CS: frags for the planter
+        }
+        let ids: Vec<u8> = self.players.keys().copied().collect();
+        for id in ids {
+            let variant = self.random();
+            let Some(p) = self.players.get_mut(&id).filter(|p| p.actor.alive) else { continue };
+            let d = c.damage - p.actor.state.origin.distance(origin) * (c.damage / c.range);
+            if d < 1.0 {
+                continue;
+            }
+            let ducked = p.actor.state.ducked;
+            let d = blast_armor(&mut p.actor, d);
+            if p.actor.damage(d) {
+                self.kill(id, id, b.def as u8, group::GENERIC, ducked, variant);
+            }
         }
     }
 
@@ -669,9 +837,13 @@ impl Game {
     fn kill(&mut self, victim: u8, killer: u8, weapon: u8, hit_group: i32, ducked: bool, variant: u32) {
         let tick = self.tick;
         // CS PackDeadPlayerItems: the best gun (primary, else pistol) drops with its ammo.
-        let defs = &self.a.defs;
+        let a = Rc::clone(&self.a);
+        let defs = &a.defs;
         if let Some(gun) = self.players.get(&victim).and_then(|v| v.actor.loadout.in_slot(defs, slot::PRIMARY).or_else(|| v.actor.loadout.in_slot(defs, slot::PISTOL))) {
             self.drop_weapon(victim, gun, true);
+        }
+        if let Some(c4) = self.players.get(&victim).and_then(|v| v.actor.loadout.in_slot(defs, slot::C4)) {
+            self.drop_weapon(victim, c4, true);
         }
         if let Some(v) = self.players.get_mut(&victim) {
             // The body drops straight down (`fall_bodies`).
@@ -698,6 +870,7 @@ impl Game {
         let mut weapon_events = Vec::new();
         let mut shots = Vec::new();
         let mut throws = Vec::new();
+        let mut arms = Vec::new();
         let mut fell = false;
         // Other living players, solid to this one (positions as of the start of its moves).
         let others: Vec<(Vec3, bool)> = self.players.iter().filter(|(&o, p)| o != id && p.actor.alive).map(|(_, p)| (p.actor.state.origin, p.actor.state.ducked)).collect();
@@ -723,6 +896,8 @@ impl Game {
                     match *e {
                         WeaponEvent::Fire { weapon, origin, dir, alt, pellet, .. } => shots.push((weapon, origin, dir, alt, pellet > 0, view_tick)),
                         WeaponEvent::Throw { weapon, origin, velocity } => throws.push((weapon, p.actor.state.eye(), origin, velocity)),
+                        WeaponEvent::Arm { weapon } => arms.push((weapon, false)),
+                        WeaponEvent::Plant { weapon } => arms.push((weapon, true)),
                         _ => {}
                     }
                 }
@@ -739,6 +914,16 @@ impl Game {
             }
             self.events.push(GameEvent::Shot { player: id, weapon: weapon as u8, alt, pellet, origin, dir });
             self.shoot(id, team, weapon, alt, origin, dir, view_tick);
+        }
+        for (weapon, planted) in arms {
+            if planted {
+                self.plant(id, weapon);
+            } else {
+                if let Some(p) = self.players.get_mut(&id) {
+                    p.anim.fire();
+                }
+                self.events.push(GameEvent::Throw { player: id, weapon: weapon as u8 });
+            }
         }
         for (weapon, eye, origin, velocity) in throws {
             if let Some(p) = self.players.get_mut(&id) {
@@ -866,43 +1051,60 @@ impl Game {
             alive[p.team as usize] += p.actor.alive as usize;
         }
         for action in self.rules.tick(self.tick, players, alive) {
-            match action {
-                Action::StartRound { new_match } => {
-                    self.spawn_cursor = [0, 0];
-                    self.items.clear(); // CS CleanUpMap
-                    self.grenades.clear();
-                    // Who keeps their loadout is decided first; then everyone leaves the map so
-                    // nobody's old position blocks a spawn point.
-                    let mut placing = Vec::new();
-                    for (&id, p) in self.players.iter_mut().filter(|(_, p)| p.team != team::SPEC) {
-                        if new_match {
-                            p.money = START_MONEY;
-                        }
-                        if new_match {
-                            (p.kills, p.deaths) = (0, 0);
-                        }
-                        placing.push((id, p.actor.alive && !new_match));
-                        p.actor.alive = false;
+            self.apply(action);
+        }
+    }
+
+    /// Carry out what the round rules decided.
+    fn apply(&mut self, action: Action) {
+        match action {
+            Action::StartRound { new_match } => {
+                self.spawn_cursor = [0, 0];
+                self.items.clear(); // CS CleanUpMap
+                self.grenades.clear();
+                self.bomb = None;
+                // Who keeps their loadout is decided first; then everyone leaves the map so
+                // nobody's old position blocks a spawn point.
+                let mut placing = Vec::new();
+                for (&id, p) in self.players.iter_mut().filter(|(_, p)| p.team != team::SPEC) {
+                    if new_match {
+                        p.money = START_MONEY;
                     }
-                    for (id, keep) in placing {
-                        self.respawn(id, keep);
+                    if new_match {
+                        (p.kills, p.deaths) = (0, 0);
                     }
-                    self.events.push(GameEvent::RoundStart);
+                    placing.push((id, p.actor.alive && !new_match));
+                    p.actor.alive = false;
                 }
-                Action::Live => {
-                    for p in self.players.values_mut() {
-                        p.actor.frozen = false;
-                    }
-                    self.events.push(GameEvent::RoundLive);
+                for (id, keep) in placing {
+                    self.respawn(id, keep);
                 }
-                Action::EndRound { winner, reason, money } => {
-                    for p in self.players.values_mut().filter(|p| p.team != team::SPEC) {
-                        p.money = (p.money + money[p.team as usize]).min(MAX_MONEY);
+                // CS RemoveBomb, then GiveC4.
+                let defs = Rc::clone(&self.a);
+                for p in self.players.values_mut() {
+                    if let Some(c4) = p.actor.loadout.in_slot(&defs.defs, slot::C4) {
+                        p.actor.loadout.remove(&defs.defs, c4);
                     }
-                    self.events.push(GameEvent::RoundEnd { winner, reason });
                 }
-                Action::MatchEnd { winner } => self.events.push(GameEvent::MatchEnd { winner }),
+                self.give_c4();
+                self.events.push(GameEvent::RoundStart);
             }
+            Action::Live => {
+                for p in self.players.values_mut() {
+                    p.actor.frozen = false;
+                }
+                self.events.push(GameEvent::RoundLive);
+            }
+            Action::EndRound { winner, reason, money } => {
+                if reason == end::BOMB_EXPLODED {
+                    self.explode_bomb();
+                }
+                for p in self.players.values_mut().filter(|p| p.team != team::SPEC) {
+                    p.money = (p.money + money[p.team as usize]).min(MAX_MONEY);
+                }
+                self.events.push(GameEvent::RoundEnd { winner, reason });
+            }
+            Action::MatchEnd { winner } => self.events.push(GameEvent::MatchEnd { winner }),
         }
     }
 
@@ -922,6 +1124,7 @@ impl Game {
         }
         self.run_items();
         self.run_grenades();
+        self.run_bomb();
         // Bodies of players who died in the air fall to the ground (CS corpses are tossed).
         let world = &*self.a.world;
         for p in self.players.values_mut().filter(|p| p.died_tick.is_some() && !p.actor.state.on_ground) {
@@ -975,7 +1178,11 @@ impl Game {
                 })
                 .collect();
             let events = std::mem::take(&mut self.events);
-            let round = RoundInfo { phase: self.rules.phase, time_left: self.rules.time_left(self.tick), score: self.rules.score, money: 0, can_buy: false };
+            for (id, text) in self.notices.drain(..) {
+                out.push((id, ServerMsg::Notice { text }));
+            }
+            let bomb = self.bomb.as_ref().map(|b| (b.origin, b.yaw));
+            let round = RoundInfo { phase: self.rules.phase, time_left: self.rules.time_left(self.tick), score: self.rules.score, money: 0, can_buy: false, bomb };
             let thrown = self.grenades.iter().map(|g| ItemSnap { id: g.id, weapon: g.def as u8, origin: g.origin, yaw: g.yaw });
             let items: Vec<ItemSnap> = self.items.iter().map(|it| ItemSnap { id: it.id, weapon: it.def as u8, origin: it.origin, yaw: it.yaw }).chain(thrown).take(MAX_ITEMS).collect();
             for (&id, p) in &self.players {
@@ -985,7 +1192,7 @@ impl Game {
             }
         }
         if self.tick.is_multiple_of(TICK_RATE) {
-            let scores: Vec<ScoreEntry> = self.players.iter().map(|(&id, p)| ScoreEntry { id, team: p.team, name: p.name.clone(), kills: p.kills, deaths: p.deaths, ping_ms: p.ping_ms, alive: p.actor.alive }).collect();
+            let scores: Vec<ScoreEntry> = self.players.iter().map(|(&id, p)| ScoreEntry { id, team: p.team, name: p.name.clone(), kills: p.kills, deaths: p.deaths, ping_ms: p.ping_ms, alive: p.actor.alive, bomb: p.actor.loadout.in_slot(&self.a.defs, slot::C4).is_some() }).collect();
             for &id in self.players.keys() {
                 out.push((id, ServerMsg::Scores(scores.clone())));
             }
@@ -1032,7 +1239,8 @@ pub(crate) mod tests {
             models.push(Mdl::parse(&d).unwrap());
         }
         // A floor; T spawns on the west, CT spawns 500 units east, facing each other.
-        let world = BoxWorld::default().with([-4096.0, -4096.0, -64.0], [4096.0, 4096.0, 0.0]);
+        // A bomb site between the spawns, around (250, 0).
+        let world = BoxWorld::default().with([-4096.0, -4096.0, -64.0], [4096.0, 4096.0, 0.0]).with_bomb_zone([200.0, -100.0, 0.0], [300.0, 100.0, 128.0]);
         Some(Assets {
             world: Box::new(world),
             defs: WeaponDefs::from_json(JSON).unwrap().weapons,
@@ -1366,6 +1574,101 @@ pub(crate) mod tests {
         assert_eq!(flash(ct2), None, "the wall blocks it");
     }
 
+    fn c4(g: &Game) -> usize {
+        g.a.defs.iter().position(|d| d.bomb.is_some()).unwrap()
+    }
+
+    /// Live round, T `t` with the C4 out standing in the site, CT `ct` at its spawn.
+    fn bomb_round() -> Option<(Game, u8, u8)> {
+        let mut g = Game::new(Rc::new(assets()?));
+        let (t, ct) = (enter(&mut g, "t"), enter(&mut g, "ct"));
+        go_live(&mut g);
+        let c4 = c4(&g);
+        let p = g.players.get_mut(&t).unwrap();
+        assert!(p.actor.loadout.owns(c4), "the only terrorist got the bomb");
+        p.actor.loadout.current = c4;
+        p.actor.state.origin = Vec3::new(250.0, 0.0, 37.0);
+        Some((g, t, ct))
+    }
+
+    #[test]
+    fn the_bomb_goes_to_one_terrorist_drops_on_death_and_only_terrorists_take_it() {
+        let Some(a) = assets() else { return };
+        let mut g = Game::new(Rc::new(a));
+        let (t, ct, t2) = (enter(&mut g, "t"), enter(&mut g, "ct"), enter(&mut g, "t2"));
+        go_live(&mut g);
+        let c4 = c4(&g);
+        let carriers: Vec<u8> = g.players.iter().filter(|(_, p)| p.actor.loadout.owns(c4)).map(|(&id, _)| id).collect();
+        assert!(carriers.len() == 1 && carriers[0] != ct, "{carriers:?}");
+        let (carrier, other) = if carriers[0] == t { (t, t2) } else { (t2, t) };
+        g.players.get_mut(&carrier).unwrap().actor.damage(f32::INFINITY);
+        g.kill(carrier, ct, 0, 0, false, 0);
+        let it = g.items.iter().find(|it| it.def == c4).expect("dropped");
+        let at = it.origin;
+        for _ in 0..64 {
+            g.tick();
+        }
+        let at = g.items.iter().find(|it| it.def == c4).map_or(at, |it| it.origin) + Vec3::Z * 36.0;
+        g.players.get_mut(&ct).unwrap().actor.state.origin = at;
+        g.tick();
+        assert!(!g.players[&ct].actor.loadout.owns(c4), "CTs leave it");
+        g.players.get_mut(&other).unwrap().actor.state.origin = at;
+        g.tick();
+        assert!(g.players[&other].actor.loadout.owns(c4) && g.players[&other].actor.loadout.reserve(&g.a.defs, c4) == 1);
+    }
+
+    #[test]
+    fn plant_then_defuse_takes_10_seconds_or_5_with_a_kit() {
+        for kit in [false, true] {
+            let Some((mut g, t, ct)) = bomb_round() else { return };
+            g.players.get_mut(&ct).unwrap().actor.defuser = kit;
+            let c4 = c4(&g) as u8;
+            let hold = |id: u8, b: u8| move |who: u8, _| if who == id { PlayerCmd { buttons: b, pitch: 89.0, yaw: 180.0, weapon: c4, ..Default::default() } } else { PlayerCmd::default() };
+            let ev = play(&mut g, 64 * 4 + 32, hold(t, buttons::ATTACK), &[t, ct], 0.0); // deploy, then 3 s
+            assert!(ev.contains(&GameEvent::BombPlanted { player: t }) && g.rules.phase == phase::PLANTED);
+            assert!(!g.players[&t].actor.loadout.owns(c4 as usize));
+            for _ in 0..32 {
+                g.tick(); // it falls to the floor
+            }
+            let bomb = g.bomb.as_ref().unwrap().origin;
+            assert!(bomb.z.abs() < 1.0, "{bomb}");
+            g.players.get_mut(&ct).unwrap().actor.state.origin = bomb + Vec3::new(20.0, 0.0, 37.0);
+            let seconds = if kit { 5.0 } else { 10.0 };
+            let ev = play(&mut g, 64, hold(ct, buttons::USE), &[t, ct], 0.0);
+            assert!(ev.contains(&GameEvent::Defuse { player: ct, seconds }) && g.players[&ct].actor.frozen);
+            // Letting go cancels.
+            let ev = play(&mut g, 64, |_, _| PlayerCmd::default(), &[t, ct], 0.0);
+            assert!(ev.contains(&GameEvent::Defuse { player: ct, seconds: 0.0 }) && !g.players[&ct].actor.frozen);
+            let ticks = (seconds * 64.0) as u32;
+            let ev = play(&mut g, ticks - 8, hold(ct, buttons::USE), &[t, ct], 0.0);
+            assert!(!ev.contains(&GameEvent::BombDefused { player: ct }), "not before {seconds} s");
+            let ev = play(&mut g, 16, hold(ct, buttons::USE), &[t, ct], 0.0);
+            assert!(ev.contains(&GameEvent::BombDefused { player: ct }) && ev.contains(&GameEvent::RoundEnd { winner: team::CT, reason: end::BOMB_DEFUSED }), "{ev:?}");
+            assert!(g.bomb.is_none() && !g.players[&ct].actor.frozen);
+        }
+    }
+
+    #[test]
+    fn the_bomb_explodes_after_45_seconds_and_hurts_everyone_near() {
+        let Some((mut g, t, ct)) = bomb_round() else { return };
+        let c4 = c4(&g);
+        g.plant(t, c4);
+        g.players.get_mut(&t).unwrap().actor.state.origin = Vec3::new(-1400.0, 0.0, 37.0); // 1650 from the bomb: inside the 1750 radius, just
+        let mut ev = Vec::new();
+        for _ in 0..45 * 64 + 2 {
+            for (_, m) in g.tick() {
+                if let ServerMsg::Snapshot(s) = m {
+                    ev.extend(s.events);
+                }
+            }
+        }
+        assert!(ev.contains(&GameEvent::RoundEnd { winner: team::T, reason: end::BOMB_EXPLODED }), "{ev:?}");
+        assert!(ev.iter().any(|e| matches!(e, GameEvent::Explode { weapon, .. } if *weapon as usize == c4)));
+        assert!(!g.players[&ct].actor.alive, "the CT 250 units away dies");
+        assert!(g.players[&t].actor.alive && g.players[&t].actor.health < 100.0, "the far terrorist is only hurt");
+        assert!(ev.contains(&GameEvent::Kill { killer: ct, victim: ct, weapon: c4 as u8, headshot: false }));
+    }
+
     #[test]
     fn buying_follows_cs() {
         let Some(a) = assets() else { return };
@@ -1464,8 +1767,8 @@ pub(crate) mod tests {
         let yaw = g.players[&t].last_cmd.yaw;
         g.players.get_mut(&t).unwrap().actor.damage(f32::INFINITY);
         g.kill(t, ct, famas as u8, 2, false, 0);
-        let it = g.items.last().unwrap();
-        assert!(it.def == ak && it.ammo == 90 && g.players[&t].actor.loadout.ammo[ak_ammo] == 0);
+        let it = g.items.iter().rev().find(|it| it.def == ak).unwrap(); // (the terrorist's bomb drops too)
+        assert!(it.ammo == 90 && g.players[&t].actor.loadout.ammo[ak_ammo] == 0);
         let seq = g.players[&t].last_queued + 1;
         g.message(t, ClientMsg::Input { view_tick: g.tick as f64, first_seq: seq, cmds: vec![PlayerCmd { yaw: yaw + 90.0, ..Default::default() }] });
         g.tick();

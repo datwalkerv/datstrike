@@ -179,6 +179,11 @@ body:has(#overlay[data-screen="team"]) #dead { display: none; }
 #overlay .vgui-stats th, #overlay .vgui-stats td { text-align: left; vertical-align: top; font-weight: inherit; padding: 0.1rem 0; color: var(--amber); }
 #overlay .vgui-stats th { width: 48%; }
 
+/* Planting / defusing progress (CS BarTime): a bar under the crosshair, filled by --done. */
+#bartime { position: absolute; left: 50%; top: 62%; width: 280px; height: 12px; transform: translateX(-50%);
+  border: 1px solid rgb(255 176 0 / 0.7); background: rgb(0 0 0 / 0.4); pointer-events: none; }
+#bartime i { position: absolute; inset: 1px; right: auto; width: calc((100% - 2px) * var(--done, 0)); background: rgb(255 176 0 / 0.8); }
+
 /* Flashbang blindness (CS UTIL_ScreenFade): white over the view and HUD; opacity set per frame. */
 #flash { position: absolute; inset: 0; pointer-events: none; background: #fff; opacity: 0; }
 

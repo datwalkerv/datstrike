@@ -23,6 +23,7 @@ pub mod buttons {
     pub const ATTACK: u32 = 128;
     pub const RELOAD: u32 = 256;
     pub const ATTACK2: u32 = 512;
+    pub const USE: u32 = 1024;
 }
 
 /// Seconds between death and respawn (offline; online the server decides, with the same delay).
@@ -101,6 +102,7 @@ pub fn to_cmd(b: u32, yaw: f32, pitch: f32, weapon: u8) -> PlayerCmd {
         (buttons::ATTACK, shared::buttons::ATTACK),
         (buttons::RELOAD, shared::buttons::RELOAD),
         (buttons::ATTACK2, shared::buttons::ATTACK2),
+        (buttons::USE, shared::buttons::USE),
     ] {
         if b & from != 0 {
             btn |= to;
@@ -193,6 +195,11 @@ impl LocalPlayer {
     }
 
     /// Seconds until respawn while dead.
+    /// How far arming the C4 has got (0..1), while it is.
+    pub fn arming(&self) -> Option<f32> {
+        self.actor.loadout.arming(sim::player::time_of(self.ticks as u32))
+    }
+
     pub fn respawn_in(&self) -> f32 {
         self.died_at.map_or(0.0, |d| (RESPAWN_DELAY - (self.ticks - d) as f32 * TICK_DT).max(0.0))
     }

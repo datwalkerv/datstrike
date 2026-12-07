@@ -31,6 +31,7 @@ pub struct ViewSequences {
     pub start_reload: Option<usize>,
     pub after_reload: Option<usize>,
     pub pullpin: Option<usize>,
+    pub place: Option<usize>,
 }
 
 impl ViewSequences {
@@ -46,6 +47,7 @@ impl ViewSequences {
             start_reload: seqs.start_reload.as_deref().map(find).transpose()?,
             after_reload: seqs.after_reload.as_deref().map(find).transpose()?,
             pullpin: seqs.pullpin.as_deref().map(find).transpose()?,
+            place: seqs.place.as_deref().map(find).transpose()?,
         })
     }
 }

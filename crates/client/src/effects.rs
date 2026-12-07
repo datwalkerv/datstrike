@@ -55,9 +55,11 @@ pub struct Atlas {
     /// Frames of each muzzle flash sprite.
     pub flashes: Vec<Range<usize>>,
     pub puff: Range<usize>,
-    /// HE explosion sprites (`fexplo`, `eexplo`) and the smoke puff (`gas_puff_01`).
+    /// Explosion sprites (`fexplo`, `eexplo`, `zerogxplode`), the smoke puff (`gas_puff_01`) and
+    /// the C4's LED (`ledglow`).
     pub explosions: Vec<Range<usize>>,
     pub smoke: Range<usize>,
+    pub glow: Range<usize>,
     /// A small white image for tracers.
     pub white: usize,
 }
@@ -67,7 +69,7 @@ const ATLAS_WIDTH: u32 = 1024;
 impl Atlas {
     /// `flashes`: muzzle flash sprites; `puff`: the wall puff sprite; `explosions`/`smoke`: the
     /// grenade sprites; `decals`: `{shot` miptex lumps.
-    pub fn build(flashes: &[&[u8]], puff: &[u8], explosions: &[&[u8]], smoke: &[u8], decals: &[&[u8]]) -> Result<Atlas, String> {
+    pub fn build(flashes: &[&[u8]], puff: &[u8], explosions: &[&[u8]], smoke: &[u8], glow: &[u8], decals: &[&[u8]]) -> Result<Atlas, String> {
         let mut pics: Vec<(u32, u32, Vec<u8>)> = Vec::new();
         let decal_start = pics.len();
         for d in decals {
@@ -92,6 +94,7 @@ impl Atlas {
         let puff = sprite(puff, &mut pics)?;
         let explosions = explosions.iter().map(|f| sprite(f, &mut pics)).collect::<Result<Vec<_>, _>>()?;
         let smoke = sprite(smoke, &mut pics)?;
+        let glow = sprite(glow, &mut pics)?;
         let white = pics.len();
         pics.push((4, 4, vec![255; 64]));
 
@@ -118,7 +121,7 @@ impl Atlas {
             let (aw, ah) = (ATLAS_WIDTH as f32, height as f32);
             images.push(Image { uv: [x as f32 / aw, y as f32 / ah, (x + w) as f32 / aw, (y + h) as f32 / ah], size: [*w as f32, *h as f32] });
         }
-        Ok(Atlas { width: ATLAS_WIDTH, height, rgba, images, decals, flashes, puff, explosions, smoke, white })
+        Ok(Atlas { width: ATLAS_WIDTH, height, rgba, images, decals, flashes, puff, explosions, smoke, glow, white })
     }
 }
 
@@ -145,11 +148,14 @@ struct Flash {
     age: f32,
 }
 
-/// An animated sprite played once (CS `TE_EXPLOSION`).
+/// An animated additive sprite played once (CS `TE_EXPLOSION`, `TE_SPRITE`, `TE_GLOWSPRITE`):
+/// atlas images `frames`, `fps` a second, at `brightness`.
 struct Explosion {
     pos: Vec3,
-    sprite: usize,
+    frames: Range<usize>,
     scale: f32,
+    fps: f32,
+    brightness: f32,
     age: f32,
 }
 
@@ -213,9 +219,34 @@ impl Effects {
         if atlas.explosions.len() < 2 {
             return;
         }
-        self.explosions.push(Explosion { pos: pos + Vec3::Z * 20.0, sprite: 0, scale: 2.5, age: 0.0 });
+        self.sprite(atlas.explosions[0].clone(), pos + Vec3::Z * 20.0, 2.5, EXPLOSION_FPS, 1.0);
         let off = Vec3::new(self.random() * 128.0 - 64.0, self.random() * 128.0 - 64.0, 30.0 + self.random() * 5.0);
-        self.explosions.push(Explosion { pos: pos + off, sprite: 1, scale: 3.0, age: 0.0 });
+        self.sprite(atlas.explosions[1].clone(), pos + off, 3.0, EXPLOSION_FPS, 1.0);
+    }
+
+    /// The C4 went off at `pos` (ReGameDLL `Explode2`): four `TE_SPRITE` fireballs at scale
+    /// 15.1 (`(dmg - 275) * 0.6` written as a byte), one 10 units under it and three up to 512
+    /// units around; temp sprites animate at 10 fps.
+    pub fn bomb_explosion(&mut self, atlas: &Atlas, pos: Vec3) {
+        if atlas.explosions.len() < 3 {
+            return;
+        }
+        const SCALE: f32 = 15.1;
+        self.sprite(atlas.explosions[0].clone(), pos - Vec3::Z * 10.0, SCALE, 10.0, 150.0 / 255.0);
+        for (sprite, brightness) in [(1, 150.0), (0, 150.0), (2, 17.0)] {
+            let off = Vec3::new(self.random() * 1024.0 - 512.0, self.random() * 1024.0 - 512.0, self.random() * 20.0 - 10.0);
+            self.sprite(atlas.explosions[sprite].clone(), pos + off, SCALE, 10.0, brightness / 255.0);
+        }
+    }
+
+    /// The planted C4's LED blinks (`TE_GLOWSPRITE`: 0.1 s, scale 0.3).
+    pub fn glow(&mut self, atlas: &Atlas, pos: Vec3) {
+        let n = atlas.glow.len().max(1) as f32;
+        self.sprite(atlas.glow.clone(), pos, 0.3, n / 0.1, 1.0);
+    }
+
+    fn sprite(&mut self, frames: Range<usize>, pos: Vec3, scale: f32, fps: f32, brightness: f32) {
+        self.explosions.push(Explosion { pos, frames, scale, fps, brightness, age: 0.0 });
     }
 
     /// A smoke grenade went off at `pos` (cs16-client `EV_CreateSmoke`): 20 light grey puffs,
@@ -284,7 +315,7 @@ impl Effects {
         for e in &mut self.explosions {
             e.age += dt;
         }
-        self.explosions.retain(|e| e.age * EXPLOSION_FPS < 30.0);
+        self.explosions.retain(|e| e.age * e.fps < e.frames.len() as f32);
         for s in &mut self.smoke {
             s.age += dt;
             s.pos += s.vel * dt;
@@ -340,10 +371,10 @@ impl Effects {
             quad(out, p.pos, right * half, up * half, frame, [k, k, k, 1.0], 0.0);
         }
         for e in &self.explosions {
-            let Some(frames) = atlas.explosions.get(e.sprite) else { continue };
-            let frame = frames.start + ((e.age * EXPLOSION_FPS) as usize).min(frames.len().saturating_sub(1));
+            let frame = e.frames.start + ((e.age * e.fps) as usize).min(e.frames.len().saturating_sub(1));
             let Some(img) = atlas.images.get(frame) else { continue };
-            quad(out, e.pos, right * img.size[0] * e.scale * 0.5, up * img.size[1] * e.scale * 0.5, frame, [1.0; 4], 0.0);
+            let b = e.brightness;
+            quad(out, e.pos, right * img.size[0] * e.scale * 0.5, up * img.size[1] * e.scale * 0.5, frame, [b, b, b, 1.0], 0.0);
         }
         for t in &self.tracers {
             let head = (t.age * TRACER_SPEED).min(t.length);
@@ -373,6 +404,27 @@ impl Effects {
         let view = additive.end..n(out);
         Batches { alpha, additive, view }
     }
+}
+
+/// The planted C4's beeps (ReGameDLL `C4Think`) between `from` (exclusive) and `to` seconds
+/// after the plant: one every 1.4 s from 0.5 s, each with the sound of its wave (0..=4). A new
+/// wave starts at the plant, then after `timer / 4` s (integer seconds), each wave 0.9 times
+/// shorter than the last; after the fifth the sound stays.
+pub fn c4_beeps(from: f32, to: f32, timer: u32) -> Vec<usize> {
+    let mut waves = vec![0.0f32];
+    let mut interval = (timer / 4) as f32;
+    for _ in 0..4 {
+        waves.push(waves.last().unwrap() + interval);
+        interval *= 0.9;
+    }
+    let first = (((from - 0.5) / 1.4).floor() + 1.0).max(0.0) as u32;
+    (first..).map(|k| 0.5 + 1.4 * k as f32).take_while(|&b| b <= to).filter(|&b| b > from).map(|b| waves.iter().rposition(|&w| w <= b).unwrap_or(0)).collect()
+}
+
+/// The planted C4's LED blinks (every 2 s from 2 s) between `from` (exclusive) and `to`.
+pub fn c4_blinks(from: f32, to: f32) -> usize {
+    let n = |t: f32| (t / 2.0).floor().max(0.0) as usize;
+    n(to) - n(from).min(n(to))
 }
 
 /// Flashbang blindness (CS `UTIL_ScreenFade` with `FFADE_IN`): white at `alpha` for `hold`
@@ -427,13 +479,14 @@ mod tests {
             width: 8,
             height: 8,
             rgba: vec![0; 256],
-            images: vec![img(16.0), img(16.0), img(48.0), img(48.0), img(72.0), img(72.0), img(72.0), img(4.0), img(80.0), img(80.0), img(64.0)],
+            images: vec![img(16.0), img(16.0), img(48.0), img(48.0), img(72.0), img(72.0), img(72.0), img(4.0), img(80.0), img(80.0), img(64.0), img(32.0)],
             decals: 0..2,
             flashes: std::iter::once(2..4).collect(),
             puff: 4..7,
             white: 7,
-            explosions: vec![8..9, 9..10],
+            explosions: vec![8..9, 9..10, 8..9],
             smoke: 10..11,
+            glow: 11..12,
         }
     }
 
@@ -495,6 +548,18 @@ mod tests {
     }
 
     #[test]
+    fn c4_beeps_every_1_4_seconds_through_five_waves() {
+        assert_eq!(c4_beeps(0.0, 3.0, 45), vec![0, 0], "0.5 and 1.9 (3.3 is later)");
+        let all = c4_beeps(-1.0, 45.0, 45);
+        assert_eq!(all.len(), 32);
+        // Waves start at 0, 11, 20.9, 29.81 and 37.829 s.
+        // Beep k is at 0.5 + 1.4 k: 7 at 10.3 s, 8 at 11.7 s, ... 27 at 38.3 s.
+        assert_eq!([7, 8, 14, 15, 20, 21, 26, 27].map(|k| all[k]), [0, 1, 1, 2, 2, 3, 3, 4]);
+        assert_eq!(c4_beeps(10.0, 10.0, 45), Vec::<usize>::new());
+        assert_eq!((c4_blinks(0.0, 1.9), c4_blinks(1.9, 2.1), c4_blinks(0.0, 45.0)), (0, 1, 22));
+    }
+
+    #[test]
     fn blindness_holds_fades_and_stacks() {
         let mut b = Blind::default();
         assert_eq!(b.opacity(), 0.0);
@@ -548,7 +613,7 @@ mod tests {
         };
         let wad = formats::wad::Wad::parse(&wad).unwrap();
         let shot = wad.raw(wad.find("{shot1").unwrap());
-        let a = Atlas::build(&[&f1], &puff, &[&fexplo, &eexplo], &smoke, &[shot]).unwrap();
+        let a = Atlas::build(&[&f1], &puff, &[&fexplo, &eexplo], &smoke, &puff, &[shot]).unwrap();
         assert_eq!((a.explosions[0].len(), a.explosions[1].len(), a.smoke.len()), (30, 25, 2));
         assert!(a.height <= 2048, "fits WebGL2's minimum texture size: {}", a.height);
         assert_eq!(a.decals.len(), 1);

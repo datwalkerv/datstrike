@@ -24,6 +24,7 @@ const SUITHELMET_EMPTY: Rect = [24, 124, 24, 24];
 const SUITHELMET_FULL: Rect = [0, 124, 24, 24];
 const BUYZONE: Rect = [96, 148, 32, 32];
 const DEFUSER: Rect = [32, 148, 32, 32];
+const C4: Rect = [0, 148, 32, 32];
 /** Ammo icons from each weapon_*.txt `ammo` line (640hud7). */
 const AMMO_ICON: Record<string, Rect> = {
   ak47: [72, 72, 24, 24], aug: [0, 96, 24, 24], awp: [24, 96, 24, 24], deagle: [24, 72, 24, 24], elite: [48, 72, 24, 24],
@@ -112,6 +113,8 @@ export interface HudState {
   /** Status icons: in a buy zone with buy time left; carrying a defuse kit. */
   buyzone: boolean;
   defuser: boolean;
+  /** The C4: 0 not carried, 1 carried, 2 carried in a bomb site (the icon flashes). */
+  c4: number;
 }
 
 export interface KillEntry {
@@ -213,7 +216,9 @@ export class Hud {
     // Status icons (status_icons.cpp): left edge, from mid-height down.
     let iy = H / 2;
     ctx.globalAlpha = 1;
-    for (const [on, icon] of [[s.buyzone, BUYZONE], [s.defuser, DEFUSER]] as const) {
+    // shortcut: the in-site flash is a 2 Hz blink; CS's exact flash pattern isn't matched.
+    const c4 = s.c4 === 1 || (s.c4 === 2 && Math.floor(now / 250) % 2 === 0);
+    for (const [on, icon] of [[s.buyzone, BUYZONE], [s.defuser, DEFUSER], [c4, C4]] as const) {
       if (!on) continue;
       this.sprite(this.sheets.green, icon, 5, iy);
       iy += icon[3] + 4;

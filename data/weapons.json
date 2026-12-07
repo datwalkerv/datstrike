@@ -77,6 +77,12 @@
       "max": 1,
       "price": 300,
       "pack": 1
+    },
+    {
+      "id": "C4",
+      "max": 1,
+      "price": 0,
+      "pack": 1
     }
   ],
   "weapons": [
@@ -270,7 +276,7 @@
         },
         "sounds": {
           "fire": [
-            "weapons/glock18-1.wav"
+            "weapons/glock18-2.wav"
           ],
           "empty": "weapons/dryfire_pistol.wav"
         },
@@ -3206,6 +3212,7 @@
       "player_model": "p_hegrenade.mdl",
       "world_model": "w_hegrenade.mdl",
       "anim_ext": "grenade",
+      "view_left_handed": true,
       "ammo": "HEGrenade",
       "buy": {
         "price": 300,
@@ -3266,6 +3273,7 @@
       "player_model": "p_flashbang.mdl",
       "world_model": "w_flashbang.mdl",
       "anim_ext": "grenade",
+      "view_left_handed": true,
       "ammo": "Flashbang",
       "buy": {
         "price": 200,
@@ -3323,6 +3331,7 @@
       "player_model": "p_smokegrenade.mdl",
       "world_model": "w_smokegrenade.mdl",
       "anim_ext": "grenade",
+      "view_left_handed": true,
       "ammo": "SmokeGrenade",
       "buy": {
         "price": 300,
@@ -3367,6 +3376,64 @@
         ],
         "explode": [
           "weapons/sg_explode.wav"
+        ]
+      }
+    },
+    {
+      "id": "c4",
+      "name": "C4",
+      "slot": 5,
+      "view_model": "v_c4.mdl",
+      "player_model": "p_c4.mdl",
+      "world_model": "w_backpack.mdl",
+      "anim_ext": "c4",
+      "view_left_handed": true,
+      "ammo": "C4",
+      "sequences": {
+        "idle": "idle1",
+        "draw": "draw",
+        "reload": null,
+        "place": "drop",
+        "shoot": [
+          "pressbutton"
+        ]
+      },
+      "sounds": {
+        "fire": []
+      },
+      "combat": {
+        "damage": 500,
+        "range": 1750,
+        "range_modifier": 1,
+        "cycle_time": 0.3,
+        "automatic": true,
+        "clip": null,
+        "deploy_time": 0.75,
+        "max_speed": 250,
+        "accuracy": {
+          "kind": "none"
+        },
+        "recoil": {
+          "kind": "none"
+        }
+      },
+      "bomb": {
+        "planted_model": "w_c4.mdl",
+        "plant": "weapons/c4_plant.wav",
+        "beeps": [
+          "weapons/c4_beep1.wav",
+          "weapons/c4_beep2.wav",
+          "weapons/c4_beep3.wav",
+          "weapons/c4_beep4.wav",
+          "weapons/c4_beep5.wav"
+        ],
+        "disarm": "weapons/c4_disarm.wav",
+        "disarmed": "weapons/c4_disarmed.wav",
+        "explode": "weapons/c4_explode1.wav",
+        "debris": [
+          "weapons/debris1.wav",
+          "weapons/debris2.wav",
+          "weapons/debris3.wav"
         ]
       }
     }

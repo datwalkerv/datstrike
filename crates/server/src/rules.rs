@@ -13,7 +13,7 @@ const fn secs(s: u32) -> u32 {
 /// Defaults: mp_freezetime 6, mp_roundtime 5, mp_c4timer 45, mp_round_restart_delay 5.
 pub const FREEZE_TICKS: u32 = secs(6);
 pub const ROUND_TICKS: u32 = secs(5 * 60);
-pub const BOMB_TICKS: u32 = secs(45);
+pub const BOMB_TICKS: u32 = secs(sim::weapons::C4_TIMER);
 pub const ROUND_END_TICKS: u32 = secs(5);
 pub const COMMENCE_TICKS: u32 = secs(3);
 /// The intermission scoreboard (mp_chattime 10) before the match starts over.

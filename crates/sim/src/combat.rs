@@ -4,7 +4,7 @@
 
 use crate::trace::{Collide, Hull};
 pub use crate::weapons::Stance;
-use crate::weapons::{slot, tier, Accuracy, Combat, Kick, Recoil, Secondary, WeaponDef};
+use crate::weapons::{C4_ARMING_TIME, slot, tier, Accuracy, Combat, Kick, Recoil, Secondary, WeaponDef};
 use formats::mdl::Hitbox;
 use glam::{Mat4, Vec2, Vec3};
 
@@ -115,6 +115,10 @@ pub struct WeaponState {
     pub(crate) pin: bool,
     pub(crate) thrown: bool,
     pub(crate) idle_at: f64,
+    /// The C4 (CS `m_fArmedTime`, `m_bBombPlacedAnimation`): planted at this time; the hand has
+    /// gone down to place it.
+    pub(crate) armed_at: Option<f64>,
+    pub(crate) placing: bool,
 }
 
 impl WeaponState {
@@ -140,6 +144,7 @@ impl WeaponState {
 
     fn stop_throw(&mut self) {
         (self.pin, self.thrown, self.idle_at) = (false, false, 0.0);
+        self.armed_at = None;
     }
 
     fn stop_reload(&mut self) {
@@ -158,6 +163,8 @@ pub struct WeaponInput {
     pub eye: Vec3,
     /// The player's velocity (a grenade inherits it).
     pub velocity: Vec3,
+    /// The player touches a bomb site (the C4 can be planted).
+    pub bomb_zone: bool,
     pub yaw: f32,
     pub pitch: f32,
     /// Per-tick seed both sides agree on (the tick number).
@@ -188,7 +195,22 @@ pub enum WeaponEvent {
     PullPin { weapon: usize },
     /// A grenade leaves the hand from `origin` at `velocity`.
     Throw { weapon: usize, origin: Vec3, velocity: Vec3 },
+    /// The C4: arming starts (3 s, the player stands still).
+    Arm { weapon: usize },
+    /// The hand goes down to place it (the last 0.75 s).
+    ArmPlace { weapon: usize },
+    /// Arming stopped before the end; `placing`: the hand was down; `notice`: CS says why.
+    ArmCancel { weapon: usize, placing: bool, notice: Option<&'static str> },
+    /// The bomb is planted where the player stands.
+    Plant { weapon: usize },
+    /// A centre message CS prints for the weapon (planting outside a site or in the air).
+    Notice { text: &'static str },
 }
+
+/// cstrike_english.txt `#C4_Plant_At_Bomb_Spot`, `#C4_Plant_Must_Be_On_Ground`, `#C4_Arming_Cancelled`.
+pub const PLANT_AT_SITE: &str = "C4 must be planted at a bomb site!";
+pub const PLANT_ON_GROUND: &str = "You must be standing on\nthe ground to plant the C4!";
+pub const ARMING_CANCELLED: &str = "Arming Sequence Canceled.\nC4 can only be placed at a Bomb Target.";
 
 /// The weapons a player carries. `weapons` has one state per definition; only those in `owned`
 /// are carried. Reserve ammo is per ammo type, shared between weapons (CS `m_rgAmmo`).
@@ -346,6 +368,10 @@ impl Loadout {
 
     pub fn max_speed(&self, defs: &[WeaponDef]) -> f32 {
         let i = self.current;
+        // CS GetMaxSpeed: 1 while arming the C4.
+        if self.weapons.get(i).is_some_and(|w| w.armed_at.is_some()) {
+            return 1.0;
+        }
         match (&defs[i].secondary, self.weapons[i].zoom) {
             (Some(Secondary::Zoom { max_speed: Some(s), .. }), z) if z > 0 => *s,
             _ => self.combat(defs, i).max_speed,
@@ -373,6 +399,12 @@ impl Loadout {
         self.next_attack = t + defs[i].combat.deploy_time as f64;
         self.next_attack2 = self.next_attack;
         events.push(WeaponEvent::Deploy { weapon: i });
+    }
+
+    /// How far arming the C4 has got (0..1), while it is.
+    pub fn arming(&self, t: f64) -> Option<f32> {
+        let a = self.weapons.get(self.current)?.armed_at?;
+        Some((1.0 - (a - t) as f32 / C4_ARMING_TIME).clamp(0.0, 1.0))
     }
 
     /// Spread for the next shot of the current weapon (also drives the HUD crosshair).
@@ -423,6 +455,9 @@ impl Loadout {
         let def = &defs[i];
         if def.grenade.is_some() {
             return self.tick_grenade(defs, inp, t, events);
+        }
+        if def.bomb.is_some() {
+            return self.tick_c4(defs, inp, t, events);
         }
         let c = self.combat(defs, i);
 
@@ -581,6 +616,60 @@ impl Loadout {
                 _ => {}
             }
         }
+    }
+
+    /// CS `CC4::PrimaryAttack`/`WeaponIdle`: hold fire on the ground in a bomb site for 3 s;
+    /// leaving the site, leaving the ground or letting go cancels.
+    fn tick_c4(&mut self, defs: &[WeaponDef], inp: &WeaponInput, t: f64, events: &mut Vec<WeaponEvent>) {
+        let i = self.current;
+        let count = self.reserve(defs, i);
+        let w = &mut self.weapons[i];
+        if !inp.attack {
+            if w.armed_at.take().is_some() {
+                self.next_attack = t + 1.0;
+                events.push(WeaponEvent::ArmCancel { weapon: i, placing: w.placing, notice: None });
+            }
+            return;
+        }
+        if t < self.next_attack || count == 0 {
+            return;
+        }
+        let (zone, ground) = (inp.bomb_zone, inp.stance.on_ground);
+        match w.armed_at {
+            None if !zone || !ground => {
+                self.next_attack = t + 1.0;
+                events.push(WeaponEvent::Notice { text: if zone { PLANT_ON_GROUND } else { PLANT_AT_SITE } });
+                return;
+            }
+            None => {
+                (w.armed_at, w.placing) = (Some(t + C4_ARMING_TIME as f64), false);
+                events.push(WeaponEvent::Arm { weapon: i });
+            }
+            Some(_) if !zone || !ground => {
+                w.armed_at = None;
+                self.next_attack = t + 1.5;
+                events.push(WeaponEvent::ArmCancel { weapon: i, placing: w.placing, notice: Some(if zone { PLANT_ON_GROUND } else { ARMING_CANCELLED }) });
+                return;
+            }
+            Some(at) if t >= at => {
+                w.armed_at = None;
+                events.push(WeaponEvent::Plant { weapon: i });
+                self.ammo[defs[i].ammo_index.expect("validated")] = count - 1;
+                if count == 1 {
+                    self.owned &= !(1 << i);
+                    if let Some(b) = self.best(defs) {
+                        self.select(defs, b, t, events);
+                    }
+                    return;
+                }
+            }
+            Some(at) if t >= at - 0.75 && !w.placing => {
+                w.placing = true;
+                events.push(WeaponEvent::ArmPlace { weapon: i });
+            }
+            Some(_) => {}
+        }
+        self.next_attack = t + 0.3;
     }
 
     fn start_reload(&mut self, defs: &[WeaponDef], t: f64, events: &mut Vec<WeaponEvent>) {
@@ -914,6 +1003,46 @@ mod tests {
         l.select(&d, knife, 7.0, &mut Vec::new());
         l.select(&d, flash, 7.5, &mut Vec::new());
         assert_eq!(thrown_at(&run(&mut l, &d, 512, 128, |_| false, false)), None);
+    }
+
+    #[test]
+    fn c4_plants_after_3_seconds_held_in_a_site_on_the_ground() {
+        let d = defs();
+        let (knife, c4) = (idx(&d, "knife"), idx(&d, "c4"));
+        let mut l = Loadout::empty(&d);
+        l.give(&d, knife);
+        l.give(&d, c4);
+        l.ammo[d[c4].ammo_index.unwrap()] = 1;
+        l.current = c4;
+        let go = |l: &mut Loadout, t0: u32, ticks: u32, attack: bool, zone: bool, ground: bool| {
+            let mut ev = Vec::new();
+            for k in t0..t0 + ticks {
+                let inp = WeaponInput { attack, bomb_zone: zone, stance: Stance { on_ground: ground, ..standing() }, ..Default::default() };
+                l.tick(&d, &inp, k as f64 * DT as f64, DT, &mut ev);
+            }
+            ev
+        };
+        // Outside a site CS says so, once a second.
+        let ev = go(&mut l, 0, 64, true, false, true);
+        assert_eq!(ev.iter().filter(|e| **e == WeaponEvent::Notice { text: PLANT_AT_SITE }).count(), 1);
+        // In the site but in the air.
+        assert_eq!(go(&mut l, 64, 32, true, true, false), vec![WeaponEvent::Notice { text: PLANT_ON_GROUND }]);
+        // Arming: the player stands still; letting go after 2 s cancels quietly.
+        let ev = go(&mut l, 128, 128, true, true, true);
+        assert_eq!(ev, vec![WeaponEvent::Arm { weapon: c4 }]);
+        assert_eq!(l.max_speed(&d), 1.0);
+        assert!(l.arming(2.0 + 1.9).is_some_and(|f| (f - 0.63).abs() < 0.05));
+        assert_eq!(go(&mut l, 256, 1, false, true, true), vec![WeaponEvent::ArmCancel { weapon: c4, placing: false, notice: None }]);
+        assert_eq!(l.max_speed(&d), 250.0);
+        // Walking out of the site during arming cancels with CS's message.
+        go(&mut l, 320, 64, true, true, true);
+        let ev = go(&mut l, 384, 32, true, false, true);
+        assert!(matches!(ev[0], WeaponEvent::ArmCancel { notice: Some(ARMING_CANCELLED), .. }), "{ev:?}");
+        // Held for the full 3 s: the hand goes down at 2.25 s, then it's planted and the knife comes out.
+        let ev = go(&mut l, 512, 64 * 4, true, true, true);
+        let at = |e: WeaponEvent| ev.iter().position(|x| *x == e);
+        assert!(at(WeaponEvent::Arm { weapon: c4 }) < at(WeaponEvent::ArmPlace { weapon: c4 }) && at(WeaponEvent::ArmPlace { weapon: c4 }) < at(WeaponEvent::Plant { weapon: c4 }), "{ev:?}");
+        assert!(!l.owns(c4) && l.current == knife);
     }
 
     #[test]

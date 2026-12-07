@@ -7,6 +7,8 @@ use glam::Vec3;
 #[derive(Default)]
 pub struct BoxWorld {
     pub boxes: Vec<(Vec3, Vec3)>,
+    /// Bomb sites (not solid).
+    pub bomb_zones: Vec<(Vec3, Vec3)>,
 }
 
 impl BoxWorld {
@@ -14,9 +16,18 @@ impl BoxWorld {
         self.boxes.push((Vec3::from(min), Vec3::from(max)));
         self
     }
+
+    pub fn with_bomb_zone(mut self, min: [f32; 3], max: [f32; 3]) -> Self {
+        self.bomb_zones.push((Vec3::from(min), Vec3::from(max)));
+        self
+    }
 }
 
 impl Collide for BoxWorld {
+    fn in_bomb_zone(&self, origin: Vec3, ducked: bool) -> bool {
+        self.bomb_zones.iter().any(|&z| crate::trace::touches(z, origin, ducked))
+    }
+
     fn trace(&self, start: Vec3, end: Vec3, hull: Hull) -> Trace {
         let (hmin, hmax) = hull.extents();
         let d = end - start;

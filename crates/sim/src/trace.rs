@@ -55,6 +55,16 @@ pub trait Collide {
     fn solid_at(&self, p: Vec3, hull: Hull) -> bool {
         self.trace(p, p, hull).start_solid
     }
+    /// A player at `origin` (standing or `ducked`) touches a bomb site (CS `func_bomb_target`).
+    fn in_bomb_zone(&self, _origin: Vec3, _ducked: bool) -> bool {
+        false
+    }
+}
+
+/// A player's box touches the box `(min, max)` (CS trigger touch, by bounding boxes).
+pub fn touches(zone: (Vec3, Vec3), origin: Vec3, ducked: bool) -> bool {
+    let half = Vec3::new(16.0, 16.0, if ducked { 18.0 } else { 36.0 });
+    (origin + half).cmpge(zone.0).all() && (origin - half).cmple(zone.1).all()
 }
 
 #[derive(Clone, Copy)]
@@ -86,6 +96,8 @@ pub struct BspWorld {
     clip: Vec<Node>,
     /// Model 0 (world) followed by solid brush entities.
     models: Vec<SolidModel>,
+    /// `func_bomb_target` brushes (mins, maxs).
+    pub bomb_zones: Vec<(Vec3, Vec3)>,
 }
 
 /// Brush entities that block movement. Triggers, buyzones and illusionaries don't.
@@ -131,7 +143,14 @@ impl BspWorld {
                 models.push(m);
             }
         }
-        BspWorld { planes, hull0, clip, models }
+        let bomb_zones = bsp
+            .entities
+            .iter()
+            .filter(|e| e.classname() == "func_bomb_target")
+            .filter_map(|e| bsp.models.get(e.get("model")?.strip_prefix('*')?.parse::<usize>().ok()?))
+            .map(|m| (Vec3::from(m.mins), Vec3::from(m.maxs)))
+            .collect();
+        BspWorld { planes, hull0, clip, models, bomb_zones }
     }
 
     fn nodes(&self, hull: Hull) -> &[Node] {
@@ -230,6 +249,10 @@ impl BspWorld {
 }
 
 impl Collide for BspWorld {
+    fn in_bomb_zone(&self, origin: Vec3, ducked: bool) -> bool {
+        self.bomb_zones.iter().any(|&z| touches(z, origin, ducked))
+    }
+
     fn trace(&self, start: Vec3, end: Vec3, hull: Hull) -> Trace {
         let (hmin, hmax) = hull.extents();
         let (lo, hi) = (start.min(end) + hmin, start.max(end) + hmax);

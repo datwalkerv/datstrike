@@ -22,11 +22,15 @@ impl<'a> WithPlayers<'a> {
                 (o + lo, o + hi)
             })
             .collect();
-        WithPlayers { world, boxes: BoxWorld { boxes } }
+        WithPlayers { world, boxes: BoxWorld { boxes, bomb_zones: Vec::new() } }
     }
 }
 
 impl Collide for WithPlayers<'_> {
+    fn in_bomb_zone(&self, origin: Vec3, ducked: bool) -> bool {
+        self.world.in_bomb_zone(origin, ducked)
+    }
+
     fn trace(&self, start: Vec3, end: Vec3, hull: Hull) -> Trace {
         let w = self.world.trace(start, end, hull);
         if self.boxes.boxes.is_empty() || w.all_solid {
@@ -39,7 +43,7 @@ impl Collide for WithPlayers<'_> {
             if start.cmpgt(lo).all() && start.cmplt(hi).all() {
                 continue; // already overlapping: let them walk apart
             }
-            let t = BoxWorld { boxes: vec![(bmin, bmax)] }.trace(start, end, hull);
+            let t = BoxWorld { boxes: vec![(bmin, bmax)], bomb_zones: Vec::new() }.trace(start, end, hull);
             if t.fraction < best.fraction {
                 best = Trace { start_solid: w.start_solid, all_solid: false, ..t };
             }

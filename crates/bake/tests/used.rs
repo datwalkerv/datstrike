@@ -50,8 +50,9 @@ fn common_pak_has_exactly_what_the_game_uses() {
     for n in ["snd/player/pl_step1.wav", "snd/player/die1.wav", "snd/player/headshot1.wav", "mdl/gign.mdl", "spr/wall_puff1.spr", "spr/fexplo.spr", "spr/gas_puff_01.spr", "snd/radio/ct_fireinhole.wav", "dcl/{shot1"] {
         assert!(pak.get(n).is_some(), "{n}");
     }
-    for n in ["mdl/w_c4.mdl", "mdl/v_c4.mdl", "snd/weapons/c4_beep1.wav", "spr/wall_puff2.spr"] {
-        assert!(pak.get(n).is_none(), "{n} is unused");
+    for n in ["mdl/w_c4.mdl", "mdl/w_backpack.mdl", "snd/weapons/c4_beep5.wav", "snd/weapons/c4_explode1.wav", "spr/ledglow.spr", "spr/zerogxplode.spr"] {
+        assert!(pak.get(n).is_some(), "{n}");
     }
+    assert!(pak.get("spr/wall_puff2.spr").is_none(), "unused sprites stay out");
     eprintln!("common pak {} KiB, {} entries (of {} files)", raw.len() / 1024, pak.entries.len(), files.len());
 }

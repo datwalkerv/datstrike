@@ -30,6 +30,7 @@ const hud = {
   center: $<HTMLDivElement>("center"),
   scope: $<HTMLDivElement>("scope"),
   flash: $<HTMLDivElement>("flash"),
+  bartime: $<HTMLDivElement>("bartime"),
   feed: $<HTMLOListElement>("feed"),
   scoreboard: $<HTMLDivElement>("scoreboard"),
 };
@@ -299,7 +300,7 @@ for (const f of forms) f.oninput = onSettingsInput;
 
 const ACTION_LABELS: Record<config.Action, string> = {
   FORWARD: "Forward", BACK: "Back", LEFT: "Strafe left", RIGHT: "Strafe right",
-  JUMP: "Jump", DUCK: "Crouch", WALK: "Walk", RELOAD: "Reload",
+  JUMP: "Jump", DUCK: "Crouch", WALK: "Walk", RELOAD: "Reload", USE: "Use (defuse)",
 };
 /** Key codes reserved by the game UI. */
 const RESERVED = new Set(["Escape", "Tab", "Backquote", "KeyV", "KeyP", "KeyB", "KeyG", "KeyQ", "KeyM", "KeyF", "Comma", "Period", ...[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `Digit${n}`)]);
@@ -368,7 +369,7 @@ $("reset-settings").onclick = () => {
 const toggleFullscreen = () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()).catch(() => {});
 $("fullscreen").onclick = toggleFullscreen;
 
-interface ScoreRow { id: number; team: number; name: string; kills: number; deaths: number; ping: number; me: boolean; alive: boolean }
+interface ScoreRow { id: number; team: number; name: string; kills: number; deaths: number; ping: number; me: boolean; alive: boolean; bomb: boolean }
 
 /** `score`: rounds won by T and CT (shown in the team rows, as in CS 1.6). */
 function drawScoreboard(json: string, score: ArrayLike<number> = [0, 0]) {
@@ -398,7 +399,7 @@ function drawScoreboard(json: string, score: ArrayLike<number> = [0, 0]) {
       return [
         head,
         ...members.map((r) => {
-          const tr = cells(document.createElement("tr"), [r.alive ? r.name : `${r.name}  · Dead`, r.kills, r.deaths, r.ping]);
+          const tr = cells(document.createElement("tr"), [!r.alive ? `${r.name}  · Dead` : r.bomb ? `${r.name}  · Bomb` : r.name, r.kills, r.deaths, r.ping]);
           if (!r.alive) tr.classList.add("dead");
           tr.style.color = TEAM_RGB[team];
           if (r.me) tr.classList.add("me");
@@ -493,15 +494,18 @@ function csCrosshair(weapon: string, clip: number, alt: number, speed: number, o
 /** Update the HUD from `Engine::hud()`: see crates/client/src/web/mod.rs for the layout. */
 /** `round`: `Engine::round_state()` when online, else null (offline practice has no rounds). */
 function drawHud(view: Hud, h: Float32Array | number[], weapon: string, now: number, spectating: boolean, round: Float32Array | null, watching: string) {
-  const [health, alive, clip, reserve, , , , , hit, respawnIn, alt, speed, onGround, ducked, zoomFov, sniper, armor, helmet, defuser, flash] = h;
+  const [health, alive, clip, reserve, , , , , hit, respawnIn, alt, speed, onGround, ducked, zoomFov, sniper, armor, helmet, defuser, flash, progress, c4] = h;
   hud.flash.style.opacity = String(flash);
+  // CS BarTime: planting or defusing.
+  hud.bartime.hidden = !(alive > 0 && progress >= 0);
+  hud.bartime.style.setProperty("--done", String(Math.max(0, progress)));
   // Sniper scope (fov below 90 on a scoped rifle): the overlay replaces viewmodel and crosshair.
   const scoped = alive > 0 && zoomFov < 90 && sniper > 0;
   hud.scope.hidden = !scoped;
   const phase = round?.[0] ?? PHASE_WARMUP;
   const timed = phase === PHASE_FREEZE || phase === PHASE_LIVE;
   view.draw(
-    { health, alive: alive > 0, clip, reserve, weapon, money: round ? round[4] : null, timer: timed ? round![1] : null, armor, helmet: helmet > 0, buyzone: !!round?.[6], defuser: defuser > 0 },
+    { health, alive: alive > 0, clip, reserve, weapon, money: round ? round[4] : null, timer: timed ? round![1] : null, armor, helmet: helmet > 0, buyzone: !!round?.[6], defuser: defuser > 0, c4 },
     now,
   );
   hud.dead.hidden = alive > 0;

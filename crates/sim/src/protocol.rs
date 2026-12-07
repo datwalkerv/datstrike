@@ -8,7 +8,7 @@ use crate::pmove::PlayerState;
 use formats::reader::Reader;
 use glam::{Vec2, Vec3};
 
-pub const VERSION: u16 = 8;
+pub const VERSION: u16 = 9;
 /// Largest message a client may send (the server drops the connection above this).
 pub const MAX_CLIENT_MESSAGE: usize = 4096;
 pub const MAX_NAME: usize = 24;
@@ -120,7 +120,8 @@ pub enum GameEvent {
     MatchEnd { winner: u8 },
     /// `player` got an item (bought it): play `ITEM_SOUNDS[sound]` from them.
     Item { player: u8, sound: u8 },
-    /// `player` threw grenade def `weapon` (third-person throw; teammates hear "Fire in the hole!").
+    /// `player` threw grenade def `weapon` (third-person throw; teammates hear "Fire in the hole!"),
+    /// or started arming the C4 (`weapon` is the C4: the third-person animation only).
     Throw { player: u8, weapon: u8 },
     /// A thrown grenade of def `weapon` hit something.
     Bounce { weapon: u8, origin: Vec3 },
@@ -128,6 +129,12 @@ pub enum GameEvent {
     Explode { weapon: u8, origin: Vec3 },
     /// `player` is blinded (CS `UTIL_ScreenFade`): white at `alpha` for `hold` s, then fading over `fade` s.
     Flash { player: u8, hold: f32, fade: f32, alpha: u8 },
+    /// `player` planted the bomb ("The bomb has been planted!", the radio, `c4_plant`).
+    BombPlanted { player: u8 },
+    /// `player` started defusing (`seconds`: 5 with a kit, 10 without), or stopped (0).
+    Defuse { player: u8, seconds: f32 },
+    /// `player` defused the bomb (`c4_disarmed`).
+    BombDefused { player: u8 },
 }
 
 /// What CS plays when a player gets an item (`GameEvent::Item`): ammo (`GiveAmmo`), a weapon
@@ -182,6 +189,8 @@ pub struct RoundInfo {
     pub money: u16,
     /// The receiver may buy now: alive, in its team's buy zone, within the buy time.
     pub can_buy: bool,
+    /// The planted bomb: where it lies and its yaw.
+    pub bomb: Option<(Vec3, f32)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -209,6 +218,8 @@ pub struct ScoreEntry {
     pub deaths: u16,
     pub ping_ms: u16,
     pub alive: bool,
+    /// Carries the C4 (the scoreboard shows it to terrorists).
+    pub bomb: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -576,6 +587,11 @@ impl ServerMsg {
                 w.u8(s.round.score[1]);
                 w.u16(s.round.money);
                 w.bool(s.round.can_buy);
+                w.bool(s.round.bomb.is_some());
+                if let Some((o, yaw)) = s.round.bomb {
+                    w.vec3(o);
+                    w.f32(yaw);
+                }
                 w.count(s.players.len());
                 for p in s.players.iter().take(255) {
                     w.u8(p.id);
@@ -659,6 +675,19 @@ impl ServerMsg {
                             w.f32(fade);
                             w.u8(alpha);
                         }
+                        GameEvent::BombPlanted { player } => {
+                            w.u8(13);
+                            w.u8(player);
+                        }
+                        GameEvent::Defuse { player, seconds } => {
+                            w.u8(14);
+                            w.u8(player);
+                            w.f32(seconds);
+                        }
+                        GameEvent::BombDefused { player } => {
+                            w.u8(15);
+                            w.u8(player);
+                        }
                     }
                 }
             }
@@ -686,6 +715,7 @@ impl ServerMsg {
                     w.u16(e.deaths);
                     w.u16(e.ping_ms);
                     w.bool(e.alive);
+                    w.bool(e.bomb);
                 }
             }
         }
@@ -701,7 +731,10 @@ impl ServerMsg {
                 let tick = r.u32()?;
                 let ack_seq = r.u32()?;
                 let you = if r.bool()? { Some(read_actor(&mut r)?) } else { None };
-                let round = RoundInfo { phase: r.u8()?, time_left: r.f32()?, score: [r.u8()?, r.u8()?], money: r.u16()?, can_buy: r.bool()? };
+                let mut round = RoundInfo { phase: r.u8()?, time_left: r.f32()?, score: [r.u8()?, r.u8()?], money: r.u16()?, can_buy: r.bool()?, bomb: None };
+                if r.bool()? {
+                    round.bomb = Some((r.vec3()?, r.f32()?));
+                }
                 let n = r.u8()? as usize;
                 let mut players = Vec::with_capacity(n);
                 for _ in 0..n {
@@ -744,6 +777,9 @@ impl ServerMsg {
                         10 => GameEvent::Bounce { weapon: r.u8()?, origin: r.vec3()? },
                         11 => GameEvent::Explode { weapon: r.u8()?, origin: r.vec3()? },
                         12 => GameEvent::Flash { player: r.u8()?, hold: r.f32()?, fade: r.f32()?, alpha: r.u8()? },
+                        13 => GameEvent::BombPlanted { player: r.u8()? },
+                        14 => GameEvent::Defuse { player: r.u8()?, seconds: r.f32()? },
+                        15 => GameEvent::BombDefused { player: r.u8()? },
                         t => return Err(format!("unknown event {t}")),
                     });
                 }
@@ -754,7 +790,7 @@ impl ServerMsg {
                 let n = r.u8()? as usize;
                 let mut list = Vec::with_capacity(n);
                 for _ in 0..n {
-                    list.push(ScoreEntry { id: r.u8()?, team: r.u8()?, name: r.str(255)?, kills: r.u16()?, deaths: r.u16()?, ping_ms: r.u16()?, alive: r.bool()? });
+                    list.push(ScoreEntry { id: r.u8()?, team: r.u8()?, name: r.str(255)?, kills: r.u16()?, deaths: r.u16()?, ping_ms: r.u16()?, alive: r.bool()?, bomb: r.bool()? });
                 }
                 ServerMsg::Scores(list)
             }
@@ -814,7 +850,7 @@ mod tests {
             tick: 4000,
             ack_seq: 3990,
             you: Some(actor()),
-            round: RoundInfo { phase: phase::PLANTED, time_left: 34.5, score: [7, 9], money: 16000, can_buy: true },
+            round: RoundInfo { phase: phase::PLANTED, time_left: 34.5, score: [7, 9], money: 16000, can_buy: true, bomb: Some((Vec3::new(1.0, -2.0, 3.0), 45.0)) },
             players: vec![PlayerSnap { id: 3, team: team::CT, model: 2, origin: Vec3::new(1.0, 2.0, 3.0), velocity: Vec3::X * 250.0, yaw: 90.0, pitch: -10.0, ducked: true, alive: false, on_ground: false, reloading: true, weapon: 1, death_seq: 4 }],
             items: vec![ItemSnap { id: 513, weapon: 16, origin: Vec3::new(-5.0, 6.5, 7.0), yaw: 270.0 }],
             events: vec![
@@ -830,6 +866,9 @@ mod tests {
                 GameEvent::Bounce { weapon: 25, origin: Vec3::new(1.0, 2.0, 3.0) },
                 GameEvent::Explode { weapon: 26, origin: Vec3::new(-4.0, 5.0, 6.5) },
                 GameEvent::Flash { player: 2, hold: 1.5, fade: 4.25, alpha: 200 },
+                GameEvent::BombPlanted { player: 4 },
+                GameEvent::Defuse { player: 5, seconds: 10.0 },
+                GameEvent::BombDefused { player: 5 },
             ],
         };
         let server = vec![
@@ -838,7 +877,7 @@ mod tests {
             ServerMsg::Snapshot(snap),
             ServerMsg::Snapshot(Snapshot { tick: 1, ack_seq: 0, you: None, round: RoundInfo::default(), players: vec![], items: vec![], events: vec![] }),
             ServerMsg::Pong { client_time: 1.5 },
-            ServerMsg::Scores(vec![ScoreEntry { id: 1, team: 0, name: "a".into(), kills: 3, deaths: 2, ping_ms: 40, alive: true }]),
+            ServerMsg::Scores(vec![ScoreEntry { id: 1, team: 0, name: "a".into(), kills: 3, deaths: 2, ping_ms: 40, alive: true, bomb: true }]),
             ServerMsg::Team { team: team::CT, refused: true },
             ServerMsg::Notice { text: "You have insufficient funds!".into() },
         ];

@@ -1,6 +1,6 @@
 // Keyboard/mouse state folded into the per-frame numbers Engine.frame() takes.
 // Bits must match crates/client/src/player.rs `buttons`.
-export const Buttons = { FORWARD: 1, BACK: 2, LEFT: 4, RIGHT: 8, JUMP: 16, DUCK: 32, WALK: 64, ATTACK: 128, RELOAD: 256, ATTACK2: 512 } as const;
+export const Buttons = { FORWARD: 1, BACK: 2, LEFT: 4, RIGHT: 8, JUMP: 16, DUCK: 32, WALK: 64, ATTACK: 128, RELOAD: 256, ATTACK2: 512, USE: 1024 } as const;
 
 /** GoldSrc `m_yaw`/`m_pitch`: degrees per mouse count at sensitivity 1. */
 const M_YAW = 0.022;

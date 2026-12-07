@@ -42,6 +42,8 @@ struct Weapon {
     held_flash: Option<usize>,
     /// The w_ model a dropped one is drawn with (none for the knife, which never drops).
     world: Option<usize>,
+    /// The C4 once planted (`w_c4`; dropped, it is the backpack).
+    planted: Option<usize>,
 }
 
 impl Weapon {
@@ -101,6 +103,8 @@ pub struct Scene {
     pub hidden_remote: Option<u8>,
     /// Dropped weapons (online), as the server last sent them.
     pub items: Vec<ItemSnap>,
+    /// The planted bomb: where and its yaw.
+    pub bomb: Option<(Vec3, f32)>,
 }
 
 fn load_model(gpu: &Gpu, pass: &mut ModelPass, pak: &Pak, name: &str, index: &mut HashMap<String, usize>, models: &mut Vec<Loaded>) -> Result<usize, String> {
@@ -143,7 +147,8 @@ impl Scene {
             };
             let held_flash = models[held].mdl.bones.iter().position(|b| b.name.eq_ignore_ascii_case("flash"));
             let world = def.world_model.as_ref().map(|m| load_model(gpu, pass, &pak, m, &mut index, &mut models)).transpose()?;
-            weapons.push(Weapon { def, view, held, seqs, alt_seqs, attach, held_flash, world });
+            let planted = def.bomb.as_ref().map(|b| load_model(gpu, pass, &pak, &b.planted_model, &mut index, &mut models)).transpose()?;
+            weapons.push(Weapon { def, view, held, seqs, alt_seqs, attach, held_flash, world, planted });
         }
         let view_anim = ViewAnim::new(&weapons[0].seqs);
         Ok(Scene {
@@ -163,6 +168,7 @@ impl Scene {
             rng: 0x2F6B_1D3A,
             hidden_remote: None,
             items: Vec::new(),
+            bomb: None,
         })
     }
 
@@ -328,7 +334,14 @@ impl Scene {
             }
             WeaponEvent::Burst { .. } => {}
             WeaponEvent::PullPin { weapon } => self.view_anim.play(self.weapons[weapon].seqs(false), Action::Hold),
-            WeaponEvent::Throw { weapon, .. } => self.view_anim.play_shot(self.weapons[weapon].seqs(false), false, false),
+            WeaponEvent::Throw { weapon, .. } | WeaponEvent::Arm { weapon } => self.view_anim.play_shot(self.weapons[weapon].seqs(false), false, false),
+            WeaponEvent::ArmPlace { weapon } => {
+                if let Some(s) = self.weapons[weapon].seqs.place {
+                    self.view_anim.play_seq_as(s, Action::Hold);
+                }
+            }
+            WeaponEvent::ArmCancel { weapon, placing, .. } => self.view_anim.play(self.weapons[weapon].seqs(false), if placing { Action::Draw } else { Action::Idle }),
+            WeaponEvent::Plant { .. } | WeaponEvent::Notice { .. } => {}
             WeaponEvent::Silencer { weapon, on } => {
                 self.silenced = on;
                 if let Some((attach, detach)) = self.weapons[weapon].attach {
@@ -512,6 +525,12 @@ impl Scene {
             sample(&m.mdl, 0, 0.0, 0.0, &mut self.poses);
             build_matrices(&m.mdl, &self.poses, Mat4::from_translation(it.origin) * Mat4::from_rotation_z(it.yaw.to_radians()), &mut self.bones);
             pass.push(m.gpu, &vp, &light_for(it.origin + Vec3::Z * 8.0), &self.bones, false);
+        }
+        if let (Some((at, yaw)), Some(w)) = (self.bomb, self.weapons.iter().find_map(|w| w.planted)) {
+            let m = &self.models[w];
+            sample(&m.mdl, 0, 0.0, 0.0, &mut self.poses);
+            build_matrices(&m.mdl, &self.poses, Mat4::from_translation(at) * Mat4::from_rotation_z(yaw.to_radians()), &mut self.bones);
+            pass.push(m.gpu, &vp, &light_for(at + Vec3::Z * 8.0), &self.bones, false);
         }
         if !viewmodel {
             return;

@@ -3,7 +3,7 @@
 import { Buttons } from "./input";
 
 export type Action = Exclude<keyof typeof Buttons, "ATTACK" | "ATTACK2">;
-export const ACTIONS: Action[] = ["FORWARD", "BACK", "LEFT", "RIGHT", "JUMP", "DUCK", "WALK", "RELOAD"];
+export const ACTIONS: Action[] = ["FORWARD", "BACK", "LEFT", "RIGHT", "JUMP", "DUCK", "WALK", "RELOAD", "USE"];
 
 export interface Settings {
   name: string;
@@ -29,7 +29,7 @@ export interface Settings {
 
 export const DEFAULT_BINDS: Record<string, Action> = {
   KeyW: "FORWARD", KeyS: "BACK", KeyA: "LEFT", KeyD: "RIGHT",
-  Space: "JUMP", ControlLeft: "DUCK", KeyC: "DUCK", ShiftLeft: "WALK", KeyR: "RELOAD",
+  Space: "JUMP", ControlLeft: "DUCK", KeyC: "DUCK", ShiftLeft: "WALK", KeyR: "RELOAD", KeyE: "USE",
 };
 
 const KEY = "datstrike.settings";
@@ -66,6 +66,8 @@ export function load(): Settings {
   }
   const binds: Record<string, Action> = {};
   for (const [code, a] of Object.entries(s.binds ?? {})) if (ACTIONS.includes(a)) binds[code] = a;
+  // Actions added since the binds were saved (E for use) get their default key if it is free.
+  for (const [code, a] of Object.entries(DEFAULT_BINDS)) if (Object.keys(binds).length && !Object.values(binds).includes(a) && !(code in binds)) binds[code] = a;
   const bool = (v: unknown, d: boolean) => (typeof v === "boolean" ? v : d);
   return {
     name: typeof s.name === "string" && s.name.trim() ? s.name.slice(0, 24) : d.name,

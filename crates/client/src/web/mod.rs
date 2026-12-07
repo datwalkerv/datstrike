@@ -11,7 +11,7 @@ mod sky_pass;
 mod world_pass;
 
 use crate::camera::Camera;
-use crate::effects::{Atlas, Blind, EffectVertex, Effects, TRACER_OFFSET};
+use crate::effects::{c4_beeps, c4_blinks, Atlas, Blind, EffectVertex, Effects, TRACER_OFFSET};
 use crate::net::{Net, Status};
 use crate::player::{LocalPlayer, MoveEvent};
 use sim::combat::{fall_damage, group, hit_damage, hitscan, melee_hit, WeaponEvent};
@@ -19,7 +19,7 @@ use sim::pmove::PlayerState;
 use sim::protocol::{end, phase, team, GameEvent, PlayerSnap};
 use sim::solids::WithPlayers;
 use sim::trace::{BspWorld, Collide, Hull};
-use sim::weapons::{GrenadeKind, WeaponDef};
+use sim::weapons::{GrenadeKind, WeaponDef, C4_TIMER};
 use crate::vis::{Frustum, VisState};
 use crate::world::WorldMesh;
 use formats::{bsp::Bsp, pak::Pak};
@@ -100,6 +100,12 @@ pub struct Engine {
     /// Seconds left on the hit-confirmation marker.
     hit_marker: f32,
     blind: Blind,
+    /// Seconds since the plant, as of the last frame (beeps and blinks run off it).
+    bomb_elapsed: Option<f32>,
+    /// Our defuse: started at (real seconds) and its length.
+    defusing: Option<(f64, f32)>,
+    /// Screen shake (CS `UTIL_ScreenShake`): seconds left of 1, amplitude, rng.
+    shake: (f32, f32, u32),
     step_rng: u32,
     /// Which foot the next footstep is (CS `iStepLeft`).
     step_left: bool,
@@ -198,6 +204,9 @@ impl Engine {
             headshots: 0,
             hit_marker: 0.0,
             blind: Blind::default(),
+            bomb_elapsed: None,
+            defusing: None,
+            shake: (0.0, 0.0, 1),
             step_rng: 1,
             step_left: false,
             use_pvs: true,
@@ -290,6 +299,17 @@ impl Engine {
         // Recoil punch moves the rendered view (and, in the simulation, the shots).
         let punch = self.player.actor.loadout.punch;
         let mut view = Camera { pitch: self.cam.pitch + punch.x, yaw: self.cam.yaw + punch.y, ..self.cam };
+        if self.shake.0 > 0.0 {
+            // GoldSrc V_CalcShake: a random offset up to the amplitude on each axis, re-rolled
+            // at 150 Hz (every frame here), scaled down as the shake runs out.
+            let mut r = || {
+                self.shake.2 = self.shake.2.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (self.shake.2 >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+            };
+            let off = Vec3::new(r(), r(), r()) * self.shake.1 * self.shake.0;
+            view.origin += off;
+            self.shake.0 = (self.shake.0 - dt).max(0.0);
+        }
         if let Some(z) = self.zoom_fov() {
             // CS FOVs are for 90 degrees unzoomed: keep the same magnification at the user's FOV.
             view.fov_x = 2.0 * ((z * 0.5).to_radians().tan() * (self.cam.fov_x * 0.5).to_radians().tan()).atan().to_degrees();
@@ -499,15 +519,17 @@ impl Engine {
         }
     }
 
-    /// Scoreboard as JSON: `[{"id","team","name","kills","deaths","ping","me"}]`, best first.
+    /// Scoreboard as JSON: `[{"id","team","name","kills","deaths","ping","me","alive","bomb"}]`,
+    /// best first. `bomb` (the C4 carrier) is only told to terrorists, as CS shows it.
     pub fn scores_json(&self) -> String {
         let Some(net) = &self.net else { return "[]".into() };
         let mut rows = net.scores.clone();
         rows.sort_by(|a, b| b.kills.cmp(&a.kills).then(a.deaths.cmp(&b.deaths)));
         let me = net.id();
+        let terrorist = me.and_then(|m| net.team_of(m)) == Some(team::T);
         let list: Vec<serde_json::Value> = rows
             .iter()
-            .map(|r| serde_json::json!({ "id": r.id, "team": r.team, "name": r.name, "kills": r.kills, "deaths": r.deaths, "ping": r.ping_ms, "me": Some(r.id) == me, "alive": r.alive }))
+            .map(|r| serde_json::json!({ "id": r.id, "team": r.team, "name": r.name, "kills": r.kills, "deaths": r.deaths, "ping": r.ping_ms, "me": Some(r.id) == me, "alive": r.alive, "bomb": r.bomb && terrorist }))
             .collect();
         serde_json::Value::Array(list).to_string()
     }
@@ -542,7 +564,7 @@ impl Engine {
     /// [health, alive, clip (-1: no ammo), reserve, reloading, crosshair gap (canvas px), kills, headshots,
     ///  hit marker 0..1, seconds to respawn, alt mode, horizontal speed, on ground, ducked,
     ///  zoom FOV (90: unzoomed), the weapon has a sniper scope, armor, helmet, defuse kit,
-    ///  flashbang white 0..1]
+    ///  flashbang white 0..1, plant/defuse progress 0..1 (-1: none), C4 icon (0 none, 1 carried, 2 in a bomb site)]
     pub fn hud(&self) -> Vec<f32> {
         let p = &self.player;
         let l = &p.actor.loadout;
@@ -573,6 +595,12 @@ impl Engine {
             p.actor.helmet as u32 as f32,
             p.actor.defuser as u32 as f32,
             self.blind.opacity(),
+            self.player.arming().or(self.defusing.map(|(t0, s)| ((now_seconds() - t0) as f32 / s).min(1.0))).unwrap_or(-1.0),
+            match l.in_slot(&self.defs, sim::weapons::slot::C4) {
+                None => 0.0,
+                Some(_) if self.collision.in_bomb_zone(p.state().origin, p.state().ducked) => 2.0,
+                Some(_) => 1.0,
+            },
         ]
     }
 
@@ -679,6 +707,24 @@ impl Engine {
         net.interpolate(&mut self.remote_snaps);
         self.scene.sync_remotes(&self.remote_snaps);
         net.interpolate_items(&mut self.scene.items);
+        self.scene.bomb = net.round.bomb;
+        let bomb_def = self.defs.iter().find_map(|d| d.bomb.clone());
+        match (net.round.bomb, net.round.phase == phase::PLANTED, &bomb_def) {
+            (Some((at, _)), true, Some(b)) => {
+                let now = C4_TIMER as f32 - net.round.time_left;
+                let from = self.bomb_elapsed.unwrap_or(now);
+                for wave in c4_beeps(from, now, C4_TIMER) {
+                    if let (Some(a), Some(s)) = (&mut self.audio, b.beeps.get(wave)) {
+                        a.play(s, Some(at), 1.0);
+                    }
+                }
+                for _ in 0..c4_blinks(from, now) {
+                    self.effects.glow(&self.atlas, at + Vec3::Z * 5.0);
+                }
+                self.bomb_elapsed = Some(now);
+            }
+            _ => self.bomb_elapsed = None,
+        }
         self.center.extend(net.take_notices());
         let me = net.id();
         let mut shots = Vec::new();
@@ -724,6 +770,7 @@ impl Engine {
                 }
                 GameEvent::RoundStart => {
                     self.center.push(String::new());
+                    self.defusing = None;
                     self.effects.clear_decals();
                 }
                 GameEvent::RoundLive => {
@@ -745,12 +792,13 @@ impl Engine {
                         a.play(sim::protocol::ITEM_SOUNDS[sound as usize], at, 1.0);
                     }
                 }
-                GameEvent::Throw { player, .. } => {
+                GameEvent::Throw { player, weapon } => {
                     if Some(player) != me {
                         self.scene.remote_throw(player);
                     }
-                    // CS: the thrower's team hears it on the radio.
-                    if net.team_of(player) == me.and_then(|m| net.team_of(m)) {
+                    // CS: the thrower's team hears it on the radio (not for the C4's arming).
+                    let grenade = self.defs.get(weapon as usize).is_some_and(|d| d.grenade.is_some());
+                    if grenade && net.team_of(player) == me.and_then(|m| net.team_of(m)) {
                         if let Some(a) = &mut self.audio {
                             a.play("radio/ct_fireinhole.wav", None, 1.0);
                         }
@@ -760,6 +808,47 @@ impl Engine {
                     let snd = self.defs.get(weapon as usize).and_then(|d| d.grenade.as_ref()).and_then(|g| g.bounce.get(n as usize % g.bounce.len().max(1)).cloned());
                     if let (Some(snd), Some(a)) = (snd, &mut self.audio) {
                         a.play(&snd, Some(origin), 0.25);
+                    }
+                }
+                GameEvent::Explode { weapon, origin } if self.defs.get(weapon as usize).is_some_and(|d| d.bomb.is_some()) => {
+                    let Some(b) = &bomb_def else { continue };
+                    self.effects.bomb_explosion(&self.atlas, origin);
+                    if let Some(a) = &mut self.audio {
+                        a.play(&b.explode, Some(origin), 1.0);
+                        if let Some(s) = b.debris.get(n as usize % b.debris.len().max(1)) {
+                            a.play(s, Some(origin), 0.55);
+                        }
+                    }
+                    // CS Explode2: UTIL_ScreenShake(amplitude 25, 1 s, radius 3000), the
+                    // amplitude falling off with distance and capped at 16 by the engine.
+                    let d = self.cam.origin.distance(origin);
+                    if d < 3000.0 {
+                        self.shake = (1.0, (25.0 * (1.0 - d / 3000.0)).min(16.0), self.shake.2);
+                    }
+                }
+                GameEvent::BombPlanted { player } => {
+                    self.center.push("The bomb has been planted!".into());
+                    let at = if Some(player) == me { None } else { self.scene.remote_origin(player) };
+                    if let (Some(a), Some(b)) = (&mut self.audio, &bomb_def) {
+                        a.play("radio/bombpl.wav", None, 1.0);
+                        a.play(&b.plant, at.or(Some(self.cam.origin)), 1.0);
+                    }
+                }
+                GameEvent::Defuse { player, seconds } => {
+                    if Some(player) == me {
+                        self.defusing = (seconds > 0.0).then(|| (now_seconds(), seconds));
+                    }
+                    if let (Some(a), Some(b), Some((at, _)), true) = (&mut self.audio, &bomb_def, net.round.bomb, seconds > 0.0) {
+                        a.play(&b.disarm, Some(at), 1.0);
+                    }
+                }
+                GameEvent::BombDefused { player } => {
+                    if Some(player) == me {
+                        self.defusing = None;
+                    }
+                    let at = if Some(player) == me { Some(self.cam.origin) } else { self.scene.remote_origin(player) };
+                    if let (Some(a), Some(b)) = (&mut self.audio, &bomb_def) {
+                        a.play(&b.disarmed, at, 1.0);
                     }
                 }
                 GameEvent::Explode { weapon, origin } => {
@@ -805,6 +894,9 @@ impl Engine {
         let mut events = std::mem::take(&mut self.player.weapon_events);
         for e in &events {
             self.scene.weapon_event(e, &mut self.audio);
+            if let WeaponEvent::Notice { text } | WeaponEvent::ArmCancel { notice: Some(text), .. } = *e {
+                self.center.push(text.into());
+            }
             if let WeaponEvent::Burst { weapon, on } = *e {
                 // cstrike_english.txt #Switch_To_BurstFire / #Switch_To_FullAuto / #Switch_To_SemiAuto
                 let auto = self.defs[weapon].combat.automatic;
@@ -934,8 +1026,8 @@ fn effect_atlas(common: &[u8]) -> Result<Atlas, String> {
     let get = |name: String| pak.get(&name).ok_or(format!("{name} is not in common.pak (re-bake it)"));
     let sprites = EFFECT_SPRITES.iter().map(|s| get(format!("spr/{s}"))).collect::<Result<Vec<_>, _>>()?;
     let decals = DECALS.iter().map(|d| get(format!("dcl/{d}"))).collect::<Result<Vec<_>, _>>()?;
-    let [f1, f2, f3, puff, fexplo, eexplo, smoke] = sprites[..] else { unreachable!("EFFECT_SPRITES has 7") };
-    Atlas::build(&[f1, f2, f3], puff, &[fexplo, eexplo], smoke, &decals)
+    let [f1, f2, f3, puff, fexplo, eexplo, zerog, smoke, glow] = sprites[..] else { unreachable!("EFFECT_SPRITES has 9") };
+    Atlas::build(&[f1, f2, f3], puff, &[fexplo, eexplo, zerog], smoke, glow, &decals)
 }
 
 /// Real time (monotonic) in seconds.

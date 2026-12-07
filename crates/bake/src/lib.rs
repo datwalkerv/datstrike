@@ -54,11 +54,15 @@ pub fn used_files(files: &[SourceFile], weapons: &[WeaponDef]) -> Result<Vec<Sou
     for w in weapons {
         model_names.extend([w.view_model.to_lowercase(), w.player_model.to_lowercase()]);
         model_names.extend(w.world_model.as_ref().map(|m| m.to_lowercase())); // dropped guns
+        model_names.extend(w.bomb.as_ref().map(|b| b.planted_model.to_lowercase())); // the planted C4
         for s in [w.sounds.clone(), w.mode(true).sounds.clone()] {
             sounds.extend(s.fire.iter().chain(&s.hit).chain(&s.hit_wall).chain(&s.empty).map(|p| p.replace('\\', "/").to_lowercase()));
         }
         if let Some(g) = &w.grenade {
             sounds.extend(g.bounce.iter().chain(&g.explode).chain(&g.debris).map(|p| p.to_lowercase()));
+        }
+        if let Some(b) = &w.bomb {
+            sounds.extend([&b.plant, &b.disarm, &b.disarmed, &b.explode].into_iter().chain(&b.beeps).chain(&b.debris).map(|p| p.to_lowercase()));
         }
     }
     model_names.sort();

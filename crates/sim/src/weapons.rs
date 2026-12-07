@@ -53,7 +53,29 @@ pub struct WeaponDef {
     /// its ammo type is the count carried.
     #[serde(default)]
     pub grenade: Option<Grenade>,
+    /// The C4 (slot 5): planted at a bomb site, its `combat.damage`/`range` are the blast's.
+    #[serde(default)]
+    pub bomb: Option<Bomb>,
 }
+
+/// The C4's planted model and sounds (ReGameDLL `wpn_c4.cpp`, `CGrenade::C4Think`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bomb {
+    pub planted_model: String,
+    pub plant: String,
+    /// The beep of each wave, quieter-carrying as the timer runs down.
+    pub beeps: Vec<String>,
+    pub disarm: String,
+    pub disarmed: String,
+    pub explode: String,
+    pub debris: Vec<String>,
+}
+
+/// CS `C4_ARMING_ON_TIME`.
+pub const C4_ARMING_TIME: f32 = 3.0;
+/// CS `mp_c4timer`: seconds from the plant to the blast.
+pub const C4_TIMER: u32 = 45;
 
 /// What a grenade does once thrown (ReGameDLL `ggrenade.cpp`).
 #[derive(Debug, Clone, Deserialize)]
@@ -377,6 +399,9 @@ pub struct Sequences {
     /// Grenades: pressing fire pulls the pin (the throw is `shoot`).
     #[serde(default)]
     pub pullpin: Option<String>,
+    /// The C4: the hand going down to place it (arming is `shoot`).
+    #[serde(default)]
+    pub place: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -395,8 +420,8 @@ pub struct Sounds {
 }
 
 /// Effect sprites shipped in the common pak as `spr/<name>`: three muzzle flashes, the wall puff,
-/// the two HE explosion sprites and the smoke puff.
-pub const EFFECT_SPRITES: [&str; 7] = ["muzzleflash1.spr", "muzzleflash2.spr", "muzzleflash3.spr", "wall_puff1.spr", "fexplo.spr", "eexplo.spr", "gas_puff_01.spr"];
+/// the explosion sprites (CS `Fireball3`, `Fireball2`, `Fireball`), the smoke puff and the C4's LED glow.
+pub const EFFECT_SPRITES: [&str; 9] = ["muzzleflash1.spr", "muzzleflash2.spr", "muzzleflash3.spr", "wall_puff1.spr", "fexplo.spr", "eexplo.spr", "zerogxplode.spr", "gas_puff_01.spr", "ledglow.spr"];
 /// Bullet hole decals from `decals.wad`, shipped as `dcl/<name>` (raw miptex).
 pub const DECALS: [&str; 5] = ["{shot1", "{shot2", "{shot3", "{shot4", "{shot5"];
 
@@ -434,11 +459,14 @@ impl WeaponDefs {
                     None => return err("names an unknown ammo type"),
                 },
             };
+            if w.bomb.is_some() && (w.slot != slot::C4 || w.ammo_index.is_none() || w.combat.clip.is_some() || w.secondary.is_some() || w.buy.is_some()) {
+                return err("the bomb needs slot 5, an ammo type, no clip, no secondary and no price");
+            }
             if w.grenade.is_some() {
                 if w.slot != slot::GRENADE || w.ammo_index.is_none() || w.combat.clip.is_some() || w.sequences.pullpin.is_none() || w.secondary.is_some() {
                     return err("grenade needs slot 4, an ammo type, no clip, no secondary and a pullpin sequence");
                 }
-            } else if w.combat.clip.is_some() != w.ammo_index.is_some() {
+            } else if w.combat.clip.is_some() != w.ammo_index.is_some() && w.bomb.is_none() {
                 return err("needs an ammo type exactly when it has a clip");
             }
             if let Some(b) = &w.buy {
@@ -447,7 +475,7 @@ impl WeaponDefs {
                     return err("has an invalid buy entry");
                 }
             }
-            check_mode(&w.id, w.mode(false), w.grenade.is_some())?;
+            check_mode(&w.id, w.mode(false), w.grenade.is_some() || w.bomb.is_some())?;
             match &w.secondary {
                 None => {}
                 Some(Secondary::Silencer { toggle_time, combat, .. } | Secondary::Burst { toggle_time, combat, .. }) => {
@@ -482,9 +510,9 @@ fn check_tiers<T>(id: &str, tiers: &[(When, T)], what: &str) -> Result<(), Strin
     Ok(())
 }
 
-/// `grenade`: a throw makes no fire sound (the pin and the blast have their own).
-fn check_mode(id: &str, m: Mode, grenade: bool) -> Result<(), String> {
-    if m.sequences.shoot.is_empty() || (m.sounds.fire.is_empty() && !grenade) {
+/// `silent`: grenades and the C4 make no fire sound (their pin, plant and blast have their own).
+fn check_mode(id: &str, m: Mode, silent: bool) -> Result<(), String> {
+    if m.sequences.shoot.is_empty() || (m.sounds.fire.is_empty() && !silent) {
         return Err(format!("weapons.json: {id} needs at least one shoot sequence and fire sound"));
     }
     let c = m.combat;
