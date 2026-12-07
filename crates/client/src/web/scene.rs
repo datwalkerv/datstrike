@@ -260,6 +260,13 @@ impl Scene {
         }
     }
 
+    /// A networked player's grenade throw: the third-person throw animation.
+    pub fn remote_throw(&mut self, id: u8) {
+        if let Some(r) = self.remotes.iter_mut().find(|r| r.id == id) {
+            r.anim.fire();
+        }
+    }
+
     /// Online play has no dummies.
     pub fn clear_dummies(&mut self) {
         self.dummies.clear();
@@ -320,6 +327,8 @@ impl Scene {
                 }
             }
             WeaponEvent::Burst { .. } => {}
+            WeaponEvent::PullPin { weapon } => self.view_anim.play(self.weapons[weapon].seqs(false), Action::Hold),
+            WeaponEvent::Throw { weapon, .. } => self.view_anim.play_shot(self.weapons[weapon].seqs(false), false, false),
             WeaponEvent::Silencer { weapon, on } => {
                 self.silenced = on;
                 if let Some((attach, detach)) = self.weapons[weapon].attach {

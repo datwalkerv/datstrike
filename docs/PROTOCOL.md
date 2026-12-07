@@ -1,4 +1,4 @@
-# DatStrike network protocol (version 7)
+# DatStrike network protocol (version 8)
 
 The code is in `crates/sim/src/protocol.rs`, the server in `crates/server`, and the client in `crates/client/src/net.rs` (the page owns the socket).
 
@@ -48,7 +48,7 @@ Commands are numbered: the commands in one Input have sequence numbers `first_se
 |---|---|---|
 | 1 | Welcome | `id u8, team u8 (0 T, 1 CT, 2 spectator: always 2 now, see JoinTeam), tick u32, room str` |
 | 2 | Reject | `reason str` |
-| 3 | Snapshot | `tick u32, ack_seq u32, has_you u8, [you: actor], round, count u8, count × player, count u8, count × event` |
+| 3 | Snapshot | `tick u32, ack_seq u32, has_you u8, [you: actor], round, count u8, count × player, count u8, count × item, count u8, count × event` |
 | 4 | Pong | `client_time f64` (echoed) |
 | 5 | Scores | `count u8, count × (id u8, team u8, name str, kills u16, deaths u16, ping_ms u16, alive u8)` (once per second) |
 | 6 | Team | `team u8, refused u8` (the answer to JoinTeam: the team now; refused when the chosen team was full) |
@@ -59,6 +59,7 @@ Commands are numbered: the commands in one Input have sequence numbers `first_se
   - The whole weapon loadout: current weapon, punch, timers, the previous attack/attack2 buttons, and per weapon the clip, reserve, spray count, reload end, accuracy state, kick direction and `alt` (silencer on).
 - `round`: `phase u8 (0 warmup, 1 freeze, 2 live, 3 bomb planted, 4 round end, 5 match end), time_left f32 (seconds left in the phase), score_t u8, score_ct u8, money u16` (the receiver's own money).
 - `player` (38 bytes): `id, team, model, origin vec3, velocity vec3, yaw f32, pitch f32, flags u8 (1 ducked, 2 alive, 4 on ground, 8 reloading), weapon u8, death_seq u8`.
+- `item` (18 bytes, at most 64): `id u16, weapon u8, origin vec3, yaw f32`. A dropped gun or a flying grenade, drawn with that weapon's w_ model; the client moves each id smoothly between snapshots.
 - `event`:
   - `1 Shot(player, weapon, alt u8, origin vec3, dir vec3)`. `alt` is a silenced M4A1 shot or a knife stab, so others hear the right sound; `origin`/`dir` are the bullet ray (eye and spread-applied direction), so others draw its tracer, hole and puff.
   - `2 Hit(attacker, victim, group i8, damage f32)`
@@ -66,6 +67,11 @@ Commands are numbered: the commands in one Input have sequence numbers `first_se
   - `4 RoundStart`, `5 RoundLive` (freeze time is over).
   - `6 RoundEnd(winner u8 (0 T, 1 CT, 2 draw), reason u8)`. Reasons: 0 eliminated, 1 time ran out, 2 bomb exploded, 3 bomb defused, 4 game commencing, 5 draw.
   - `7 MatchEnd(winner u8)`.
+  - `8 Item(player, sound u8)`: a purchase or pickup sound.
+  - `9 Throw(player, weapon)`: a grenade leaves the hand. The thrower's team hears "Fire in the hole!".
+  - `10 Bounce(weapon, origin vec3)`: a grenade hit something (sound only).
+  - `11 Explode(weapon, origin vec3)`: a grenade went off. The client draws the HE fireball or the smoke cloud and plays the sounds. Damage and blindness come from the server.
+  - `12 Flash(player, hold f32, fade f32, alpha u8)`: `player` is blinded (CS `RadiusFlash`). It's white at `alpha` for `hold` s, then fades over `fade` s.
 
 Measured size: a snapshot for a 10-player game (own actor, 9 players, 4 events) is **674 bytes**, about **21.1 KB/s** down per client. The size test is `protocol::tests::ten_player_snapshot_size`. Upstream is about 64 Input messages per second of 22 bytes (one command each), plus WebSocket framing.
 

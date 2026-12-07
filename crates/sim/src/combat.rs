@@ -110,6 +110,11 @@ pub struct WeaponState {
     pub(crate) burst_at: f64,
     pub(crate) burst_spread: f32,
     pub(crate) burst_interval: f32,
+    /// Grenades (CS `m_flStartThrow`, `m_flReleaseThrow`, `m_flTimeWeaponIdle`): the pin is
+    /// out; one was just thrown; the next idle step.
+    pub(crate) pin: bool,
+    pub(crate) thrown: bool,
+    pub(crate) idle_at: f64,
 }
 
 impl WeaponState {
@@ -133,6 +138,10 @@ impl WeaponState {
         self.reload_done.is_some()
     }
 
+    fn stop_throw(&mut self) {
+        (self.pin, self.thrown, self.idle_at) = (false, false, 0.0);
+    }
+
     fn stop_reload(&mut self) {
         self.reload_done = None;
         self.shell = ShellStage::None;
@@ -147,6 +156,8 @@ pub struct WeaponInput {
     pub reload: bool,
     pub stance: Stance,
     pub eye: Vec3,
+    /// The player's velocity (a grenade inherits it).
+    pub velocity: Vec3,
     pub yaw: f32,
     pub pitch: f32,
     /// Per-tick seed both sides agree on (the tick number).
@@ -173,6 +184,10 @@ pub enum WeaponEvent {
     /// The shotgun reload is over (the pump).
     ReloadEnd { weapon: usize },
     Deploy { weapon: usize },
+    /// A grenade's pin is pulled.
+    PullPin { weapon: usize },
+    /// A grenade leaves the hand from `origin` at `velocity`.
+    Throw { weapon: usize, origin: Vec3, velocity: Vec3 },
 }
 
 /// The weapons a player carries. `weapons` has one state per definition; only those in `owned`
@@ -348,6 +363,7 @@ impl Loadout {
             old.zoom = 0;
             old.resume_zoom = 0;
             (old.burst_left, old.burst_at, old.burst_spread) = (0, 0.0, 0.0);
+            old.stop_throw();
         }
         if self.owns(self.current) {
             self.last = self.current;
@@ -405,6 +421,9 @@ impl Loadout {
             return;
         }
         let def = &defs[i];
+        if def.grenade.is_some() {
+            return self.tick_grenade(defs, inp, t, events);
+        }
         let c = self.combat(defs, i);
 
         // Burst follow-up shots come on their own clock (CS `FireRemaining`).
@@ -521,6 +540,46 @@ impl Loadout {
         let w = &self.weapons[i];
         if c.clip.is_some() && w.clip == 0 && reserve > 0 && !w.reloading() {
             self.start_reload(defs, t, events);
+        }
+    }
+
+    /// CS `CHEGrenade` & co: fire pulls the pin; letting go once it is out throws; the next idle
+    /// step draws another or (none left, or a flashbang) switches to the best weapon.
+    fn tick_grenade(&mut self, defs: &[WeaponDef], inp: &WeaponInput, t: f64, events: &mut Vec<WeaponEvent>) {
+        let i = self.current;
+        let count = self.reserve(defs, i);
+        let w = &mut self.weapons[i];
+        if inp.attack {
+            if !w.pin && !w.thrown && count > 0 && t >= self.next_attack {
+                w.pin = true;
+                w.idle_at = t + 0.5;
+                events.push(WeaponEvent::PullPin { weapon: i });
+            }
+            return;
+        }
+        // CS runs WeaponIdle only with neither button held.
+        if inp.attack2 || t < w.idle_at {
+            return;
+        }
+        if w.pin {
+            let (origin, velocity) = throw(inp, self.punch);
+            events.push(WeaponEvent::Throw { weapon: i, origin, velocity });
+            (w.pin, w.thrown) = (false, true);
+            let left = count - 1;
+            self.ammo[defs[i].ammo_index.expect("validated")] = left;
+            self.next_attack = t + 0.5;
+            w.idle_at = t + if left == 0 { 0.5 } else { 0.75 };
+        } else if w.thrown {
+            w.stop_throw();
+            if count == 0 {
+                self.owned &= !(1 << i);
+            }
+            let other = self.best(defs).filter(|&b| b != i);
+            match other {
+                Some(b) if count == 0 || defs[i].grenade.as_ref().is_some_and(|g| g.retire) => self.select(defs, b, t, events),
+                _ if count > 0 => events.push(WeaponEvent::Deploy { weapon: i }),
+                _ => {}
+            }
         }
     }
 
@@ -663,6 +722,16 @@ impl Loadout {
     }
 }
 
+/// Where a grenade starts and how fast (ReGameDLL `ThrowGrenade`): the pitch is bent 10 degrees
+/// up, the speed falls from 750 as the aim drops, and the player's velocity is added.
+pub fn throw(inp: &WeaponInput, punch: Vec2) -> (Vec3, Vec3) {
+    let p = inp.pitch + punch.x;
+    let p = if p < 0.0 { -10.0 + p * (80.0 / 90.0) } else { -10.0 + p * (100.0 / 90.0) };
+    let speed = ((90.0 - p) * 6.0).min(750.0);
+    let (fwd, _, _) = angle_vectors(p, inp.yaw + punch.y);
+    (inp.eye + fwd * 16.0, fwd * speed + inp.velocity)
+}
+
 /// GoldSrc/CS `KickBack`.
 fn kick(punch: &mut Vec2, w: &mut WeaponState, k: &Kick, flip: bool) {
     let shots = w.shots as f32;
@@ -799,6 +868,52 @@ mod tests {
 
     fn fires(ev: &[WeaponEvent]) -> usize {
         ev.iter().filter(|e| matches!(e, WeaponEvent::Fire { .. })).count()
+    }
+
+    #[test]
+    fn throw_speed_follows_the_aim_like_cs() {
+        let at = |pitch: f32| throw(&WeaponInput { pitch, ..Default::default() }, Vec2::ZERO).1;
+        let level = at(0.0);
+        assert!((level.length() - 600.0).abs() < 0.01 && (level.z - 600.0 * 10f32.to_radians().sin()).abs() < 0.01, "level aim throws 10 degrees up at 600");
+        assert!((at(-89.0).length() - 750.0).abs() < 0.01, "capped at 750");
+        assert!(at(89.0).length() < 10.0, "straight down: a drop");
+        let moving = throw(&WeaponInput { velocity: Vec3::new(250.0, 0.0, 0.0), ..Default::default() }, Vec2::ZERO).1;
+        assert!((moving - level - Vec3::new(250.0, 0.0, 0.0)).length() < 0.01, "the player's velocity is added");
+    }
+
+    #[test]
+    fn grenades_throw_on_release_and_retire_like_cs() {
+        let d = defs();
+        let (knife, he, flash) = (idx(&d, "knife"), idx(&d, "hegrenade"), idx(&d, "flashbang"));
+        let mut l = Loadout::empty(&d);
+        for i in [knife, he, flash] {
+            l.give(&d, i);
+        }
+        l.ammo[d[flash].ammo_index.unwrap()] = 2;
+        l.ammo[d[he].ammo_index.unwrap()] = 1;
+        l.current = flash;
+        // Hold fire for 1 s: the pin comes out once and nothing is thrown while held.
+        let ev = run(&mut l, &d, 0, 64, |_| true, false);
+        assert_eq!(ev, vec![WeaponEvent::PullPin { weapon: flash }]);
+        // Let go: thrown at once (the pin has been out over 0.5 s), then the flashbang retires to
+        // the knife although one is left.
+        let ev = run(&mut l, &d, 64, 64, |_| false, false);
+        assert!(matches!(ev[0], WeaponEvent::Throw { weapon, .. } if weapon == flash), "{ev:?}");
+        assert_eq!(ev[1], WeaponEvent::Deploy { weapon: knife });
+        assert!(l.owns(flash) && l.reserve(&d, flash) == 1 && l.current == knife);
+        // The HE: a tap still waits out the 0.5 s pin pull; the last one leaves the inventory.
+        let mut ev = Vec::new();
+        l.select(&d, he, 2.0, &mut ev);
+        let ev = run(&mut l, &d, 192, 160, |k| k == 192 + 64, false);
+        let thrown_at = |ev: &[WeaponEvent]| ev.iter().position(|e| matches!(e, WeaponEvent::Throw { .. }));
+        assert!(thrown_at(&ev).is_some() && matches!(ev.last(), Some(WeaponEvent::Deploy { weapon }) if *weapon == knife), "{ev:?}");
+        assert!(!l.owns(he) && l.reserve(&d, he) == 0);
+        // Switching away with the pin out cancels the throw.
+        l.select(&d, flash, 5.0, &mut Vec::new());
+        run(&mut l, &d, 400, 64, |_| true, false);
+        l.select(&d, knife, 7.0, &mut Vec::new());
+        l.select(&d, flash, 7.5, &mut Vec::new());
+        assert_eq!(thrown_at(&run(&mut l, &d, 512, 128, |_| false, false)), None);
     }
 
     #[test]

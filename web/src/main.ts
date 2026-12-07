@@ -29,6 +29,7 @@ const hud = {
   dead: $<HTMLDivElement>("dead"),
   center: $<HTMLDivElement>("center"),
   scope: $<HTMLDivElement>("scope"),
+  flash: $<HTMLDivElement>("flash"),
   feed: $<HTMLOListElement>("feed"),
   scoreboard: $<HTMLDivElement>("scoreboard"),
 };
@@ -492,7 +493,8 @@ function csCrosshair(weapon: string, clip: number, alt: number, speed: number, o
 /** Update the HUD from `Engine::hud()`: see crates/client/src/web/mod.rs for the layout. */
 /** `round`: `Engine::round_state()` when online, else null (offline practice has no rounds). */
 function drawHud(view: Hud, h: Float32Array | number[], weapon: string, now: number, spectating: boolean, round: Float32Array | null, watching: string) {
-  const [health, alive, clip, reserve, , , , , hit, respawnIn, alt, speed, onGround, ducked, zoomFov, sniper, armor, helmet, defuser] = h;
+  const [health, alive, clip, reserve, , , , , hit, respawnIn, alt, speed, onGround, ducked, zoomFov, sniper, armor, helmet, defuser, flash] = h;
+  hud.flash.style.opacity = String(flash);
   // Sniper scope (fov below 90 on a scoped rifle): the overlay replaces viewmodel and crosshair.
   const scoped = alive > 0 && zoomFov < 90 && sniper > 0;
   hud.scope.hidden = !scoped;
@@ -693,7 +695,6 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
       m.title,
       m.items.filter((id) => buyable(id, team)).map((id, i) => {
         const it = BUY.items[id];
-        // Grenades are listed before they exist as weapons; they buy nothing yet.
         const code = weaponIds.includes(id) ? weaponIds.indexOf(id) : BUY_CODE[id];
         const price = Number(it.stats[0][1].replace(/\D/g, ""));
         return { key: i + 1, label: it.label, picture: it.picture, stats: it.stats, dim: code === undefined || price > money, act: () => buyItem(code) };

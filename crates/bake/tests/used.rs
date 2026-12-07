@@ -43,8 +43,11 @@ fn common_pak_has_exactly_what_the_game_uses() {
         for s in d.sounds.fire.iter().chain(&d.sounds.empty).chain(&d.mode(true).sounds.fire).chain(&d.mode(true).sounds.hit) {
             assert!(pak.get(&format!("snd/{s}")).is_some(), "{s}");
         }
+        for s in d.grenade.iter().flat_map(|g| g.bounce.iter().chain(&g.explode).chain(&g.debris)) {
+            assert!(pak.get(&format!("snd/{s}")).is_some(), "grenade sound {s}");
+        }
     }
-    for n in ["snd/player/pl_step1.wav", "snd/player/die1.wav", "snd/player/headshot1.wav", "mdl/gign.mdl", "spr/wall_puff1.spr", "dcl/{shot1"] {
+    for n in ["snd/player/pl_step1.wav", "snd/player/die1.wav", "snd/player/headshot1.wav", "mdl/gign.mdl", "spr/wall_puff1.spr", "spr/fexplo.spr", "spr/gas_puff_01.spr", "snd/radio/ct_fireinhole.wav", "dcl/{shot1"] {
         assert!(pak.get(n).is_some(), "{n}");
     }
     for n in ["mdl/w_c4.mdl", "mdl/v_c4.mdl", "snd/weapons/c4_beep1.wav", "spr/wall_puff2.spr"] {

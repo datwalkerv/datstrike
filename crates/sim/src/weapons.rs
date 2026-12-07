@@ -49,7 +49,40 @@ pub struct WeaponDef {
     /// Right-click behaviour, if any.
     #[serde(default)]
     pub secondary: Option<Secondary>,
+    /// A thrown grenade (slot 4): its `combat.damage`/`range` are the blast's damage and radius,
+    /// its ammo type is the count carried.
+    #[serde(default)]
+    pub grenade: Option<Grenade>,
 }
+
+/// What a grenade does once thrown (ReGameDLL `ggrenade.cpp`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Grenade {
+    pub kind: GrenadeKind,
+    /// `pev->gravity` and `pev->friction` of the bouncing grenade.
+    pub gravity: f32,
+    pub friction: f32,
+    /// CS flashbang: after a throw the player switches away even with one left (`RetireWeapon`).
+    #[serde(default)]
+    pub retire: bool,
+    pub bounce: Vec<String>,
+    pub explode: Vec<String>,
+    /// Played with the explosion at volume 0.55 (HE).
+    #[serde(default)]
+    pub debris: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GrenadeKind {
+    He,
+    Flash,
+    Smoke,
+}
+
+/// Seconds from the throw to the blast (all three CS grenades; smoke also waits to stop).
+pub const GRENADE_FUSE: f32 = 1.5;
 
 /// Buy menu entry (CS `WeaponInfoStruct`).
 #[derive(Debug, Clone, Deserialize)]
@@ -59,7 +92,7 @@ pub struct Buy {
     /// The only team that may buy it ("t" or "ct"); `None`: both.
     #[serde(default)]
     pub team: Option<String>,
-    /// Buy menu category: "pistol", "shotgun", "smg", "rifle", "mg".
+    /// Buy menu category: "pistol", "shotgun", "smg", "rifle", "mg", "equipment".
     pub menu: String,
 }
 
@@ -341,6 +374,9 @@ pub struct Sequences {
     /// Played instead of `shoot` for the shot that empties the magazine, if given.
     #[serde(default)]
     pub shoot_empty: Option<String>,
+    /// Grenades: pressing fire pulls the pin (the throw is `shoot`).
+    #[serde(default)]
+    pub pullpin: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -358,8 +394,9 @@ pub struct Sounds {
     pub hit_wall: Vec<String>,
 }
 
-/// Shot effect sprites shipped in the common pak as `spr/<name>`: muzzle flashes, then the wall puff.
-pub const EFFECT_SPRITES: [&str; 4] = ["muzzleflash1.spr", "muzzleflash2.spr", "muzzleflash3.spr", "wall_puff1.spr"];
+/// Effect sprites shipped in the common pak as `spr/<name>`: three muzzle flashes, the wall puff,
+/// the two HE explosion sprites and the smoke puff.
+pub const EFFECT_SPRITES: [&str; 7] = ["muzzleflash1.spr", "muzzleflash2.spr", "muzzleflash3.spr", "wall_puff1.spr", "fexplo.spr", "eexplo.spr", "gas_puff_01.spr"];
 /// Bullet hole decals from `decals.wad`, shipped as `dcl/<name>` (raw miptex).
 pub const DECALS: [&str; 5] = ["{shot1", "{shot2", "{shot3", "{shot4", "{shot5"];
 
@@ -397,25 +434,29 @@ impl WeaponDefs {
                     None => return err("names an unknown ammo type"),
                 },
             };
-            if w.combat.clip.is_some() != w.ammo_index.is_some() {
+            if w.grenade.is_some() {
+                if w.slot != slot::GRENADE || w.ammo_index.is_none() || w.combat.clip.is_some() || w.sequences.pullpin.is_none() || w.secondary.is_some() {
+                    return err("grenade needs slot 4, an ammo type, no clip, no secondary and a pullpin sequence");
+                }
+            } else if w.combat.clip.is_some() != w.ammo_index.is_some() {
                 return err("needs an ammo type exactly when it has a clip");
             }
             if let Some(b) = &w.buy {
-                let menu_ok = ["pistol", "shotgun", "smg", "rifle", "mg"].contains(&b.menu.as_str());
+                let menu_ok = ["pistol", "shotgun", "smg", "rifle", "mg", "equipment"].contains(&b.menu.as_str());
                 if !menu_ok || !matches!(b.team.as_deref(), None | Some("t") | Some("ct")) || b.price == 0 {
                     return err("has an invalid buy entry");
                 }
             }
-            check_mode(&w.id, w.mode(false))?;
+            check_mode(&w.id, w.mode(false), w.grenade.is_some())?;
             match &w.secondary {
                 None => {}
                 Some(Secondary::Silencer { toggle_time, combat, .. } | Secondary::Burst { toggle_time, combat, .. }) => {
-                    check_mode(&w.id, w.mode(true))?;
+                    check_mode(&w.id, w.mode(true), false)?;
                     if !(toggle_time.is_finite() && *toggle_time > 0.0) || combat.clip != w.combat.clip {
                         return err("secondary mode needs a positive toggle_time and the same clip (ammo is shared)");
                     }
                 }
-                Some(Secondary::Attack { .. }) => check_mode(&w.id, w.mode(true))?,
+                Some(Secondary::Attack { .. }) => check_mode(&w.id, w.mode(true), false)?,
                 Some(Secondary::Zoom { toggle_time, fov, max_speed, cycle_time, .. }) => {
                     let fov_ok = !fov.is_empty() && fov.iter().all(|f| f.is_finite() && *f > 0.0 && *f < 90.0);
                     let pos = |v: &Option<f32>| v.is_none_or(|v| v.is_finite() && v > 0.0);
@@ -441,8 +482,9 @@ fn check_tiers<T>(id: &str, tiers: &[(When, T)], what: &str) -> Result<(), Strin
     Ok(())
 }
 
-fn check_mode(id: &str, m: Mode) -> Result<(), String> {
-    if m.sequences.shoot.is_empty() || m.sounds.fire.is_empty() {
+/// `grenade`: a throw makes no fire sound (the pin and the blast have their own).
+fn check_mode(id: &str, m: Mode, grenade: bool) -> Result<(), String> {
+    if m.sequences.shoot.is_empty() || (m.sounds.fire.is_empty() && !grenade) {
         return Err(format!("weapons.json: {id} needs at least one shoot sequence and fire sound"));
     }
     let c = m.combat;

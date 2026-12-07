@@ -11,7 +11,7 @@ mod sky_pass;
 mod world_pass;
 
 use crate::camera::Camera;
-use crate::effects::{Atlas, EffectVertex, Effects, TRACER_OFFSET};
+use crate::effects::{Atlas, Blind, EffectVertex, Effects, TRACER_OFFSET};
 use crate::net::{Net, Status};
 use crate::player::{LocalPlayer, MoveEvent};
 use sim::combat::{fall_damage, group, hit_damage, hitscan, melee_hit, WeaponEvent};
@@ -19,7 +19,7 @@ use sim::pmove::PlayerState;
 use sim::protocol::{end, phase, team, GameEvent, PlayerSnap};
 use sim::solids::WithPlayers;
 use sim::trace::{BspWorld, Collide, Hull};
-use sim::weapons::WeaponDef;
+use sim::weapons::{GrenadeKind, WeaponDef};
 use crate::vis::{Frustum, VisState};
 use crate::world::WorldMesh;
 use formats::{bsp::Bsp, pak::Pak};
@@ -99,6 +99,7 @@ pub struct Engine {
     headshots: u32,
     /// Seconds left on the hit-confirmation marker.
     hit_marker: f32,
+    blind: Blind,
     step_rng: u32,
     /// Which foot the next footstep is (CS `iStepLeft`).
     step_left: bool,
@@ -196,6 +197,7 @@ impl Engine {
             kills: 0,
             headshots: 0,
             hit_marker: 0.0,
+            blind: Blind::default(),
             step_rng: 1,
             step_left: false,
             use_pvs: true,
@@ -284,6 +286,7 @@ impl Engine {
         self.scene.animate(dt, &mut self.audio);
         lap(&mut self.phase_max, 3);
         self.hit_marker = (self.hit_marker - dt).max(0.0);
+        self.blind.advance(dt);
         // Recoil punch moves the rendered view (and, in the simulation, the shots).
         let punch = self.player.actor.loadout.punch;
         let mut view = Camera { pitch: self.cam.pitch + punch.x, yaw: self.cam.yaw + punch.y, ..self.cam };
@@ -538,7 +541,8 @@ impl Engine {
 
     /// [health, alive, clip (-1: no ammo), reserve, reloading, crosshair gap (canvas px), kills, headshots,
     ///  hit marker 0..1, seconds to respawn, alt mode, horizontal speed, on ground, ducked,
-    ///  zoom FOV (90: unzoomed), the weapon has a sniper scope, armor, helmet, defuse kit]
+    ///  zoom FOV (90: unzoomed), the weapon has a sniper scope, armor, helmet, defuse kit,
+    ///  flashbang white 0..1]
     pub fn hud(&self) -> Vec<f32> {
         let p = &self.player;
         let l = &p.actor.loadout;
@@ -568,6 +572,7 @@ impl Engine {
             p.actor.armor.floor(),
             p.actor.helmet as u32 as f32,
             p.actor.defuser as u32 as f32,
+            self.blind.opacity(),
         ]
     }
 
@@ -673,7 +678,7 @@ impl Engine {
         }
         net.interpolate(&mut self.remote_snaps);
         self.scene.sync_remotes(&self.remote_snaps);
-        self.scene.items.clone_from(&net.items);
+        net.interpolate_items(&mut self.scene.items);
         self.center.extend(net.take_notices());
         let me = net.id();
         let mut shots = Vec::new();
@@ -738,6 +743,44 @@ impl Engine {
                     let at = if Some(player) == me { None } else { self.scene.remote_origin(player) };
                     if let (Some(a), true) = (&mut self.audio, Some(player) == me || at.is_some()) {
                         a.play(sim::protocol::ITEM_SOUNDS[sound as usize], at, 1.0);
+                    }
+                }
+                GameEvent::Throw { player, .. } => {
+                    if Some(player) != me {
+                        self.scene.remote_throw(player);
+                    }
+                    // CS: the thrower's team hears it on the radio.
+                    if net.team_of(player) == me.and_then(|m| net.team_of(m)) {
+                        if let Some(a) = &mut self.audio {
+                            a.play("radio/ct_fireinhole.wav", None, 1.0);
+                        }
+                    }
+                }
+                GameEvent::Bounce { weapon, origin } => {
+                    let snd = self.defs.get(weapon as usize).and_then(|d| d.grenade.as_ref()).and_then(|g| g.bounce.get(n as usize % g.bounce.len().max(1)).cloned());
+                    if let (Some(snd), Some(a)) = (snd, &mut self.audio) {
+                        a.play(&snd, Some(origin), 0.25);
+                    }
+                }
+                GameEvent::Explode { weapon, origin } => {
+                    let Some(g) = self.defs.get(weapon as usize).and_then(|d| d.grenade.clone()) else { continue };
+                    match g.kind {
+                        GrenadeKind::He => self.effects.explosion(&self.atlas, origin),
+                        GrenadeKind::Smoke => self.effects.smoke(origin),
+                        GrenadeKind::Flash => {}
+                    }
+                    if let Some(a) = &mut self.audio {
+                        if let Some(s) = g.explode.get(n as usize % g.explode.len().max(1)) {
+                            a.play(s, Some(origin), if g.kind == GrenadeKind::Flash { 0.55 } else { 1.0 });
+                        }
+                        if let Some(s) = g.debris.get(n as usize % g.debris.len().max(1)) {
+                            a.play(s, Some(origin), 0.55);
+                        }
+                    }
+                }
+                GameEvent::Flash { player, hold, fade, alpha } => {
+                    if Some(player) == me {
+                        self.blind.flash(hold, fade, alpha);
                     }
                 }
                 GameEvent::MatchEnd { winner } => self.center.push(
@@ -891,9 +934,8 @@ fn effect_atlas(common: &[u8]) -> Result<Atlas, String> {
     let get = |name: String| pak.get(&name).ok_or(format!("{name} is not in common.pak (re-bake it)"));
     let sprites = EFFECT_SPRITES.iter().map(|s| get(format!("spr/{s}"))).collect::<Result<Vec<_>, _>>()?;
     let decals = DECALS.iter().map(|d| get(format!("dcl/{d}"))).collect::<Result<Vec<_>, _>>()?;
-    // EFFECT_SPRITES lists the muzzle flashes, then the wall puff last.
-    let (puff, flashes) = sprites.split_last().ok_or("no effect sprites")?;
-    Atlas::build(flashes, puff, &decals)
+    let [f1, f2, f3, puff, fexplo, eexplo, smoke] = sprites[..] else { unreachable!("EFFECT_SPRITES has 7") };
+    Atlas::build(&[f1, f2, f3], puff, &[fexplo, eexplo], smoke, &decals)
 }
 
 /// Real time (monotonic) in seconds.

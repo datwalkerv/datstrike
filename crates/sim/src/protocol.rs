@@ -8,7 +8,7 @@ use crate::pmove::PlayerState;
 use formats::reader::Reader;
 use glam::{Vec2, Vec3};
 
-pub const VERSION: u16 = 7;
+pub const VERSION: u16 = 8;
 /// Largest message a client may send (the server drops the connection above this).
 pub const MAX_CLIENT_MESSAGE: usize = 4096;
 pub const MAX_NAME: usize = 24;
@@ -120,6 +120,14 @@ pub enum GameEvent {
     MatchEnd { winner: u8 },
     /// `player` got an item (bought it): play `ITEM_SOUNDS[sound]` from them.
     Item { player: u8, sound: u8 },
+    /// `player` threw grenade def `weapon` (third-person throw; teammates hear "Fire in the hole!").
+    Throw { player: u8, weapon: u8 },
+    /// A thrown grenade of def `weapon` hit something.
+    Bounce { weapon: u8, origin: Vec3 },
+    /// Grenade def `weapon` went off at `origin`.
+    Explode { weapon: u8, origin: Vec3 },
+    /// `player` is blinded (CS `UTIL_ScreenFade`): white at `alpha` for `hold` s, then fading over `fade` s.
+    Flash { player: u8, hold: f32, fade: f32, alpha: u8 },
 }
 
 /// What CS plays when a player gets an item (`GameEvent::Item`): ammo (`GiveAmmo`), a weapon
@@ -629,6 +637,28 @@ impl ServerMsg {
                             w.u8(player);
                             w.u8(sound);
                         }
+                        GameEvent::Throw { player, weapon } => {
+                            w.u8(9);
+                            w.u8(player);
+                            w.u8(weapon);
+                        }
+                        GameEvent::Bounce { weapon, origin } => {
+                            w.u8(10);
+                            w.u8(weapon);
+                            w.vec3(origin);
+                        }
+                        GameEvent::Explode { weapon, origin } => {
+                            w.u8(11);
+                            w.u8(weapon);
+                            w.vec3(origin);
+                        }
+                        GameEvent::Flash { player, hold, fade, alpha } => {
+                            w.u8(12);
+                            w.u8(player);
+                            w.f32(hold);
+                            w.f32(fade);
+                            w.u8(alpha);
+                        }
                     }
                 }
             }
@@ -710,6 +740,10 @@ impl ServerMsg {
                             }
                             GameEvent::Item { player, sound }
                         }
+                        9 => GameEvent::Throw { player: r.u8()?, weapon: r.u8()? },
+                        10 => GameEvent::Bounce { weapon: r.u8()?, origin: r.vec3()? },
+                        11 => GameEvent::Explode { weapon: r.u8()?, origin: r.vec3()? },
+                        12 => GameEvent::Flash { player: r.u8()?, hold: r.f32()?, fade: r.f32()?, alpha: r.u8()? },
                         t => return Err(format!("unknown event {t}")),
                     });
                 }
@@ -792,6 +826,10 @@ mod tests {
                 GameEvent::RoundEnd { winner: team::CT, reason: end::BOMB_DEFUSED },
                 GameEvent::MatchEnd { winner: DRAW },
                 GameEvent::Item { player: 3, sound: item_sound::NVG },
+                GameEvent::Throw { player: 3, weapon: 25 },
+                GameEvent::Bounce { weapon: 25, origin: Vec3::new(1.0, 2.0, 3.0) },
+                GameEvent::Explode { weapon: 26, origin: Vec3::new(-4.0, 5.0, 6.5) },
+                GameEvent::Flash { player: 2, hold: 1.5, fade: 4.25, alpha: 200 },
             ],
         };
         let server = vec![

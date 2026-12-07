@@ -164,6 +164,7 @@ pub fn run_cmd(world: &dyn Collide, defs: &[WeaponDef], a: &mut Actor, cmd: &Pla
         reload: cmd.buttons & buttons::RELOAD != 0,
         stance: a.stance(),
         eye: a.state.eye(),
+        velocity: a.state.velocity,
         yaw: cmd.yaw,
         pitch: cmd.pitch,
         seed: seq,

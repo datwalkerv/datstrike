@@ -11,7 +11,7 @@ use sim::solids::WithPlayers;
 use crate::rules::{Action, Rules, BUY_TICKS, KILL_REWARD, MAX_MONEY, START_MONEY};
 use sim::protocol::{buy, item_sound, phase, team, ClientMsg, GameEvent, ItemSnap, PlayerSnap, MAX_ITEMS, RoundInfo, ScoreEntry, ServerMsg, Snapshot, MAX_NAME, MAX_PLAYERS, SKINS, SNAPSHOT_EVERY, VERSION};
 use sim::trace::{Collide, Hull};
-use sim::weapons::{slot, Ammo, WeaponDef};
+use sim::weapons::{slot, Ammo, GrenadeKind, WeaponDef, GRENADE_FUSE};
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
@@ -44,6 +44,81 @@ struct Item {
     yaw: f32,
     on_ground: bool,
     expires: u32,
+}
+
+/// A thrown grenade (CS `CGrenade`), drawn as an item with its def's w_ model.
+struct Grenade {
+    id: u16,
+    def: usize,
+    thrower: u8,
+    team: u8,
+    origin: Vec3,
+    velocity: Vec3,
+    yaw: f32,
+    detonate: u32,
+    on_ground: bool,
+    bounces: u32,
+}
+
+/// One tick of GoldSrc `MOVETYPE_BOUNCE` for a point (`SV_Physics_Toss` with CS `BounceTouch`):
+/// reflect with backoff `2 - friction`; once on the ground each touch keeps 0.8 of the speed and
+/// it rests below 30 u/s; after 10 bounces it gives up. Returns true for a bounce CS plays a sound
+/// for (the first 5 in the air).
+fn bounce(world: &dyn Collide, g: &mut Grenade, gravity: f32, friction: f32) -> bool {
+    if g.velocity.z > 0.0 {
+        g.on_ground = false;
+    }
+    if g.on_ground && g.velocity == Vec3::ZERO {
+        return false;
+    }
+    g.velocity.z -= gravity * GRAVITY * TICK_DT;
+    let tr = world.trace(g.origin, g.origin + g.velocity * TICK_DT, Hull::Point);
+    if tr.start_solid {
+        (g.velocity, g.on_ground) = (Vec3::ZERO, true);
+        return false;
+    }
+    g.origin = tr.end;
+    if tr.fraction >= 1.0 {
+        return false;
+    }
+    // BounceTouch (before the engine clips the velocity).
+    let mut sound = false;
+    if g.on_ground {
+        g.velocity *= 0.8;
+    } else {
+        sound = g.bounces < 5;
+        if g.bounces >= 10 {
+            (g.velocity, g.on_ground) = (Vec3::ZERO, true);
+            return sound;
+        }
+        g.bounces += 1;
+    }
+    g.velocity -= tr.normal * g.velocity.dot(tr.normal) * (2.0 - friction);
+    if tr.normal.z > 0.7 {
+        if g.velocity.z < GRAVITY * TICK_DT {
+            (g.velocity.z, g.on_ground) = (0.0, true);
+        }
+        if g.velocity.length_squared() < 900.0 {
+            (g.velocity, g.on_ground) = (Vec3::ZERO, true);
+        }
+    }
+    sound
+}
+
+/// CS explosion armor (`CBasePlayer::TakeDamage` with `DMG_BLAST`): armor takes a quarter of the
+/// damage and the player half; past the armor, the rest goes through.
+fn blast_armor(a: &mut Actor, d: f32) -> f32 {
+    if a.armor <= 0.0 {
+        return d;
+    }
+    let (mut through, used) = (d * 0.5, d * 0.25);
+    if used > a.armor {
+        through = d - a.armor;
+        a.armor = 0.0;
+    } else {
+        a.armor -= used;
+    }
+    through
 }
 
 /// One tick of CS `MOVETYPE_TOSS` for a point: gravity, slide along walls, stop on a floor.
@@ -130,6 +205,7 @@ pub struct Game {
     bones: Vec<Vec<Mat4>>,
     rules: Rules,
     items: Vec<Item>,
+    grenades: Vec<Grenade>,
     next_item: u16,
 }
 
@@ -151,7 +227,7 @@ fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
 impl Game {
     /// `a` is shared by every room on the server.
     pub fn new(a: Rc<Assets>) -> Game {
-        Game { a, players: BTreeMap::new(), tick: 0, events: Vec::new(), rng: 0x1234_5678, spawn_cursor: [0, 0], scratch: AnimScratch::default(), bones: Vec::new(), rules: Rules::default(), items: Vec::new(), next_item: 0 }
+        Game { a, players: BTreeMap::new(), tick: 0, events: Vec::new(), rng: 0x1234_5678, spawn_cursor: [0, 0], scratch: AnimScratch::default(), bones: Vec::new(), rules: Rules::default(), items: Vec::new(), grenades: Vec::new(), next_item: 0 }
     }
 
     pub fn player_count(&self) -> usize {
@@ -393,7 +469,20 @@ impl Game {
                 Some(d) if d.buy.is_some() && !d.buyable_by(p.team) => Err(format!("The \"{}\"\nis not available for your team to buy.", d.id)),
                 Some(d) if d.buy.is_some() => {
                     let i = i as usize;
-                    if actor.loadout.owns(i) {
+                    if let Some(ai) = d.ammo_index.filter(|_| d.grenade.is_some()) {
+                        // CS BuyItem: the carry check comes before the money.
+                        let l = &mut actor.loadout;
+                        if l.ammo[ai] >= a.ammo[ai].max {
+                            Err("You cannot carry anymore!".into())
+                        } else {
+                            pay(d.buy.as_ref().map_or(0, |b| b.price)).map(|_| {
+                                if !l.owns(i) {
+                                    l.give(&a.defs, i);
+                                }
+                                l.ammo[ai] += 1;
+                            })
+                        }
+                    } else if actor.loadout.owns(i) {
                         Err("You already own that weapon.".into())
                     } else {
                         // A bought gun comes with a full magazine; the one it replaces is dropped
@@ -608,6 +697,7 @@ impl Game {
     fn run_commands(&mut self, id: u8) {
         let mut weapon_events = Vec::new();
         let mut shots = Vec::new();
+        let mut throws = Vec::new();
         let mut fell = false;
         // Other living players, solid to this one (positions as of the start of its moves).
         let others: Vec<(Vec3, bool)> = self.players.iter().filter(|(&o, p)| o != id && p.actor.alive).map(|(_, p)| (p.actor.state.origin, p.actor.state.ducked)).collect();
@@ -630,8 +720,10 @@ impl Game {
                 weapon_events.clear();
                 let r = run_cmd(&world, &self.a.defs, &mut p.actor, &cmd, seq, &mut weapon_events);
                 for e in &weapon_events {
-                    if let WeaponEvent::Fire { weapon, origin, dir, alt, pellet, .. } = *e {
-                        shots.push((weapon, origin, dir, alt, pellet > 0, view_tick));
+                    match *e {
+                        WeaponEvent::Fire { weapon, origin, dir, alt, pellet, .. } => shots.push((weapon, origin, dir, alt, pellet > 0, view_tick)),
+                        WeaponEvent::Throw { weapon, origin, velocity } => throws.push((weapon, p.actor.state.eye(), origin, velocity)),
+                        _ => {}
                     }
                 }
                 if r.fell_to_death {
@@ -648,9 +740,101 @@ impl Game {
             self.events.push(GameEvent::Shot { player: id, weapon: weapon as u8, alt, pellet, origin, dir });
             self.shoot(id, team, weapon, alt, origin, dir, view_tick);
         }
+        for (weapon, eye, origin, velocity) in throws {
+            if let Some(p) = self.players.get_mut(&id) {
+                p.anim.fire();
+            }
+            self.events.push(GameEvent::Throw { player: id, weapon: weapon as u8 });
+            // Started out of a wall it would stick there: keep it on our side.
+            let origin = self.a.world.trace(eye, origin, Hull::Point).end;
+            self.next_item = self.next_item.wrapping_add(1);
+            let yaw = velocity.y.atan2(velocity.x).to_degrees();
+            let detonate = self.tick + (GRENADE_FUSE * TICK_RATE as f32) as u32;
+            self.grenades.push(Grenade { id: self.next_item, def: weapon, thrower: id, team, origin, velocity, yaw, detonate, on_ground: false, bounces: 0 });
+        }
         if fell {
             let variant = self.random();
             self.kill(id, id, WORLD, 0, false, variant);
+        }
+    }
+
+    /// Thrown grenades fly, bounce and go off (CS `CGrenade` think functions).
+    fn run_grenades(&mut self) {
+        let a = Rc::clone(&self.a);
+        let others: Vec<(u8, Vec3, bool)> = self.players.iter().filter(|(_, p)| p.actor.alive).map(|(&id, p)| (id, p.actor.state.origin, p.actor.state.ducked)).collect();
+        let mut gone = Vec::new();
+        for (k, g) in self.grenades.iter_mut().enumerate() {
+            let gr = a.defs[g.def].grenade.as_ref().expect("grenade def");
+            // Players are solid to it, its thrower excepted (CS `pev->owner`).
+            let world = WithPlayers::new(&*a.world, others.iter().filter(|o| o.0 != g.thrower).map(|o| (o.1, o.2)));
+            if bounce(&world, g, gr.gravity, gr.friction) {
+                self.events.push(GameEvent::Bounce { weapon: g.def as u8, origin: g.origin });
+            }
+            if self.tick >= g.detonate && (gr.kind != GrenadeKind::Smoke || g.on_ground) {
+                gone.push(k);
+            }
+        }
+        for k in gone.into_iter().rev() {
+            let g = self.grenades.remove(k);
+            self.detonate(g);
+        }
+    }
+
+    fn detonate(&mut self, g: Grenade) {
+        let a = Rc::clone(&self.a);
+        let (def, c) = (&a.defs[g.def], &a.defs[g.def].combat);
+        let kind = def.grenade.as_ref().expect("grenade def").kind;
+        // CS Explode: settle on what is below, lifted off it by (dmg - 24) * 0.6 (pev->dmg is 35
+        // for the flash and smoke).
+        let mut origin = g.origin;
+        if kind != GrenadeKind::Smoke {
+            let spot = origin + Vec3::Z * 8.0;
+            let tr = a.world.trace(spot, spot - Vec3::Z * 40.0, Hull::Point);
+            if tr.fraction < 1.0 {
+                let dmg = if kind == GrenadeKind::He { c.damage } else { 35.0 };
+                origin = tr.end + tr.normal * (dmg - 24.0) * 0.6;
+            }
+        }
+        self.events.push(GameEvent::Explode { weapon: g.def as u8, origin });
+        match kind {
+            GrenadeKind::Smoke => {}
+            // CS RadiusDamage: linear falloff from the player's origin, through walls; teammates
+            // are spared (no friendly fire), the thrower is not.
+            GrenadeKind::He => {
+                let ids: Vec<u8> = self.players.keys().copied().collect();
+                for id in ids {
+                    let variant = self.random();
+                    let Some(p) = self.players.get_mut(&id).filter(|p| p.actor.alive && (id == g.thrower || p.team != g.team)) else { continue };
+                    let d = c.damage - p.actor.state.origin.distance(origin) * (c.damage / c.range);
+                    if d < 1.0 {
+                        continue;
+                    }
+                    let ducked = p.actor.state.ducked;
+                    let d = blast_armor(&mut p.actor, d);
+                    let killed = p.actor.damage(d);
+                    self.events.push(GameEvent::Hit { attacker: g.thrower, victim: id, group: group::GENERIC as i8, damage: d });
+                    if killed {
+                        self.kill(id, g.thrower, g.def as u8, group::GENERIC, ducked, variant);
+                    }
+                }
+            }
+            // CS RadiusFlash: everyone with a clear line to their eye, harder when facing it.
+            GrenadeKind::Flash => {
+                let src = origin + Vec3::Z;
+                for (&id, p) in self.players.iter().filter(|(_, p)| p.actor.alive) {
+                    let eye = p.actor.state.eye();
+                    if a.world.trace(src, eye, Hull::Point).fraction < 1.0 {
+                        continue;
+                    }
+                    let adj = c.damage - src.distance(eye) * (c.damage / c.range);
+                    if adj <= 0.0 {
+                        continue;
+                    }
+                    let (fwd, _, _) = angle_vectors(p.last_cmd.pitch, p.last_cmd.yaw);
+                    let (hold, fade, alpha) = if (src - eye).normalize_or_zero().dot(fwd) < 0.0 { (adj / 3.5, adj * 1.75, 200) } else { (adj / 1.5, adj * 3.0, 255) };
+                    self.events.push(GameEvent::Flash { player: id, hold, fade, alpha });
+                }
+            }
         }
     }
 
@@ -686,6 +870,7 @@ impl Game {
                 Action::StartRound { new_match } => {
                     self.spawn_cursor = [0, 0];
                     self.items.clear(); // CS CleanUpMap
+                    self.grenades.clear();
                     // Who keeps their loadout is decided first; then everyone leaves the map so
                     // nobody's old position blocks a spawn point.
                     let mut placing = Vec::new();
@@ -736,6 +921,7 @@ impl Game {
             }
         }
         self.run_items();
+        self.run_grenades();
         // Bodies of players who died in the air fall to the ground (CS corpses are tossed).
         let world = &*self.a.world;
         for p in self.players.values_mut().filter(|p| p.died_tick.is_some() && !p.actor.state.on_ground) {
@@ -790,7 +976,8 @@ impl Game {
                 .collect();
             let events = std::mem::take(&mut self.events);
             let round = RoundInfo { phase: self.rules.phase, time_left: self.rules.time_left(self.tick), score: self.rules.score, money: 0, can_buy: false };
-            let items: Vec<ItemSnap> = self.items.iter().map(|it| ItemSnap { id: it.id, weapon: it.def as u8, origin: it.origin, yaw: it.yaw }).collect();
+            let thrown = self.grenades.iter().map(|g| ItemSnap { id: g.id, weapon: g.def as u8, origin: g.origin, yaw: g.yaw });
+            let items: Vec<ItemSnap> = self.items.iter().map(|it| ItemSnap { id: it.id, weapon: it.def as u8, origin: it.origin, yaw: it.yaw }).chain(thrown).take(MAX_ITEMS).collect();
             for (&id, p) in &self.players {
                 let players = all.iter().filter(|s| s.id != id).cloned().collect();
                 let round = RoundInfo { money: p.money.min(u16::MAX as u32) as u16, can_buy: self.can_buy(p), ..round };
@@ -1087,6 +1274,96 @@ pub(crate) mod tests {
         // Damage before the hitgroup multiplier: front and back hit different body parts.
         let dmg = ev.iter().find_map(|e| if let GameEvent::Hit { damage, group, .. } = e { Some(*damage / sim::combat::group_multiplier(*group as i32)) } else { None }).expect("stab hits");
         Some((dmg, !g.players[&ct].actor.alive))
+    }
+
+    fn grenade(g: &Game, id: &str, thrower: u8, origin: Vec3, velocity: Vec3) -> Grenade {
+        let def = g.a.defs.iter().position(|d| d.id == id).unwrap();
+        Grenade { id: 1, def, thrower, team: g.players[&thrower].team, origin, velocity, yaw: 0.0, detonate: 0, on_ground: false, bounces: 0 }
+    }
+
+    #[test]
+    fn grenades_buy_up_to_the_carry_limit() {
+        let Some(a) = assets() else { return };
+        let mut g = Game::new(Rc::new(a));
+        let (t, _ct) = (enter(&mut g, "t"), enter(&mut g, "ct"));
+        while g.rules.phase != phase::FREEZE {
+            g.tick();
+        }
+        let def = |id: &str| g.a.defs.iter().position(|d| d.id == id).unwrap() as u8;
+        let (he, flash) = (def("hegrenade"), def("flashbang"));
+        g.players.get_mut(&t).unwrap().money = 700;
+        for _ in 0..2 {
+            assert_eq!(g.message(t, ClientMsg::Buy { item: flash }), None);
+        }
+        g.players.get_mut(&t).unwrap().money = 0;
+        let carry = Some(ServerMsg::Notice { text: "You cannot carry anymore!".into() });
+        assert_eq!(g.message(t, ClientMsg::Buy { item: flash }), carry, "CS checks the carry limit before the money");
+        assert!(matches!(g.message(t, ClientMsg::Buy { item: he }), Some(ServerMsg::Notice { text }) if text == "You have insufficient funds!"));
+        let l = &g.players[&t].actor.loadout;
+        assert!(l.owns(flash as usize) && l.reserve(&g.a.defs, flash as usize) == 2 && !l.owns(he as usize));
+    }
+
+    #[test]
+    fn a_grenade_bounces_inside_a_room_and_comes_to_rest() {
+        let room = BoxWorld::default().with([-300.0, -300.0, -64.0], [300.0, 300.0, 0.0]).with([300.0, -300.0, 0.0], [364.0, 300.0, 300.0]).with([-364.0, -300.0, 0.0], [-300.0, 300.0, 300.0]).with([-300.0, 300.0, 0.0], [300.0, 364.0, 300.0]).with([-300.0, -364.0, 0.0], [300.0, -300.0, 300.0]);
+        let mut gr = Grenade { id: 1, def: 0, thrower: 0, team: 0, origin: Vec3::new(0.0, 0.0, 64.0), velocity: Vec3::new(700.0, 150.0, 120.0), yaw: 0.0, detonate: 0, on_ground: false, bounces: 0 };
+        let mut sounds = 0;
+        for _ in 0..10 * TICK_RATE {
+            sounds += bounce(&room, &mut gr, 0.5, 0.8) as u32;
+            assert!(gr.origin.abs().cmple(Vec3::new(300.0, 300.0, 300.0)).all() && gr.origin.z >= 0.0, "{:?}", gr.origin);
+        }
+        assert!(gr.on_ground && gr.velocity == Vec3::ZERO, "rests: {:?}", gr.velocity);
+        assert!((2..=5).contains(&sounds), "{sounds} bounce sounds");
+    }
+
+    #[test]
+    fn he_falls_off_with_distance_and_armor_takes_a_quarter() {
+        let Some(a) = assets() else { return };
+        let mut g = Game::new(Rc::new(a));
+        let (t, ct) = (enter(&mut g, "t"), enter(&mut g, "ct"));
+        let t2 = enter(&mut g, "t2");
+        go_live(&mut g);
+        g.players.get_mut(&ct).unwrap().actor.armor = 100.0;
+        let at = |g: &Game, id| g.players[&id].actor.state.origin;
+        // 175 units short of the CT, on the floor: CS lifts it 45.6 units before the blast.
+        let he = grenade(&g, "hegrenade", t, at(&g, ct) - Vec3::new(175.0, 0.0, 37.0), Vec3::ZERO);
+        let blast = he.origin + Vec3::Z * 45.6;
+        g.detonate(he);
+        let d = 100.0 - at(&g, ct).distance(blast) * (100.0 / 350.0);
+        let p = &g.players[&ct].actor;
+        assert!((p.health - (100.0 - d * 0.5)).abs() < 0.01 && (p.armor - (100.0 - d * 0.25)).abs() < 0.01, "{} {}", p.health, p.armor);
+        assert!(g.players[&t].actor.health < 100.0, "the thrower is hurt by its own grenade");
+        assert_eq!(g.players[&t2].actor.health, 100.0, "teammates are not");
+        assert!(g.events.iter().any(|e| matches!(e, GameEvent::Explode { origin, .. } if origin.distance(blast) < 0.1)), "settled 45.6 up (less the trace epsilon)");
+        // Point blank without armor kills, credited to the thrower with the grenade.
+        g.players.get_mut(&ct).unwrap().actor.armor = 0.0;
+        let he = grenade(&g, "hegrenade", t, at(&g, ct) - Vec3::Z * 37.0, Vec3::ZERO);
+        let def = he.def as u8;
+        g.detonate(he);
+        assert!(g.events.contains(&GameEvent::Kill { killer: t, victim: ct, weapon: def, headshot: false }));
+    }
+
+    #[test]
+    fn flash_blinds_in_view_less_from_behind_and_not_through_walls() {
+        let Some(mut a) = assets() else { return };
+        // A wall just in front of the second CT spawn (500, 100).
+        a.world = Box::new(BoxWorld::default().with([-4096.0, -4096.0, -64.0], [4096.0, 4096.0, 0.0]).with([440.0, 80.0, 0.0], [450.0, 120.0, 200.0]));
+        let mut g = Game::new(Rc::new(a));
+        let (t, ct, _t2, ct2) = (enter(&mut g, "t"), enter(&mut g, "ct"), enter(&mut g, "t2"), enter(&mut g, "ct2"));
+        go_live(&mut g);
+        for (id, o) in [(t, Vec3::new(0.0, 0.0, 37.0)), (ct, Vec3::new(500.0, 0.0, 37.0)), (ct2, Vec3::new(500.0, 100.0, 37.0))] {
+            g.players.get_mut(&id).unwrap().actor.state.origin = o;
+            g.players.get_mut(&id).unwrap().last_cmd.yaw = 0.0; // everyone faces east
+        }
+        g.events.clear();
+        g.detonate(grenade(&g, "flashbang", t, Vec3::new(250.0, 50.0, 0.0), Vec3::ZERO));
+        let flash = |id| g.events.iter().find_map(|e| match *e { GameEvent::Flash { player, hold, fade, alpha } if player == id => Some((hold, fade, alpha)), _ => None });
+        let (hold, fade, alpha) = flash(t).expect("the thrower faces it");
+        assert_eq!(alpha, 255);
+        assert!((fade - hold * 4.5).abs() < 1e-4 && hold > 2.0, "{hold} {fade}");
+        let (hold2, _, alpha2) = flash(ct).expect("behind the CT, still blinded");
+        assert!(alpha2 == 200 && hold2 < hold / 2.0);
+        assert_eq!(flash(ct2), None, "the wall blocks it");
     }
 
     #[test]

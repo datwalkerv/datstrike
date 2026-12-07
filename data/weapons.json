@@ -59,6 +59,24 @@
       "max": 120,
       "price": 20,
       "pack": 30
+    },
+    {
+      "id": "HEGrenade",
+      "max": 1,
+      "price": 300,
+      "pack": 1
+    },
+    {
+      "id": "Flashbang",
+      "max": 2,
+      "price": 200,
+      "pack": 1
+    },
+    {
+      "id": "SmokeGrenade",
+      "max": 1,
+      "price": 300,
+      "pack": 1
     }
   ],
   "weapons": [
@@ -3178,6 +3196,178 @@
         },
         "armor_ratio": 0.75,
         "penetration": 2
+      }
+    },
+    {
+      "id": "hegrenade",
+      "name": "HE Grenade",
+      "slot": 4,
+      "view_model": "v_hegrenade.mdl",
+      "player_model": "p_hegrenade.mdl",
+      "world_model": "w_hegrenade.mdl",
+      "anim_ext": "grenade",
+      "ammo": "HEGrenade",
+      "buy": {
+        "price": 300,
+        "menu": "equipment"
+      },
+      "sequences": {
+        "idle": "idle",
+        "draw": "deploy",
+        "reload": null,
+        "pullpin": "pullpin",
+        "shoot": [
+          "throw"
+        ]
+      },
+      "sounds": {
+        "fire": []
+      },
+      "combat": {
+        "damage": 100,
+        "range": 350,
+        "range_modifier": 1,
+        "cycle_time": 0.5,
+        "automatic": false,
+        "clip": null,
+        "deploy_time": 0.75,
+        "max_speed": 250,
+        "accuracy": {
+          "kind": "none"
+        },
+        "recoil": {
+          "kind": "none"
+        }
+      },
+      "grenade": {
+        "kind": "he",
+        "gravity": 0.55,
+        "friction": 0.7,
+        "bounce": [
+          "weapons/he_bounce-1.wav"
+        ],
+        "explode": [
+          "weapons/explode3.wav",
+          "weapons/explode4.wav",
+          "weapons/explode5.wav"
+        ],
+        "debris": [
+          "weapons/debris1.wav",
+          "weapons/debris2.wav",
+          "weapons/debris3.wav"
+        ]
+      }
+    },
+    {
+      "id": "flashbang",
+      "name": "Flashbang",
+      "slot": 4,
+      "view_model": "v_flashbang.mdl",
+      "player_model": "p_flashbang.mdl",
+      "world_model": "w_flashbang.mdl",
+      "anim_ext": "grenade",
+      "ammo": "Flashbang",
+      "buy": {
+        "price": 200,
+        "menu": "equipment"
+      },
+      "sequences": {
+        "idle": "idle",
+        "draw": "deploy",
+        "reload": null,
+        "pullpin": "pullpin",
+        "shoot": [
+          "throw"
+        ]
+      },
+      "sounds": {
+        "fire": []
+      },
+      "combat": {
+        "damage": 4,
+        "range": 1500,
+        "range_modifier": 1,
+        "cycle_time": 0.5,
+        "automatic": false,
+        "clip": null,
+        "deploy_time": 0.75,
+        "max_speed": 250,
+        "accuracy": {
+          "kind": "none"
+        },
+        "recoil": {
+          "kind": "none"
+        }
+      },
+      "grenade": {
+        "kind": "flash",
+        "gravity": 0.5,
+        "friction": 0.8,
+        "retire": true,
+        "bounce": [
+          "weapons/grenade_hit1.wav",
+          "weapons/grenade_hit2.wav",
+          "weapons/grenade_hit3.wav"
+        ],
+        "explode": [
+          "weapons/flashbang-1.wav",
+          "weapons/flashbang-2.wav"
+        ]
+      }
+    },
+    {
+      "id": "smokegrenade",
+      "name": "Smoke Grenade",
+      "slot": 4,
+      "view_model": "v_smokegrenade.mdl",
+      "player_model": "p_smokegrenade.mdl",
+      "world_model": "w_smokegrenade.mdl",
+      "anim_ext": "grenade",
+      "ammo": "SmokeGrenade",
+      "buy": {
+        "price": 300,
+        "menu": "equipment"
+      },
+      "sequences": {
+        "idle": "idle",
+        "draw": "deploy",
+        "reload": null,
+        "pullpin": "pullpin",
+        "shoot": [
+          "throw"
+        ]
+      },
+      "sounds": {
+        "fire": []
+      },
+      "combat": {
+        "damage": 35,
+        "range": 1,
+        "range_modifier": 1,
+        "cycle_time": 0.5,
+        "automatic": false,
+        "clip": null,
+        "deploy_time": 0.75,
+        "max_speed": 250,
+        "accuracy": {
+          "kind": "none"
+        },
+        "recoil": {
+          "kind": "none"
+        }
+      },
+      "grenade": {
+        "kind": "smoke",
+        "gravity": 0.5,
+        "friction": 0.8,
+        "bounce": [
+          "weapons/grenade_hit1.wav",
+          "weapons/grenade_hit2.wav",
+          "weapons/grenade_hit3.wav"
+        ],
+        "explode": [
+          "weapons/sg_explode.wav"
+        ]
       }
     }
   ]

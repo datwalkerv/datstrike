@@ -57,6 +57,9 @@ pub fn used_files(files: &[SourceFile], weapons: &[WeaponDef]) -> Result<Vec<Sou
         for s in [w.sounds.clone(), w.mode(true).sounds.clone()] {
             sounds.extend(s.fire.iter().chain(&s.hit).chain(&s.hit_wall).chain(&s.empty).map(|p| p.replace('\\', "/").to_lowercase()));
         }
+        if let Some(g) = &w.grenade {
+            sounds.extend(g.bounce.iter().chain(&g.explode).chain(&g.debris).map(|p| p.to_lowercase()));
+        }
     }
     model_names.sort();
     model_names.dedup();

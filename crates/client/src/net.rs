@@ -4,7 +4,7 @@
 
 use sim::player::{Actor, PlayerCmd};
 use sim::pmove::TICK_RATE;
-use sim::protocol::{fnv64, ClientMsg, GameEvent, PlayerSnap, RoundInfo, ScoreEntry, ServerMsg, Snapshot, MAX_CMDS, SNAPSHOT_EVERY, VERSION};
+use sim::protocol::{fnv64, ClientMsg, GameEvent, ItemSnap, PlayerSnap, RoundInfo, ScoreEntry, ServerMsg, Snapshot, MAX_CMDS, SNAPSHOT_EVERY, VERSION};
 use std::collections::VecDeque;
 
 /// Other players are drawn this far in the past (ticks), so two snapshots usually bracket it.
@@ -27,7 +27,7 @@ pub enum Status {
 pub struct Net {
     pub status: Status,
     outgoing: Vec<Vec<u8>>,
-    snapshots: VecDeque<(u32, Vec<PlayerSnap>)>,
+    snapshots: VecDeque<(u32, Vec<PlayerSnap>, Vec<ItemSnap>)>,
     /// Estimated current server tick (fractional).
     server_tick: f64,
     clock_ready: bool,
@@ -48,8 +48,6 @@ pub struct Net {
     notices: Vec<String>,
     /// Round state from the newest snapshot (phase, clock, score, our money).
     pub round: RoundInfo,
-    /// Dropped weapons from the newest snapshot.
-    pub items: Vec<sim::protocol::ItemSnap>,
 }
 
 impl Net {
@@ -74,7 +72,6 @@ impl Net {
             you: None,
             team_refused: false,
             notices: Vec::new(),
-            items: Vec::new(),
             round: RoundInfo::default(),
         }
     }
@@ -127,12 +124,11 @@ impl Net {
             self.you = Some((s.ack_seq, a));
         }
         self.round = s.round;
-        self.items = s.items;
         self.events.extend(s.events.into_iter().map(|e| (s.tick, e)));
         if self.events.len() > KEEP_EVENTS {
             self.events.drain(..self.events.len() - KEEP_EVENTS);
         }
-        self.snapshots.push_back((s.tick, s.players));
+        self.snapshots.push_back((s.tick, s.players, s.items));
         while self.snapshots.len() > KEEP_SNAPSHOTS {
             self.snapshots.pop_front();
         }
@@ -223,15 +219,15 @@ impl Net {
         out.clear();
         let t = self.render_tick();
         let Some(newest) = self.snapshots.back() else { return };
-        let i = self.snapshots.partition_point(|(tick, _)| (*tick as f64) <= t);
+        let i = self.snapshots.partition_point(|(tick, ..)| (*tick as f64) <= t);
         if i == 0 || i >= self.snapshots.len() {
             // Before the buffer starts or past its end: hold the nearest snapshot (no extrapolation).
             let s = if i == 0 { &self.snapshots[0] } else { newest };
             out.extend(s.1.iter().cloned());
             return;
         }
-        let (ta, a) = &self.snapshots[i - 1];
-        let (tb, b) = &self.snapshots[i];
+        let (ta, a, _) = &self.snapshots[i - 1];
+        let (tb, b, _) = &self.snapshots[i];
         let f = ((t - *ta as f64) / (*tb - *ta) as f64).clamp(0.0, 1.0) as f32;
         for pb in b {
             let Some(pa) = a.iter().find(|p| p.id == pb.id) else {
@@ -249,6 +245,23 @@ impl Net {
                 pitch: pa.pitch + (pb.pitch - pa.pitch) * f,
                 ..near.clone()
             });
+        }
+    }
+
+    /// Dropped weapons and thrown grenades at `render_tick` (like the players, so a grenade
+    /// vanishes with its explosion event), each moved towards the next snapshot.
+    pub fn interpolate_items(&self, out: &mut Vec<ItemSnap>) {
+        out.clear();
+        let t = self.render_tick();
+        let i = self.snapshots.partition_point(|(tick, ..)| (*tick as f64) <= t);
+        let Some((ta, _, a)) = self.snapshots.get(i.wrapping_sub(1)).or(self.snapshots.front()) else { return };
+        out.extend(a.iter().cloned());
+        let Some((tb, _, b)) = self.snapshots.get(i).filter(|_| i > 0) else { return };
+        let f = ((t - *ta as f64) / (*tb - *ta) as f64).clamp(0.0, 1.0) as f32;
+        for it in out.iter_mut() {
+            if let Some(n) = b.iter().find(|n| n.id == it.id) {
+                it.origin = it.origin.lerp(n.origin, f);
+            }
         }
     }
 

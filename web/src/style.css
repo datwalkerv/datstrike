@@ -179,6 +179,9 @@ body:has(#overlay[data-screen="team"]) #dead { display: none; }
 #overlay .vgui-stats th, #overlay .vgui-stats td { text-align: left; vertical-align: top; font-weight: inherit; padding: 0.1rem 0; color: var(--amber); }
 #overlay .vgui-stats th { width: 48%; }
 
+/* Flashbang blindness (CS UTIL_ScreenFade): white over the view and HUD; opacity set per frame. */
+#flash { position: absolute; inset: 0; pointer-events: none; background: #fff; opacity: 0; }
+
 /* Sniper scope (CS sniper_scope / scope_arc): a black frame with a circular sight and thin cross. */
 #scope { position: absolute; inset: 0; pointer-events: none;
   background: radial-gradient(circle at center, transparent 0, transparent calc(min(50vw, 50vh) - 2px), #000 min(50vw, 50vh)); }

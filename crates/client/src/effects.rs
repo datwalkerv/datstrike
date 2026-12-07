@@ -1,4 +1,5 @@
-//! Shot effects as plain state: bullet-hole decals, wall puffs, muzzle flashes and tracers.
+//! Shot effects as plain state: bullet-hole decals, wall puffs, muzzle flashes, tracers, and
+//! grenade explosions and smoke clouds.
 //! `build` turns them into textured quads for the GPU pass (`web::effects_pass`); the images
 //! come from one atlas (`Atlas`), built from the common pak's `spr/` and `dcl/` entries.
 
@@ -27,6 +28,13 @@ const TRACER_LENGTH: f32 = 48.0;
 const TRACER_WIDTH: f32 = 0.8;
 pub const TRACER_OFFSET: f32 = 30.0;
 const TRACER_COLOR: [f32; 4] = [0.8, 0.8, 0.4, 0.5];
+const EXPLOSION_FPS: f32 = 30.0;
+// cs16-client EV_CreateSmoke: puffs at scale 5, opaque for 15 s, then fading 18/255 a second,
+// gone at 30 s.
+const SMOKE_SCALE: f32 = 5.0;
+const SMOKE_FADE_AT: f32 = 15.0;
+const SMOKE_FADE_RATE: f32 = 18.0 / 255.0;
+const SMOKE_LIFE: f32 = 30.0;
 /// Decals sit this far off the wall so they don't z-fight with it.
 const DECAL_OFFSET: f32 = 0.2;
 
@@ -47,6 +55,9 @@ pub struct Atlas {
     /// Frames of each muzzle flash sprite.
     pub flashes: Vec<Range<usize>>,
     pub puff: Range<usize>,
+    /// HE explosion sprites (`fexplo`, `eexplo`) and the smoke puff (`gas_puff_01`).
+    pub explosions: Vec<Range<usize>>,
+    pub smoke: Range<usize>,
     /// A small white image for tracers.
     pub white: usize,
 }
@@ -54,8 +65,9 @@ pub struct Atlas {
 const ATLAS_WIDTH: u32 = 1024;
 
 impl Atlas {
-    /// `flashes`: muzzle flash sprites; `puff`: the wall puff sprite; `decals`: `{shot` miptex lumps.
-    pub fn build(flashes: &[&[u8]], puff: &[u8], decals: &[&[u8]]) -> Result<Atlas, String> {
+    /// `flashes`: muzzle flash sprites; `puff`: the wall puff sprite; `explosions`/`smoke`: the
+    /// grenade sprites; `decals`: `{shot` miptex lumps.
+    pub fn build(flashes: &[&[u8]], puff: &[u8], explosions: &[&[u8]], smoke: &[u8], decals: &[&[u8]]) -> Result<Atlas, String> {
         let mut pics: Vec<(u32, u32, Vec<u8>)> = Vec::new();
         let decal_start = pics.len();
         for d in decals {
@@ -78,6 +90,8 @@ impl Atlas {
         };
         let flashes = flashes.iter().map(|f| sprite(f, &mut pics)).collect::<Result<Vec<_>, _>>()?;
         let puff = sprite(puff, &mut pics)?;
+        let explosions = explosions.iter().map(|f| sprite(f, &mut pics)).collect::<Result<Vec<_>, _>>()?;
+        let smoke = sprite(smoke, &mut pics)?;
         let white = pics.len();
         pics.push((4, 4, vec![255; 64]));
 
@@ -104,7 +118,7 @@ impl Atlas {
             let (aw, ah) = (ATLAS_WIDTH as f32, height as f32);
             images.push(Image { uv: [x as f32 / aw, y as f32 / ah, (x + w) as f32 / aw, (y + h) as f32 / ah], size: [*w as f32, *h as f32] });
         }
-        Ok(Atlas { width: ATLAS_WIDTH, height, rgba, images, decals, flashes, puff, white })
+        Ok(Atlas { width: ATLAS_WIDTH, height, rgba, images, decals, flashes, puff, explosions, smoke, white })
     }
 }
 
@@ -131,6 +145,21 @@ struct Flash {
     age: f32,
 }
 
+/// An animated sprite played once (CS `TE_EXPLOSION`).
+struct Explosion {
+    pos: Vec3,
+    sprite: usize,
+    scale: f32,
+    age: f32,
+}
+
+struct Smoke {
+    pos: Vec3,
+    vel: Vec3,
+    grey: f32,
+    age: f32,
+}
+
 struct Tracer {
     from: Vec3,
     dir: Vec3,
@@ -145,6 +174,8 @@ pub struct Effects {
     puffs: Vec<Puff>,
     flashes: Vec<Flash>,
     tracers: Vec<Tracer>,
+    explosions: Vec<Explosion>,
+    smoke: Vec<Smoke>,
     rng: u32,
 }
 
@@ -169,10 +200,33 @@ impl Effects {
         (self.rng >> 8) as f32 / (1u32 << 24) as f32
     }
 
-    /// A new round: clear the bullet holes.
+    /// A new round: clear the bullet holes and smoke (CS `CleanUpMap`).
     pub fn clear_decals(&mut self) {
         self.decals.clear();
         self.next_decal = 0;
+        self.smoke.clear();
+    }
+
+    /// An HE grenade went off at `pos` (ReGameDLL `Explode3`): the fireball 20 units up, and
+    /// the second explosion sprite up to 64 units off to the side.
+    pub fn explosion(&mut self, atlas: &Atlas, pos: Vec3) {
+        if atlas.explosions.len() < 2 {
+            return;
+        }
+        self.explosions.push(Explosion { pos: pos + Vec3::Z * 20.0, sprite: 0, scale: 2.5, age: 0.0 });
+        let off = Vec3::new(self.random() * 128.0 - 64.0, self.random() * 128.0 - 64.0, 30.0 + self.random() * 5.0);
+        self.explosions.push(Explosion { pos: pos + off, sprite: 1, scale: 3.0, age: 0.0 });
+    }
+
+    /// A smoke grenade went off at `pos` (cs16-client `EV_CreateSmoke`): 20 light grey puffs,
+    /// the first on it and the rest up to 100 units around, 30 units up, drifting slowly.
+    pub fn smoke(&mut self, pos: Vec3) {
+        for i in 0..20 {
+            let (dx, dy) = if i == 0 { (0.0, 0.0) } else { (self.random() * 200.0 - 100.0, self.random() * 200.0 - 100.0) };
+            let vel = Vec3::new(self.random() * 10.0 - 5.0, self.random() * 10.0 - 5.0, 0.0);
+            let grey = (210.0 + self.random() * 20.0) / 255.0;
+            self.smoke.push(Smoke { pos: pos + Vec3::new(dx, dy, 30.0), vel, grey, age: 0.0 });
+        }
     }
 
     /// A bullet struck the world at `point` (surface normal `normal`): hole and puff.
@@ -227,6 +281,15 @@ impl Effects {
             f.age += dt;
         }
         self.flashes.retain(|f| f.age < FLASH_LIFE);
+        for e in &mut self.explosions {
+            e.age += dt;
+        }
+        self.explosions.retain(|e| e.age * EXPLOSION_FPS < 30.0);
+        for s in &mut self.smoke {
+            s.age += dt;
+            s.pos += s.vel * dt;
+        }
+        self.smoke.retain(|s| s.age < SMOKE_LIFE);
         for t in &mut self.tracers {
             t.age += dt;
         }
@@ -257,6 +320,15 @@ impl Effects {
         for d in &self.decals {
             quad(out, d.center, d.u, d.v, d.image, [1.0; 4], 0.0);
         }
+        // Smoke, farthest first so the nearer puffs blend over it.
+        let mut smoke: Vec<&Smoke> = self.smoke.iter().collect();
+        smoke.sort_by(|a, b| b.pos.distance_squared(eye).total_cmp(&a.pos.distance_squared(eye)));
+        for s in smoke {
+            let Some(img) = atlas.images.get(atlas.smoke.start) else { break };
+            let half = img.size[0] * SMOKE_SCALE * 0.5;
+            let a = (1.0 - (s.age - SMOKE_FADE_AT).max(0.0) * SMOKE_FADE_RATE).max(0.0);
+            quad(out, s.pos, right * half, up * half, atlas.smoke.start, [s.grey, s.grey, s.grey, a], 0.0);
+        }
         let alpha = a0..n(out);
 
         for p in &self.puffs {
@@ -266,6 +338,12 @@ impl Effects {
             let half = 4.0 + 6.0 * t;
             let k = 0.22 * (1.0 - t);
             quad(out, p.pos, right * half, up * half, frame, [k, k, k, 1.0], 0.0);
+        }
+        for e in &self.explosions {
+            let Some(frames) = atlas.explosions.get(e.sprite) else { continue };
+            let frame = frames.start + ((e.age * EXPLOSION_FPS) as usize).min(frames.len().saturating_sub(1));
+            let Some(img) = atlas.images.get(frame) else { continue };
+            quad(out, e.pos, right * img.size[0] * e.scale * 0.5, up * img.size[1] * e.scale * 0.5, frame, [1.0; 4], 0.0);
         }
         for t in &self.tracers {
             let head = (t.age * TRACER_SPEED).min(t.length);
@@ -297,6 +375,47 @@ impl Effects {
     }
 }
 
+/// Flashbang blindness (CS `UTIL_ScreenFade` with `FFADE_IN`): white at `alpha` for `hold`
+/// seconds, then fading out linearly over `fade`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Blind {
+    hold: f32,
+    fade: f32,
+    left: f32,
+    alpha: f32,
+}
+
+impl Blind {
+    /// A new flash; while one still holds at full white, its hold adds on (CS `RadiusFlash`).
+    pub fn flash(&mut self, hold: f32, fade: f32, alpha: u8) {
+        let alpha = alpha as f32 / 255.0;
+        let (mut hold, mut fade) = (hold, fade);
+        if self.hold > 0.0 && self.alpha >= 1.0 {
+            hold += self.hold;
+            fade = fade.max(self.fade);
+        }
+        *self = Blind { hold, fade, left: fade, alpha: alpha.max(if self.opacity() > 0.0 { self.alpha } else { 0.0 }) };
+    }
+
+    pub fn advance(&mut self, dt: f32) {
+        if self.hold > 0.0 {
+            self.hold = (self.hold - dt).max(0.0);
+        } else {
+            self.left = (self.left - dt).max(0.0);
+        }
+    }
+
+    pub fn opacity(&self) -> f32 {
+        if self.hold > 0.0 {
+            self.alpha
+        } else if self.fade > 0.0 {
+            self.alpha * self.left / self.fade
+        } else {
+            0.0
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,11 +427,13 @@ mod tests {
             width: 8,
             height: 8,
             rgba: vec![0; 256],
-            images: vec![img(16.0), img(16.0), img(48.0), img(48.0), img(72.0), img(72.0), img(72.0), img(4.0)],
+            images: vec![img(16.0), img(16.0), img(48.0), img(48.0), img(72.0), img(72.0), img(72.0), img(4.0), img(80.0), img(80.0), img(64.0)],
             decals: 0..2,
             flashes: std::iter::once(2..4).collect(),
             puff: 4..7,
             white: 7,
+            explosions: vec![8..9, 9..10],
+            smoke: 10..11,
         }
     }
 
@@ -355,6 +476,42 @@ mod tests {
     }
 
     #[test]
+    fn explosions_play_once_and_smoke_lasts_30_seconds() {
+        let a = atlas();
+        let mut e = Effects::default();
+        e.explosion(&a, Vec3::ZERO);
+        e.smoke(Vec3::ZERO);
+        let mut out = Vec::new();
+        let b = e.build(&a, Vec3::new(0.0, -1000.0, 0.0), Vec3::X, Vec3::Z, None, &mut out);
+        assert_eq!((b.alpha.len(), b.additive.len()), (20 * 6, 2 * 6));
+        e.advance(1.0);
+        let b = e.build(&a, Vec3::new(0.0, -1000.0, 0.0), Vec3::X, Vec3::Z, None, &mut out);
+        assert_eq!((b.alpha.len(), b.additive.len()), (20 * 6, 0), "the explosion is over, the smoke is not");
+        e.advance(20.0);
+        e.build(&a, Vec3::new(0.0, -1000.0, 0.0), Vec3::X, Vec3::Z, None, &mut out);
+        assert!(out.iter().all(|v| (v.color[3] - (1.0 - 6.0 * 18.0 / 255.0)).abs() < 1e-4), "fading at 21 s");
+        e.advance(10.0);
+        assert_eq!(e.build(&a, Vec3::new(0.0, -1000.0, 0.0), Vec3::X, Vec3::Z, None, &mut out).alpha.len(), 0);
+    }
+
+    #[test]
+    fn blindness_holds_fades_and_stacks() {
+        let mut b = Blind::default();
+        assert_eq!(b.opacity(), 0.0);
+        b.flash(1.0, 2.0, 255);
+        b.advance(0.5);
+        assert_eq!(b.opacity(), 1.0);
+        b.flash(1.0, 1.0, 200);
+        b.advance(1.4);
+        assert_eq!(b.opacity(), 1.0, "the remaining 0.5 s of hold added on, alpha kept at the max");
+        b.advance(0.2);
+        b.advance(1.0);
+        assert!((b.opacity() - 0.5).abs() < 1e-5, "halfway through the longer 2 s fade: {}", b.opacity());
+        b.advance(5.0);
+        assert_eq!(b.opacity(), 0.0);
+    }
+
+    #[test]
     fn first_person_flash_follows_the_gun() {
         let a = atlas();
         let mut e = Effects::default();
@@ -385,13 +542,15 @@ mod tests {
     fn atlas_from_real_assets() {
         let base = format!("{}/../../assets", env!("CARGO_MANIFEST_DIR"));
         let read = |p: &str| std::fs::read(format!("{base}/{p}")).ok();
-        let (Some(f1), Some(puff), Some(wad)) = (read("sprites/muzzleflash1.spr"), read("sprites/wall_puff1.spr"), read("decals.wad")) else {
+        let (Some(f1), Some(puff), Some(fexplo), Some(eexplo), Some(smoke), Some(wad)) = (read("sprites/muzzleflash1.spr"), read("sprites/wall_puff1.spr"), read("sprites/fexplo.spr"), read("sprites/eexplo.spr"), read("sprites/gas_puff_01.spr"), read("decals.wad")) else {
             eprintln!("SKIP: effect assets not present");
             return;
         };
         let wad = formats::wad::Wad::parse(&wad).unwrap();
         let shot = wad.raw(wad.find("{shot1").unwrap());
-        let a = Atlas::build(&[&f1], &puff, &[shot]).unwrap();
+        let a = Atlas::build(&[&f1], &puff, &[&fexplo, &eexplo], &smoke, &[shot]).unwrap();
+        assert_eq!((a.explosions[0].len(), a.explosions[1].len(), a.smoke.len()), (30, 25, 2));
+        assert!(a.height <= 2048, "fits WebGL2's minimum texture size: {}", a.height);
         assert_eq!(a.decals.len(), 1);
         assert_eq!(a.flashes.len(), 1);
         assert!(a.puff.len() >= 2);

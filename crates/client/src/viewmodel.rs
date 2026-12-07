@@ -13,6 +13,8 @@ pub enum Action {
     Reload,
     /// A one-off sequence, e.g. attaching the silencer.
     Special,
+    /// Stays on its last frame until the next action (a grenade with the pin out).
+    Hold,
 }
 
 /// Sequence indices resolved once against the view model.
@@ -28,6 +30,7 @@ pub struct ViewSequences {
     /// Shotguns: before the first and after the last shell (`reload` is one shell).
     pub start_reload: Option<usize>,
     pub after_reload: Option<usize>,
+    pub pullpin: Option<usize>,
 }
 
 impl ViewSequences {
@@ -42,6 +45,7 @@ impl ViewSequences {
             shoot_empty: seqs.shoot_empty.as_deref().map(find).transpose()?,
             start_reload: seqs.start_reload.as_deref().map(find).transpose()?,
             after_reload: seqs.after_reload.as_deref().map(find).transpose()?,
+            pullpin: seqs.pullpin.as_deref().map(find).transpose()?,
         })
     }
 }
@@ -65,6 +69,7 @@ impl ViewAnim {
             Action::Draw => seqs.draw,
             Action::Idle => seqs.idle,
             Action::Reload | Action::Special => seqs.reload.unwrap_or(seqs.idle),
+            Action::Hold => seqs.pullpin.unwrap_or(seqs.idle),
             Action::Shoot => {
                 self.shot_counter += 1;
                 seqs.shoot[self.shot_counter % seqs.shoot.len()]
@@ -115,7 +120,7 @@ impl ViewAnim {
             }
         }
         self.fired_through = self.fired_through.max(frame.min(s.num_frames as i32 - 1));
-        if self.action != Action::Idle && self.time >= sequence_duration(mdl, self.seq) {
+        if !matches!(self.action, Action::Idle | Action::Hold) && self.time >= sequence_duration(mdl, self.seq) {
             self.play(seqs, Action::Idle);
         } else if s.looping() && frame >= s.num_frames as i32 {
             // Looping idle wrapped: allow its events to fire again.
@@ -163,15 +168,16 @@ mod tests {
     }
 
     #[test]
-    fn secondary_sequences_exist_in_the_view_models() {
+    fn every_sequence_exists_in_the_view_models() {
         let defs = WeaponDefs::from_json(include_str!("../../../data/weapons.json")).unwrap();
-        for def in defs.weapons.iter().filter(|d| d.secondary.is_some()) {
+        for def in &defs.weapons {
             let p = format!("{}/../../assets/models/weapons/{}/{}", env!("CARGO_MANIFEST_DIR"), def.id, def.view_model);
             let Ok(d) = std::fs::read(&p) else {
                 eprintln!("SKIP: {p}");
                 continue;
             };
             let mdl = Mdl::parse(&d).unwrap();
+            ViewSequences::resolve(&def.sequences, def, &mdl).unwrap();
             ViewSequences::resolve(def.mode(true).sequences, def, &mdl).unwrap();
             if let Some(sim::weapons::Secondary::Silencer { attach, detach, .. }) = &def.secondary {
                 assert!(find_sequence(&mdl, attach).is_some() && find_sequence(&mdl, detach).is_some());

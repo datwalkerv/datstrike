@@ -219,20 +219,22 @@ export class Hud {
       iy += icon[3] + 4;
     }
 
-    // Ammo (ammo.cpp): clip | reserve and the ammo icon; nothing for the knife.
+    // Ammo (ammo.cpp): clip | reserve and the ammo icon; grenades just the count; nothing for the knife.
     if (s.clip !== this.last.clip || s.reserve !== this.last.reserve || s.weapon !== this.last.weapon) this.ammoFade = 200;
     this.ammoFade = Math.max(0, this.ammoFade - dt * 20);
     const icon = AMMO_ICON[s.weapon];
-    if (s.clip >= 0 && icon) {
+    if (icon && (s.clip >= 0 || s.reserve > 0)) {
       a = Math.max(MIN_ALPHA, this.ammoFade);
       ctx.globalAlpha = a / 255;
       let x = W - 8 * DIGIT_W - icon[2];
-      x = this.number(this.sheets.yellow, x, y, s.clip);
-      const bar = DIGIT_W / 10;
-      x += DIGIT_W / 2;
-      ctx.fillStyle = `rgb(${YELLOWISH.join(" ")})`;
-      ctx.fillRect(x, y, bar, FONT_H);
-      x += bar + DIGIT_W / 2;
+      if (s.clip >= 0) {
+        x = this.number(this.sheets.yellow, x, y, s.clip);
+        const bar = DIGIT_W / 10;
+        x += DIGIT_W / 2;
+        ctx.fillStyle = `rgb(${YELLOWISH.join(" ")})`;
+        ctx.fillRect(x, y, bar, FONT_H);
+        x += bar + DIGIT_W / 2;
+      } else x = W - 4 * DIGIT_W - icon[2];
       x = this.number(this.sheets.yellow, x, y, s.reserve);
       this.sprite(this.sheets.yellow, icon, x, y - icon[3] / 8);
     }
