@@ -56,6 +56,42 @@ pub struct WeaponDef {
     /// The C4 (slot 5): planted at a bomb site, its `combat.damage`/`range` are the blast's.
     #[serde(default)]
     pub bomb: Option<Bomb>,
+    /// Held with the tactical shield (pistols but the Elites, the knife, grenades): its
+    /// `models/shield/` view and player models.
+    #[serde(default)]
+    pub shield: Option<ShieldModels>,
+}
+
+/// A weapon's tactical shield variant (ReGameDLL `Deploy` with `HasShield()`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShieldModels {
+    pub view_model: String,
+    pub player_model: String,
+    pub sequences: Sequences,
+    /// Raising and lowering the shield, and the idle while it is raised.
+    pub up: String,
+    pub down: String,
+    pub idle_up: String,
+}
+
+/// The dropped tactical shield (CS `CWShield`).
+pub const SHIELD_WORLD_MODEL: &str = "w_shield.mdl";
+/// CS `SHIELDGUN_PRICE`.
+pub const SHIELD_PRICE: u32 = 2200;
+/// CS `ShieldSecondaryFire`: the speed with the shield raised.
+pub const SHIELD_UP_MAX_SPEED: f32 = 180.0;
+
+/// The player model's aim/shoot sequence suffix: CS `m_szAnimExtention` with a shield
+/// ("shielded" raised, else "shieldgun"/"shieldknife"/"shieldgren"); the C4 is held as usual.
+pub fn anim_ext(def: &WeaponDef, shield: bool, up: bool) -> &str {
+    match (shield && def.shield.is_some(), up, def.anim_ext.as_str()) {
+        (false, ..) => &def.anim_ext,
+        (true, true, _) => "shielded",
+        (true, false, "knife") => "shieldknife",
+        (true, false, "grenade") => "shieldgren",
+        _ => "shieldgun",
+    }
 }
 
 /// The C4's planted model and sounds (ReGameDLL `wpn_c4.cpp`, `CGrenade::C4Think`).
@@ -461,6 +497,9 @@ impl WeaponDefs {
             };
             if w.bomb.is_some() && (w.slot != slot::C4 || w.ammo_index.is_none() || w.combat.clip.is_some() || w.secondary.is_some() || w.buy.is_some()) {
                 return err("the bomb needs slot 5, an ammo type, no clip, no secondary and no price");
+            }
+            if w.shield.is_some() && !matches!(w.slot, slot::PISTOL | slot::KNIFE | slot::GRENADE) {
+                return err("only pistols, the knife and grenades are held with the shield");
             }
             if w.grenade.is_some() {
                 if w.slot != slot::GRENADE || w.ammo_index.is_none() || w.combat.clip.is_some() || w.sequences.pullpin.is_none() || w.secondary.is_some() {

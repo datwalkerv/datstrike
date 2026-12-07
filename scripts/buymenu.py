@@ -74,6 +74,7 @@ ITEMS = [
     ("smokegrenade", "Cstrike_Smoke_Grenade", "SmokeGrenade", "smokegrenade", True),
     ("defuser", "Cstrike_Defuser", "Defuser", "defuser", True),
     ("nvg", "Cstrike_NightVision_Button_CT", "Nightvision", "nightvision", True),
+    ("shield", "Cstrike_Shield", "Shield", "shield", True),
 ]
 
 # Top-level menu, in 1.6 order; `items` are listed in 1.6 order, and each team sees the ones it may buy.
@@ -85,7 +86,7 @@ MENUS = [
     ("mg", "Cstrike_MachineGuns", "Cstrike_MachinegunsLabel", ["m249"]),
     ("primammo", "Cstrike_Prim_Ammo", "Cstrike_PrimaryammoLabel", []),
     ("secammo", "Cstrike_Sec_Ammo", "Cstrike_SecammoLabel", []),
-    ("equipment", "Cstrike_Equipment", "Cstrike_EquipmentLabel", ["vest", "vesthelm", "flashbang", "hegrenade", "smokegrenade", "defuser", "nvg"]),
+    ("equipment", "Cstrike_Equipment", "Cstrike_EquipmentLabel", ["vest", "vesthelm", "flashbang", "hegrenade", "smokegrenade", "defuser", "nvg", "shield"]),
 ]
 
 out = {

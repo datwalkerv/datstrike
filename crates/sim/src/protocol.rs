@@ -62,11 +62,14 @@ pub enum ClientMsg {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ItemSnap {
     pub id: u16,
-    /// Weapon definition index (drawn with its `world_model`).
+    /// Weapon definition index (drawn with its `world_model`), or `SHIELD_ITEM`.
     pub weapon: u8,
     pub origin: Vec3,
     pub yaw: f32,
 }
+
+/// `ItemSnap::weapon` of a dropped tactical shield (`weapons::SHIELD_WORLD_MODEL`).
+pub const SHIELD_ITEM: u8 = 255;
 
 /// At most this many dropped weapons exist at once (the oldest goes first).
 pub const MAX_ITEMS: usize = 64;
@@ -83,6 +86,8 @@ pub mod buy {
     pub const VESTHELM: u8 = 205;
     pub const DEFUSER: u8 = 206;
     pub const NVG: u8 = 207;
+    /// The tactical shield (CT, `weapons::SHIELD_PRICE`).
+    pub const SHIELD: u8 = 208;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -101,6 +106,9 @@ pub struct PlayerSnap {
     pub weapon: u8,
     /// Index into `playeranim::DEATH_SEQUENCES` (meaningful when dead).
     pub death_seq: u8,
+    /// Carries the tactical shield (`Loadout::shield`), and has it raised.
+    pub shield: bool,
+    pub shield_up: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -366,7 +374,7 @@ fn write_actor(w: &mut W, a: &Actor) {
     let s = &a.state;
     w.vec3(s.origin);
     w.vec3(s.velocity);
-    w.u8(s.on_ground as u8 | (s.ducked as u8) << 1 | (a.frozen as u8) << 2 | (a.helmet as u8) << 3 | (a.defuser as u8) << 4 | (a.nvg as u8) << 5);
+    w.u8(s.on_ground as u8 | (s.ducked as u8) << 1 | (a.frozen as u8) << 2 | (a.helmet as u8) << 3 | (a.defuser as u8) << 4 | (a.nvg as u8) << 5 | (a.loadout.shield as u8) << 6 | (a.loadout.shield_up as u8) << 7);
     w.u8(s.old_buttons);
     w.f32(a.health);
     w.f32(a.armor);
@@ -457,7 +465,7 @@ fn read_actor(r: &mut R) -> Res<Actor> {
         }
     }
     let ammo = (0..r.u8()?).map(|_| r.u16().map(u32::from)).collect::<Res<Vec<u32>>>()?;
-    let loadout = Loadout { weapons, owned, ammo, current, last, punch, next_attack, next_attack2, prev_attack, prev_attack2 };
+    let loadout = Loadout { weapons, owned, ammo, current, last, punch, next_attack, next_attack2, prev_attack, prev_attack2, shield: flags & 64 != 0, shield_up: flags & 128 != 0 };
     Ok(Actor { state, loadout, health, alive, frozen: flags & 4 != 0, armor, helmet: flags & 8 != 0, defuser: flags & 16 != 0, nvg: flags & 32 != 0 })
 }
 
@@ -548,7 +556,7 @@ impl ClientMsg {
             }
             6 => {
                 let item = r.u8()?;
-                if item >= 32 && !(buy::PRIMARY_AMMO..=buy::NVG).contains(&item) {
+                if item >= 32 && !(buy::PRIMARY_AMMO..=buy::SHIELD).contains(&item) {
                     return Err("bad buy item".into());
                 }
                 ClientMsg::Buy { item }
@@ -608,7 +616,7 @@ impl ServerMsg {
                     w.vec3(p.velocity);
                     w.f32(p.yaw);
                     w.f32(p.pitch);
-                    w.u8(p.ducked as u8 | (p.alive as u8) << 1 | (p.on_ground as u8) << 2 | (p.reloading as u8) << 3);
+                    w.u8(p.ducked as u8 | (p.alive as u8) << 1 | (p.on_ground as u8) << 2 | (p.reloading as u8) << 3 | (p.shield as u8) << 4 | (p.shield_up as u8) << 5);
                     w.u8(p.weapon);
                     w.u8(p.death_seq);
                 }
@@ -749,7 +757,7 @@ impl ServerMsg {
                     let (origin, velocity) = (r.vec3()?, r.vec3()?);
                     let (yaw, pitch) = (r.f32()?, r.f32()?);
                     let flags = r.u8()?;
-                    players.push(PlayerSnap { id, team, model, origin, velocity, yaw, pitch, ducked: flags & 1 != 0, alive: flags & 2 != 0, on_ground: flags & 4 != 0, reloading: flags & 8 != 0, weapon: r.u8()?, death_seq: r.u8()? });
+                    players.push(PlayerSnap { id, team, model, origin, velocity, yaw, pitch, ducked: flags & 1 != 0, alive: flags & 2 != 0, on_ground: flags & 4 != 0, reloading: flags & 8 != 0, weapon: r.u8()?, death_seq: r.u8()?, shield: flags & 16 != 0, shield_up: flags & 32 != 0 });
                 }
                 let n = r.u8()? as usize;
                 if n > MAX_ITEMS {
@@ -851,6 +859,7 @@ mod tests {
             ClientMsg::JoinTeam { team: team::AUTO, skin: 3 },
             ClientMsg::Buy { item: 16 },
             ClientMsg::Buy { item: buy::NVG },
+            ClientMsg::Buy { item: buy::SHIELD },
             ClientMsg::Drop,
             ClientMsg::NightVision,
         ];
@@ -859,7 +868,7 @@ mod tests {
             ack_seq: 3990,
             you: Some(actor()),
             round: RoundInfo { phase: phase::PLANTED, time_left: 34.5, score: [7, 9], money: 16000, can_buy: true, bomb: Some((Vec3::new(1.0, -2.0, 3.0), 45.0)) },
-            players: vec![PlayerSnap { id: 3, team: team::CT, model: 2, origin: Vec3::new(1.0, 2.0, 3.0), velocity: Vec3::X * 250.0, yaw: 90.0, pitch: -10.0, ducked: true, alive: false, on_ground: false, reloading: true, weapon: 1, death_seq: 4 }],
+            players: vec![PlayerSnap { id: 3, team: team::CT, model: 2, origin: Vec3::new(1.0, 2.0, 3.0), velocity: Vec3::X * 250.0, yaw: 90.0, pitch: -10.0, ducked: true, alive: false, on_ground: false, reloading: true, weapon: 1, death_seq: 4, shield: true, shield_up: true }],
             items: vec![ItemSnap { id: 513, weapon: 16, origin: Vec3::new(-5.0, 6.5, 7.0), yaw: 270.0 }],
             events: vec![
                 GameEvent::Shot { player: 3, weapon: 0, alt: true, pellet: true, origin: Vec3::new(1.0, 2.0, 3.0), dir: Vec3::X },
@@ -936,7 +945,7 @@ mod tests {
 
     #[test]
     fn ten_player_snapshot_size() {
-        let p = PlayerSnap { id: 0, team: 0, model: 0, origin: Vec3::ZERO, velocity: Vec3::ZERO, yaw: 0.0, pitch: 0.0, ducked: false, alive: true, on_ground: true, reloading: false, weapon: 0, death_seq: 0 };
+        let p = PlayerSnap { id: 0, team: 0, model: 0, origin: Vec3::ZERO, velocity: Vec3::ZERO, yaw: 0.0, pitch: 0.0, ducked: false, alive: true, on_ground: true, reloading: false, weapon: 0, death_seq: 0, shield: false, shield_up: false };
         let s = ServerMsg::Snapshot(Snapshot { tick: 1, ack_seq: 1, you: Some(actor()), round: RoundInfo::default(), players: vec![p; 9], items: vec![], events: vec![GameEvent::Shot { player: 1, weapon: 0, alt: false, pellet: false, origin: Vec3::ZERO, dir: Vec3::X }; 4] });
         let n = s.encode().len();
         println!("10-player snapshot: {n} bytes, {:.1} KB/s per client at 32 Hz", n as f32 * 32.0 / 1024.0);

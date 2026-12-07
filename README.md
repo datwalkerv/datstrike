@@ -19,6 +19,7 @@
 - **🔫 All 24 Guns**: Every pistol, shotgun, SMG, rifle and the M249, with CS 1.6's damage, spread, recoil, fire rates and prices. Snipers zoom, the FAMAS and Glock burst, the USP and M4A1 take a silencer, shotguns load shell by shell.
 - **🛒 The 1.6 Buy Menu**: Press B in your buy zone for the classic VGUI menu, with each weapon's picture and stats. Buy ammo with `,` and `.`, plus Kevlar, a helmet, a defuse kit and night vision (N switches it on: CS's green glow, and everyone near hears it).
 - **🧨 The Bomb**: A terrorist gets the C4 each round. Plant it in a site by holding fire for 3 s; it beeps for 45 s, and CTs defuse it with E in 10 s, or 5 s with a kit. It drops when the carrier dies, and only terrorists can pick it up.
+- **🛡️ The Tactical Shield**: CTs buy it for $2200 in place of a primary and carry it with a pistol, the knife or grenades. Right click raises it: you slow down and the crosshair goes, and bullets that hit it ring off harmlessly. It drops when you die or press G, and anyone without a primary can take it.
 - **💣 Grenades**: HE, flashbang and smoke, thrown and bounced with CS 1.6's physics. The HE damages through walls with falloff, the flash blinds whoever can see it (harder if you face it), and the smoke cloud lasts about 25 s.
 - **⏱️ Real CS Rounds**: CS 1.6 defaults: 5:00 rounds, 6 s freeze time, 1:30 to buy, $800 to start, the CS money and loss bonus, and a 20-minute match.
 - **🛡️ Armor That Works**: Kevlar soaks damage with each gun's armor penetration, the helmet saves your head, and legs are never covered, exactly as in CS.
@@ -60,7 +61,7 @@
 - Weapons are plain data in `data/weapons.json`, and the buy menu's names and stats come from the game's own strings in `data/buymenu.json`.
 
 ### Coming Next
-- The tactical shield.
+- The radar.
 
 ## ⚖️ Privacy
 

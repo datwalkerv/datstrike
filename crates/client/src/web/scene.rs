@@ -14,8 +14,8 @@ use crate::vis::Frustum;
 use formats::{bsp::Bsp, mdl::Mdl, pak::Pak};
 use glam::{Mat4, Vec3};
 use sim::combat::{group, Target, WeaponEvent, MAX_HEALTH};
-use sim::protocol::{ItemSnap, PlayerSnap};
-use sim::weapons::{Secondary, WeaponDef, WeaponDefs};
+use sim::protocol::{ItemSnap, PlayerSnap, SHIELD_ITEM};
+use sim::weapons::{anim_ext, Secondary, WeaponDef, WeaponDefs, SHIELD_WORLD_MODEL};
 use std::collections::HashMap;
 
 pub use sim::player::PLAYER_MODELS;
@@ -44,14 +44,43 @@ struct Weapon {
     world: Option<usize>,
     /// The C4 once planted (`w_c4`; dropped, it is the backpack).
     planted: Option<usize>,
+    /// Held with the tactical shield.
+    shield: Option<ShieldVariant>,
 }
 
+/// A weapon's `models/shield/` view and held models; `seqs_up` idles with the shield raised.
+struct ShieldVariant {
+    view: usize,
+    held: usize,
+    held_flash: Option<usize>,
+    seqs: ViewSequences,
+    seqs_up: ViewSequences,
+    up: usize,
+    down: usize,
+}
+
+/// The tactical shield: carried, raised.
+type Shield = (bool, bool);
+
 impl Weapon {
-    fn seqs(&self, alt: bool) -> &ViewSequences {
-        match &self.alt_seqs {
-            Some(a) if alt => a,
+    fn seqs(&self, alt: bool, (shield, up): Shield) -> &ViewSequences {
+        match (&self.shield, &self.alt_seqs) {
+            (Some(s), _) if shield => if up { &s.seqs_up } else { &s.seqs },
+            (_, Some(a)) if alt => a,
             _ => &self.seqs,
         }
+    }
+
+    fn view(&self, shield: bool) -> usize {
+        self.shield.as_ref().filter(|_| shield).map_or(self.view, |s| s.view)
+    }
+
+    fn held(&self, shield: bool) -> usize {
+        self.shield.as_ref().filter(|_| shield).map_or(self.held, |s| s.held)
+    }
+
+    fn held_flash(&self, shield: bool) -> Option<usize> {
+        self.shield.as_ref().filter(|_| shield).map_or(self.held_flash, |s| s.held_flash)
     }
 }
 
@@ -65,7 +94,9 @@ struct Puppet {
     anim: PlayerAnim,
     /// Bone merge for `merge_weapon`'s held model; rebuilt when the weapon changes.
     merge: BoneMerge,
-    merge_weapon: usize,
+    merge_weapon: (usize, bool),
+    /// Networked players: the tactical shield, carried and raised.
+    shield: Shield,
     origin: Vec3,
     yaw: f32,
     pitch: f32,
@@ -86,6 +117,10 @@ struct Puppet {
 pub struct Scene {
     /// The night-vision light radius at the eye (0: off), as in `common.wgsl`.
     pub nvg: f32,
+    /// Our tactical shield (picks the view model and its sequences).
+    shield: Shield,
+    /// The dropped shield's model.
+    shield_item: usize,
     models: Vec<Loaded>,
     weapons: Vec<Weapon>,
     current: usize,
@@ -150,11 +185,27 @@ impl Scene {
             let held_flash = models[held].mdl.bones.iter().position(|b| b.name.eq_ignore_ascii_case("flash"));
             let world = def.world_model.as_ref().map(|m| load_model(gpu, pass, &pak, m, &mut index, &mut models)).transpose()?;
             let planted = def.bomb.as_ref().map(|b| load_model(gpu, pass, &pak, &b.planted_model, &mut index, &mut models)).transpose()?;
-            weapons.push(Weapon { def, view, held, seqs, alt_seqs, attach, held_flash, world, planted });
+            let shield = match &def.shield {
+                None => None,
+                Some(sm) => {
+                    let view = load_model(gpu, pass, &pak, &sm.view_model, &mut index, &mut models)?;
+                    let held = load_model(gpu, pass, &pak, &sm.player_model, &mut index, &mut models)?;
+                    let mdl = &models[view].mdl;
+                    let find = |n: &str| find_sequence(mdl, n).ok_or_else(|| format!("{}: sequence {n:?} not in {}", def.id, sm.view_model));
+                    let seqs = ViewSequences::resolve(&sm.sequences, &def, mdl)?;
+                    let seqs_up = ViewSequences { idle: find(&sm.idle_up)?, ..seqs.clone() };
+                    let held_flash = models[held].mdl.bones.iter().position(|b| b.name.eq_ignore_ascii_case("flash"));
+                    Some(ShieldVariant { view, held, held_flash, seqs, seqs_up, up: find(&sm.up)?, down: find(&sm.down)? })
+                }
+            };
+            weapons.push(Weapon { def, view, held, seqs, alt_seqs, attach, held_flash, world, planted, shield });
         }
+        let shield_item = load_model(gpu, pass, &pak, SHIELD_WORLD_MODEL, &mut index, &mut models)?;
         let view_anim = ViewAnim::new(&weapons[0].seqs);
         Ok(Scene {
             nvg: 0.0,
+            shield: (false, false),
+            shield_item,
             models,
             weapons,
             current: 0,
@@ -192,11 +243,14 @@ impl Scene {
 
     /// Show the simulation's current weapon (plays the draw animation when it changes, also when
     /// the change came from the server rather than a local event).
-    pub fn sync_weapon(&mut self, current: usize, silenced: bool) {
-        if current < self.weapons.len() && current != self.current {
+    /// Getting or losing the shield draws the weapon again, with the other view model.
+    pub fn sync_weapon(&mut self, current: usize, silenced: bool, shield: Shield) {
+        let drawn = shield.0 != self.shield.0;
+        self.shield = shield;
+        if current < self.weapons.len() && (current != self.current || drawn) {
             self.current = current;
             self.silenced = silenced;
-            self.view_anim.play(self.weapons[current].seqs(silenced), Action::Draw);
+            self.view_anim.play(self.weapons[current].seqs(silenced, shield), Action::Draw);
         }
         self.silenced = silenced;
     }
@@ -205,14 +259,15 @@ impl Scene {
     fn puppet(&self, id: u8, model: usize, weapon: usize) -> Puppet {
         let model = model.min(PLAYER_MODELS.len() - 1);
         let weapon = weapon.min(self.weapons.len() - 1);
-        let merge = BoneMerge::new(&self.models[self.weapons[weapon].held].mdl, &self.models[model].mdl);
+        let merge = BoneMerge::new(&self.models[self.weapons[weapon].held(false)].mdl, &self.models[model].mdl);
         Puppet {
             id,
             model,
             weapon,
             anim: PlayerAnim::default(),
             merge,
-            merge_weapon: weapon,
+            merge_weapon: (weapon, false),
+            shield: (false, false),
             origin: Vec3::ZERO,
             yaw: 0.0,
             pitch: 0.0,
@@ -248,6 +303,7 @@ impl Scene {
             r.alive = s.alive;
             r.weapon = (s.weapon as usize).min(self.weapons.len() - 1);
             (r.origin, r.yaw, r.pitch, r.velocity, r.ducked, r.on_ground, r.reloading) = (s.origin, s.yaw, s.pitch, s.velocity, s.ducked, s.on_ground, s.reloading);
+            r.shield = (s.shield, s.shield_up);
         }
     }
 
@@ -300,11 +356,12 @@ impl Scene {
         match *e {
             WeaponEvent::Deploy { weapon } => {
                 self.current = weapon;
-                self.view_anim.play(self.weapons[weapon].seqs(self.silenced), Action::Draw);
+                self.shield.1 = false;
+                self.view_anim.play(self.weapons[weapon].seqs(self.silenced, self.shield), Action::Draw);
             }
             WeaponEvent::Fire { pellet, .. } if pellet > 0 => {}
             WeaponEvent::Fire { weapon, alt, left, last, .. } => {
-                self.view_anim.play_shot(self.weapons[weapon].seqs(alt), left, last);
+                self.view_anim.play_shot(self.weapons[weapon].seqs(alt, self.shield), left, last);
                 let mode = self.weapons[weapon].def.mode(alt);
                 let fire = if mode.combat.clip.is_none() { vec![] } else { mode.sounds.fire.clone() }; // melee: melee_sound
                 if let Some(snd) = self.pick(&fire) {
@@ -317,15 +374,15 @@ impl Scene {
                 }
             }
             WeaponEvent::Reload { weapon } => {
-                let seqs = self.weapons[weapon].seqs(self.silenced);
+                let seqs = self.weapons[weapon].seqs(self.silenced, self.shield);
                 match seqs.start_reload {
                     Some(s) => self.view_anim.play_seq_as(s, Action::Reload),
                     None => self.view_anim.play(seqs, Action::Reload),
                 }
             }
-            WeaponEvent::Insert { weapon } => self.view_anim.play(self.weapons[weapon].seqs(false), Action::Reload),
+            WeaponEvent::Insert { weapon } => self.view_anim.play(self.weapons[weapon].seqs(false, self.shield), Action::Reload),
             WeaponEvent::ReloadEnd { weapon } => {
-                if let Some(s) = self.weapons[weapon].seqs(false).after_reload {
+                if let Some(s) = self.weapons[weapon].seqs(false, self.shield).after_reload {
                     self.view_anim.play_seq_as(s, Action::Reload);
                 }
             }
@@ -336,15 +393,21 @@ impl Scene {
                 }
             }
             WeaponEvent::Burst { .. } => {}
-            WeaponEvent::PullPin { weapon } => self.view_anim.play(self.weapons[weapon].seqs(false), Action::Hold),
-            WeaponEvent::Throw { weapon, .. } | WeaponEvent::Arm { weapon } => self.view_anim.play_shot(self.weapons[weapon].seqs(false), false, false),
+            WeaponEvent::PullPin { weapon } => self.view_anim.play(self.weapons[weapon].seqs(false, self.shield), Action::Hold),
+            WeaponEvent::Throw { weapon, .. } | WeaponEvent::Arm { weapon } => self.view_anim.play_shot(self.weapons[weapon].seqs(false, self.shield), false, false),
             WeaponEvent::ArmPlace { weapon } => {
                 if let Some(s) = self.weapons[weapon].seqs.place {
                     self.view_anim.play_seq_as(s, Action::Hold);
                 }
             }
-            WeaponEvent::ArmCancel { weapon, placing, .. } => self.view_anim.play(self.weapons[weapon].seqs(false), if placing { Action::Draw } else { Action::Idle }),
+            WeaponEvent::ArmCancel { weapon, placing, .. } => self.view_anim.play(self.weapons[weapon].seqs(false, self.shield), if placing { Action::Draw } else { Action::Idle }),
             WeaponEvent::Plant { .. } | WeaponEvent::Notice { .. } => {}
+            WeaponEvent::Shield { weapon, up } => {
+                self.shield.1 = up;
+                if let Some(s) = &self.weapons[weapon].shield {
+                    self.view_anim.play_seq_as(if up { s.up } else { s.down }, Action::Special);
+                }
+            }
             WeaponEvent::Silencer { weapon, on } => {
                 self.silenced = on;
                 if let Some((attach, detach)) = self.weapons[weapon].attach {
@@ -378,7 +441,7 @@ impl Scene {
         self.time += dt;
         let w = &self.weapons[self.current];
         self.sounds.clear();
-        self.view_anim.update(&self.models[w.view].mdl, w.seqs(self.silenced), dt, &mut self.sounds);
+        self.view_anim.update(&self.models[w.view(self.shield.0)].mdl, w.seqs(self.silenced, self.shield), dt, &mut self.sounds);
         if let Some(a) = audio {
             for s in &self.sounds {
                 a.play(s, None, 0.8);
@@ -394,7 +457,7 @@ impl Scene {
         }
         for d in self.dummies.iter_mut().chain(self.remotes.iter_mut()) {
             let pm = &self.models[d.model].mdl;
-            let input = AnimInput { origin: d.origin, yaw: d.yaw, pitch: d.pitch, velocity: d.velocity, ducked: d.ducked, on_ground: d.on_ground, reloading: d.reloading, anim_ext: &self.weapons[d.weapon].def.anim_ext };
+            let input = AnimInput { origin: d.origin, yaw: d.yaw, pitch: d.pitch, velocity: d.velocity, ducked: d.ducked, on_ground: d.on_ground, reloading: d.reloading, anim_ext: anim_ext(&self.weapons[d.weapon].def, d.shield.0, d.shield.1) };
             d.anim.update(pm, &input, dt, &mut self.scratch, &mut d.bones);
         }
     }
@@ -422,6 +485,7 @@ impl Scene {
             id: r.id as usize,
             hitboxes: &self.models[r.model].mdl.hitboxes,
             bones: &r.bones,
+            shield: r.shield.0 && self.weapons[r.weapon].def.bomb.is_none(),
         })
     }
 
@@ -431,6 +495,7 @@ impl Scene {
             id,
             hitboxes: &self.models[d.model].mdl.hitboxes,
             bones: &d.bones,
+            shield: false,
         })
     }
 
@@ -510,19 +575,21 @@ impl Scene {
             if !sp.alive {
                 continue; // a dead player's gun is on the ground (dropped), not in its hands
             }
-            let wm = &self.models[self.weapons[sp.weapon].held];
-            if sp.merge_weapon != sp.weapon {
+            let w = &self.weapons[sp.weapon];
+            let wm = &self.models[w.held(sp.shield.0)];
+            if sp.merge_weapon != (sp.weapon, sp.shield.0) {
                 sp.merge = BoneMerge::new(&wm.mdl, &pm.mdl);
-                sp.merge_weapon = sp.weapon;
+                sp.merge_weapon = (sp.weapon, sp.shield.0);
             }
             sp.merge.update(&wm.mdl, &sp.bones, Mat4::IDENTITY, &mut self.held_bones);
-            sp.muzzle = self.weapons[sp.weapon].held_flash.and_then(|i| self.held_bones.get(i)).map(|m| m.w_axis.truncate());
+            sp.muzzle = w.held_flash(sp.shield.0).and_then(|i| self.held_bones.get(i)).map(|m| m.w_axis.truncate());
             pass.push(wm.gpu, &vp, &light, &self.held_bones, false);
         }
         // Dropped guns: their w_ model's first frame, lying where the server says, turned to the
         // dropper's yaw (CS weaponbox angles).
         for it in &self.items {
-            let Some(w) = self.weapons.get(it.weapon as usize).and_then(|w| w.world) else { continue };
+            let w = if it.weapon == SHIELD_ITEM { Some(self.shield_item) } else { self.weapons.get(it.weapon as usize).and_then(|w| w.world) };
+            let Some(w) = w else { continue };
             if !frustum.intersects_aabb(it.origin - Vec3::splat(32.0), it.origin + Vec3::splat(32.0)) {
                 continue;
             }
@@ -543,10 +610,12 @@ impl Scene {
 
         // First-person weapon: anchored at the eye, rotated by the view angles (+X forward).
         let w = &self.weapons[self.current];
-        let vm = &self.models[w.view];
+        let vm = &self.models[w.view(self.shield.0)];
         // Left-handed v_ models are mirrored across the view's left axis (like `cl_righthand 1`).
         // Models are drawn without culling, so the flipped winding is harmless.
-        let hand = if w.def.view_left_handed { -1.0 } else { 1.0 };
+        // The `models/shield/` v_ models are authored right-handed (shield left, weapon right).
+        let mirrored = w.def.view_left_handed && !(self.shield.0 && w.shield.is_some());
+        let hand = if mirrored { -1.0 } else { 1.0 };
         let root = Mat4::from_translation(cam.origin)
             * Mat4::from_rotation_z(cam.yaw.to_radians())
             * Mat4::from_rotation_y(cam.pitch.to_radians())

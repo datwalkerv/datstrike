@@ -293,7 +293,7 @@ impl Engine {
         self.movement_sounds();
         self.weapon_events();
         let l = &self.player.actor.loadout;
-        self.scene.sync_weapon(l.current, l.weapons.get(l.current).is_some_and(|w| w.alt));
+        self.scene.sync_weapon(l.current, l.weapons.get(l.current).is_some_and(|w| w.alt), (l.shield, l.shield_up));
         lap(&mut self.phase_max, 2);
         self.scene.animate(dt, &mut self.audio);
         lap(&mut self.phase_max, 3);
@@ -584,7 +584,7 @@ impl Engine {
     ///  hit marker 0..1, seconds to respawn, alt mode, horizontal speed, on ground, ducked,
     ///  zoom FOV (90: unzoomed), the weapon has a sniper scope, armor, helmet, defuse kit,
     ///  flashbang white 0..1, plant/defuse progress 0..1 (-1: none), C4 icon (0 none, 1 carried, 2 in a bomb site),
-    ///  night vision on]
+    ///  night vision on, tactical shield raised (no crosshair)]
     pub fn hud(&self) -> Vec<f32> {
         let p = &self.player;
         let l = &p.actor.loadout;
@@ -622,6 +622,7 @@ impl Engine {
                 Some(_) => 1.0,
             },
             self.nvg as u32 as f32,
+            l.shield_up as u32 as f32,
         ]
     }
 
@@ -760,6 +761,13 @@ impl Engine {
                     shots.push((player, weapon as usize, alt, origin, dir));
                 }
                 GameEvent::Shot { .. } => {}
+                GameEvent::Hit { victim, group: g, .. } if g as i32 == group::SHIELD => {
+                    // CS HitShield: a metal ricochet off the shield (no damage).
+                    let at = if Some(victim) == me { None } else { self.scene.remote_origin(victim) };
+                    if let Some(a) = &mut self.audio {
+                        a.play(&format!("weapons/ric_metal-{}.wav", n % 2 + 1), at.or(Some(self.cam.origin)), 1.0);
+                    }
+                }
                 GameEvent::Hit { attacker, victim, group: g, .. } => {
                     let snd = if g as i32 == group::HEAD { format!("player/headshot{n}.wav") } else { format!("player/bhit_flesh-{n}.wav") };
                     if Some(attacker) == me {

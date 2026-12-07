@@ -285,7 +285,7 @@ mod tests {
     use glam::Vec3;
 
     fn snap(tick: u32, x: f32, yaw: f32) -> Vec<u8> {
-        let p = PlayerSnap { id: 7, team: 0, model: 0, origin: Vec3::new(x, 0.0, 0.0), velocity: Vec3::ZERO, yaw, pitch: 0.0, ducked: false, alive: true, on_ground: true, reloading: false, weapon: 0, death_seq: 0 };
+        let p = PlayerSnap { id: 7, team: 0, model: 0, origin: Vec3::new(x, 0.0, 0.0), velocity: Vec3::ZERO, yaw, pitch: 0.0, ducked: false, alive: true, on_ground: true, reloading: false, weapon: 0, death_seq: 0, shield: false, shield_up: false };
         ServerMsg::Snapshot(Snapshot { tick, ack_seq: 0, you: None, round: Default::default(), players: vec![p], items: vec![], events: vec![] }).encode()
     }
 

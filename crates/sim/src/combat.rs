@@ -4,7 +4,7 @@
 
 use crate::trace::{Collide, Hull};
 pub use crate::weapons::Stance;
-use crate::weapons::{C4_ARMING_TIME, slot, tier, Accuracy, Combat, Kick, Recoil, Secondary, WeaponDef};
+use crate::weapons::{C4_ARMING_TIME, SHIELD_UP_MAX_SPEED, slot, tier, Accuracy, Combat, Kick, Recoil, Secondary, WeaponDef};
 use formats::mdl::Hitbox;
 use glam::{Mat4, Vec2, Vec3};
 
@@ -193,6 +193,8 @@ pub enum WeaponEvent {
     Deploy { weapon: usize },
     /// A grenade's pin is pulled.
     PullPin { weapon: usize },
+    /// The tactical shield was raised (`up`) or lowered.
+    Shield { weapon: usize, up: bool },
     /// A grenade leaves the hand from `origin` at `velocity`.
     Throw { weapon: usize, origin: Vec3, velocity: Vec3 },
     /// The C4: arming starts (3 s, the player stands still).
@@ -230,6 +232,9 @@ pub struct Loadout {
     pub(crate) next_attack2: f64,
     pub(crate) prev_attack: bool,
     pub(crate) prev_attack2: bool,
+    /// The tactical shield is carried (CS `m_bOwnsShield`) and raised (`m_bShieldDrawn`).
+    pub shield: bool,
+    pub shield_up: bool,
 }
 
 /// Ammo types referenced by `defs` (the pool count).
@@ -251,6 +256,8 @@ impl Loadout {
             next_attack2: 0.0,
             prev_attack: false,
             prev_attack2: false,
+            shield: false,
+            shield_up: false,
         }
     }
 
@@ -372,6 +379,9 @@ impl Loadout {
         if self.weapons.get(i).is_some_and(|w| w.armed_at.is_some()) {
             return 1.0;
         }
+        if self.shield_up {
+            return SHIELD_UP_MAX_SPEED;
+        }
         match (&defs[i].secondary, self.weapons[i].zoom) {
             (Some(Secondary::Zoom { max_speed: Some(s), .. }), z) if z > 0 => *s,
             _ => self.combat(defs, i).max_speed,
@@ -395,10 +405,36 @@ impl Loadout {
             self.last = self.current;
         }
         self.current = i;
+        self.deploy(defs, t, events);
+    }
+
+    /// Take out the current weapon (CS `Deploy`): the shield comes out lowered, and with it the
+    /// Glock leaves burst mode.
+    fn deploy(&mut self, defs: &[WeaponDef], t: f64, events: &mut Vec<WeaponEvent>) {
+        let i = self.current;
         self.weapons[i].reset_accuracy(&defs[i].combat);
+        self.shield_up = false;
+        if self.shield && matches!(defs[i].secondary, Some(Secondary::Burst { .. })) {
+            self.weapons[i].alt = false;
+        }
         self.next_attack = t + defs[i].combat.deploy_time as f64;
         self.next_attack2 = self.next_attack;
         events.push(WeaponEvent::Deploy { weapon: i });
+    }
+
+    /// Get or lose the tactical shield (CS `GiveShield`/`RemoveShield`): the weapon in hand is
+    /// drawn again.
+    pub fn set_shield(&mut self, defs: &[WeaponDef], on: bool, t: f64, events: &mut Vec<WeaponEvent>) {
+        self.shield = on;
+        if self.owns(self.current) {
+            self.deploy(defs, t, events);
+        }
+        self.shield_up = false;
+    }
+
+    /// The shield blocks bullets (CS `IsHittingShield`): carried, and the C4 not in hand.
+    pub fn shield_blocks(&self, defs: &[WeaponDef]) -> bool {
+        self.shield && defs.get(self.current).is_some_and(|d| d.bomb.is_none())
     }
 
     /// How far arming the C4 has got (0..1), while it is.
@@ -453,6 +489,17 @@ impl Loadout {
             return;
         }
         let def = &defs[i];
+        // CS ShieldSecondaryFire: with the shield, right click raises or lowers it (again every
+        // 0.4 s while held, and also during a reload, which it cancels).
+        let w = &mut self.weapons[i];
+        if self.shield && def.shield.is_some() && inp.attack2 && (t >= self.next_attack2 || w.reloading()) && !w.pin {
+            w.stop_reload();
+            self.shield_up = !self.shield_up;
+            self.next_attack = t + 0.4;
+            self.next_attack2 = t + 0.4;
+            events.push(WeaponEvent::Shield { weapon: i, up: self.shield_up });
+            return;
+        }
         if def.grenade.is_some() {
             return self.tick_grenade(defs, inp, t, events);
         }
@@ -519,7 +566,8 @@ impl Loadout {
         }
         let reserve = self.reserve(defs, i);
         let w = &mut self.weapons[i];
-        let can_reload = c.clip.is_some_and(|size| w.clip < size) && reserve > 0 && !w.reloading();
+        // CS ItemPostFrame: no reload while the shield is raised.
+        let can_reload = c.clip.is_some_and(|size| w.clip < size) && reserve > 0 && !w.reloading() && !self.shield_up;
         if inp.reload && can_reload {
             self.start_reload(defs, t, events);
             return;
@@ -573,7 +621,7 @@ impl Loadout {
         }
         // Auto-reload once the magazine is empty and the weapon is ready.
         let w = &self.weapons[i];
-        if c.clip.is_some() && w.clip == 0 && reserve > 0 && !w.reloading() {
+        if c.clip.is_some() && w.clip == 0 && reserve > 0 && !w.reloading() && !self.shield_up {
             self.start_reload(defs, t, events);
         }
     }
@@ -585,7 +633,8 @@ impl Loadout {
         let count = self.reserve(defs, i);
         let w = &mut self.weapons[i];
         if inp.attack {
-            if !w.pin && !w.thrown && count > 0 && t >= self.next_attack {
+            // CS: a grenade can't be thrown with the shield raised.
+            if !w.pin && !w.thrown && count > 0 && t >= self.next_attack && !self.shield_up {
                 w.pin = true;
                 w.idle_at = t + 0.5;
                 events.push(WeaponEvent::PullPin { weapon: i });
@@ -764,6 +813,10 @@ impl Loadout {
             }
             _ => {}
         }
+        // CS CKnife::Swing with the shield: 1 s between swings, hit or miss.
+        if self.shield && def.slot == slot::KNIFE && !attack2 {
+            cycle = 1.0;
+        }
         // Carry the remainder so the average fire rate matches `cycle_time` despite 64 Hz ticks.
         self.next_attack = self.next_attack.max(t - dt as f64) + cycle as f64;
         self.next_attack2 = self.next_attack2.max(self.next_attack);
@@ -837,6 +890,8 @@ pub struct Target<'a> {
     pub id: usize,
     pub hitboxes: &'a [Hitbox],
     pub bones: &'a [Mat4],
+    /// Its shield hitbox stops bullets (`Loadout::shield_blocks`); otherwise it is skipped.
+    pub shield: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -877,7 +932,7 @@ pub fn hitscan<'a>(world: &dyn Collide, targets: impl IntoIterator<Item = Target
     let tr = world.trace(origin, origin + dir * range, Hull::Point);
     let mut best = Hit { distance: tr.fraction * range, point: tr.end, target: None, world: tr.fraction < 1.0 };
     for t in targets {
-        for hb in t.hitboxes.iter().filter(|hb| hb.group != group::SHIELD) {
+        for hb in t.hitboxes.iter().filter(|hb| t.shield || hb.group != group::SHIELD) {
             let Some(bone) = t.bones.get(hb.bone as usize) else { continue };
             if let Some(d) = ray_box(bone, Vec3::from(hb.mins), Vec3::from(hb.maxs), origin, dir) {
                 if d < best.distance {
@@ -1179,6 +1234,35 @@ mod tests {
     }
 
     #[test]
+    fn the_shield_raises_on_right_click_slows_blocks_reload_and_grenades_but_not_pistol_fire() {
+        let d = defs();
+        let (glock, he) = (idx(&d, "glock18"), idx(&d, "hegrenade"));
+        let mut l = Loadout::full(&d);
+        l.give(&d, he);
+        l.ammo[d[he].ammo_index.unwrap()] = 1;
+        l.select(&d, glock, 0.0, &mut Vec::new());
+        l.weapons[glock].alt = true;
+        l.set_shield(&d, true, 0.0, &mut Vec::new());
+        assert!(!l.weapons[glock].alt, "the Glock leaves burst mode when drawn with the shield");
+        let ev = run2(&mut l, &d, 64, 1, |_| true);
+        assert_eq!(ev, [WeaponEvent::Shield { weapon: glock, up: true }]);
+        assert_eq!(l.max_speed(&d), 180.0);
+        assert!(run2(&mut l, &d, 65, 25, |_| true).is_empty(), "held: 0.4 s before it can drop again");
+        assert_eq!(run2(&mut l, &d, 90, 1, |_| true), [WeaponEvent::Shield { weapon: glock, up: false }]);
+        run2(&mut l, &d, 91, 30, |k| k == 116);
+        assert!(l.shield_up && !l.weapons[glock].alt, "right click no longer toggles burst");
+        assert_eq!(fires(&run(&mut l, &d, 150, 1, |_| true, false)), 1, "pistols fire with it raised (no check in CS)");
+        assert!(!run(&mut l, &d, 160, 64, |_| false, true).iter().any(|e| matches!(e, WeaponEvent::Reload { .. })), "no reload while raised");
+        l.select(&d, he, 300.0 * DT as f64, &mut Vec::new());
+        assert!(!l.shield_up, "drawing a weapon lowers it");
+        run2(&mut l, &d, 400, 1, |_| true);
+        assert!(l.shield_up);
+        assert!(!run(&mut l, &d, 430, 10, |_| true, false).iter().any(|e| matches!(e, WeaponEvent::PullPin { .. })), "no grenade with it raised");
+        l.set_shield(&d, false, 500.0 * DT as f64, &mut Vec::new());
+        assert!(!l.shield_up && l.max_speed(&d) == 250.0);
+    }
+
+    #[test]
     fn silencer_toggles_on_a_fresh_press_and_changes_the_numbers() {
         let d = defs();
         let mut l = Loadout::full(&d);
@@ -1247,10 +1331,13 @@ mod tests {
         let boxes = [hb(2, [-8.0, -8.0, -8.0], [8.0, 8.0, 8.0]), hb(1, [-4.0, -4.0, 10.0], [4.0, 4.0, 18.0]), shield];
         let near = [Mat4::from_translation(Vec3::new(100.0, 0.0, 0.0))];
         let far = [Mat4::from_translation(Vec3::new(300.0, 0.0, 0.0))];
-        let targets = || [Target { id: 7, hitboxes: &boxes, bones: &near }, Target { id: 8, hitboxes: &boxes, bones: &far }];
+        let shielded = |shield| [Target { id: 7, hitboxes: &boxes, bones: &near, shield }, Target { id: 8, hitboxes: &boxes, bones: &far, shield }];
+        let targets = || shielded(false);
 
         let h = hitscan(&world, targets(), Vec3::ZERO, Vec3::X, 8192.0);
-        assert_eq!(h.target, Some((7, 2)), "the shield box in front is ignored");
+        assert_eq!(h.target, Some((7, 2)), "the shield box in front is ignored without a shield");
+        let s = hitscan(&world, shielded(true), Vec3::ZERO, Vec3::X, 8192.0);
+        assert_eq!((s.target, s.distance), (Some((7, group::SHIELD)), 40.0), "a carried shield stops it");
         assert!((h.distance - 92.0).abs() < 1e-3);
         let head = hitscan(&world, targets(), Vec3::new(0.0, 0.0, 14.0), Vec3::X, 8192.0);
         assert_eq!(head.target, Some((7, 1)));

@@ -423,7 +423,7 @@ mod tests {
         let hits: Vec<(i32, i32)> = (-36..=40)
             .step_by(2)
             .filter_map(|z| {
-                let t = Target { id: 0, hitboxes: &pl.hitboxes, bones: &bones };
+                let t = Target { id: 0, hitboxes: &pl.hitboxes, bones: &bones, shield: false };
                 let h = hitscan(&world, [t], Vec3::new(-300.0, y, z as f32), Vec3::X, 8192.0);
                 h.target.map(|(_, g)| (z, g))
             })

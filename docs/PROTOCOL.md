@@ -35,7 +35,7 @@ The code is in `crates/sim/src/protocol.rs`, the server in `crates/server`, and 
 | 3 | Ping | `client_time f64, rtt_ms u16` |
 | 4 | Rename | `name str` (cleaned and made unique like the Hello name; shown from the next Scores) |
 | 5 | JoinTeam | `team u8 (0 T, 1 CT, 255 auto: the smaller team), skin u8 (0–3)`. Answered with Team |
-| 6 | Buy | `item u8` (a weapon's def index, or 202–207: ammo, Kevlar, Kevlar+Helmet, defuse kit, night vision). Refusals come back as Notice |
+| 6 | Buy | `item u8` (a weapon's def index, or 202–208: ammo, Kevlar, Kevlar+Helmet, defuse kit, night vision, tactical shield). Refusals come back as Notice |
 | 7 | Drop | (none): drop the weapon in hand |
 | 8 | NightVision | (none): switch night vision on or off. Living owners only, at most every 0.3 s; answered with an Item event (sound 5 on, 6 off) |
 
@@ -57,15 +57,15 @@ Commands are numbered: the commands in one Input have sequence numbers `first_se
 | 6 | Team | `team u8, refused u8` (the answer to JoinTeam: the team now; refused when the chosen team was full) |
 
 - `actor` is the receiver's full authoritative state after command `ack_seq`:
-  - Movement: origin, velocity, flags (on ground, ducked), previous buttons.
+  - Movement: origin, velocity, flags (1 on ground, 2 ducked, 4 frozen, 8 helmet, 16 defuse kit, 32 night vision, 64 tactical shield, 128 shield raised), previous buttons.
   - Health, alive and frozen (freeze time: no moving or firing, ducking allowed).
   - The whole weapon loadout: current weapon, punch, timers, the previous attack/attack2 buttons, and per weapon the clip, reserve, spray count, reload end, accuracy state, kick direction and `alt` (silencer on).
 - `round`: `phase u8 (0 warmup, 1 freeze, 2 live, 3 bomb planted, 4 round end, 5 match end), time_left f32 (seconds left in the phase), score_t u8, score_ct u8, money u16, can_buy u8, has_bomb u8, [bomb_origin vec3, bomb_yaw f32]` (the receiver's own money; the planted bomb, if any). While planted, `time_left` is the bomb timer, and clients play its beeps and LED blink from it.
-- `player` (38 bytes): `id, team, model, origin vec3, velocity vec3, yaw f32, pitch f32, flags u8 (1 ducked, 2 alive, 4 on ground, 8 reloading), weapon u8, death_seq u8`.
-- `item` (18 bytes, at most 64): `id u16, weapon u8, origin vec3, yaw f32`. A dropped gun or a flying grenade, drawn with that weapon's w_ model; the client moves each id smoothly between snapshots.
+- `player` (38 bytes): `id, team, model, origin vec3, velocity vec3, yaw f32, pitch f32, flags u8 (1 ducked, 2 alive, 4 on ground, 8 reloading, 16 tactical shield, 32 shield raised: held and player models, animations and the shield hitbox), weapon u8, death_seq u8`.
+- `item` (18 bytes, at most 64): `id u16, weapon u8, origin vec3, yaw f32`. A dropped gun or a flying grenade, drawn with that weapon's w_ model, or (weapon 255) a dropped tactical shield (`w_shield`); the client moves each id smoothly between snapshots.
 - `event`:
   - `1 Shot(player, weapon, alt u8, origin vec3, dir vec3)`. `alt` is a silenced M4A1 shot or a knife stab, so others hear the right sound; `origin`/`dir` are the bullet ray (eye and spread-applied direction), so others draw its tracer, hole and puff.
-  - `2 Hit(attacker, victim, group i8, damage f32)`
+  - `2 Hit(attacker, victim, group i8, damage f32)`. Group 8 is the tactical shield: no damage, a metal ricochet.
   - `3 Kill(killer, victim, weapon, headshot)`. For a fall, `killer == victim` and `weapon = 255`.
   - `4 RoundStart`, `5 RoundLive` (freeze time is over).
   - `6 RoundEnd(winner u8 (0 T, 1 CT, 2 draw), reason u8)`. Reasons: 0 eliminated, 1 time ran out, 2 bomb exploded, 3 bomb defused, 4 game commencing, 5 draw.

@@ -50,11 +50,14 @@ pub fn used_files(files: &[SourceFile], weapons: &[WeaponDef]) -> Result<Vec<Sou
     let mut sorted: Vec<&SourceFile> = files.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
     let mut model_names: Vec<String> = sim::player::PLAYER_MODELS.iter().map(|s| s.to_string()).collect();
-    let mut sounds: Vec<String> = Vec::new();
+    // The dropped tactical shield, and CS HitShield's ricochets.
+    model_names.push(sim::weapons::SHIELD_WORLD_MODEL.to_string());
+    let mut sounds: Vec<String> = vec!["weapons/ric_metal-1.wav".into(), "weapons/ric_metal-2.wav".into()];
     for w in weapons {
         model_names.extend([w.view_model.to_lowercase(), w.player_model.to_lowercase()]);
         model_names.extend(w.world_model.as_ref().map(|m| m.to_lowercase())); // dropped guns
         model_names.extend(w.bomb.as_ref().map(|b| b.planted_model.to_lowercase())); // the planted C4
+        model_names.extend(w.shield.iter().flat_map(|s| [s.view_model.to_lowercase(), s.player_model.to_lowercase()])); // held with the shield
         for s in [w.sounds.clone(), w.mode(true).sounds.clone()] {
             sounds.extend(s.fire.iter().chain(&s.hit).chain(&s.hit_wall).chain(&s.empty).map(|p| p.replace('\\', "/").to_lowercase()));
         }

@@ -84,7 +84,8 @@
     "hegrenade",
     "smokegrenade",
     "defuser",
-    "nvg"
+    "nvg",
+    "shield"
    ]
   }
  ],
@@ -1192,6 +1193,20 @@
     [
      "Description",
      "Nightvision goggles which allow the user to see more effectively in dark areas."
+    ]
+   ]
+  },
+  "shield": {
+   "label": "Tactical Shield",
+   "picture": "shield",
+   "stats": [
+    [
+     "Price",
+     "$2200"
+    ],
+    [
+     "Description",
+     "Barrier-type shield for street tactics and intervention."
     ]
    ]
   }

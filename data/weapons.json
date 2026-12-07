@@ -174,6 +174,21 @@
           "backstab": 3,
           "armor_ratio": 0.85
         }
+      },
+      "shield": {
+        "view_model": "v_shield_knife.mdl",
+        "player_model": "p_shield_knife.mdl",
+        "sequences": {
+          "idle": "idle",
+          "draw": "deploy",
+          "reload": null,
+          "shoot": [
+            "hit"
+          ]
+        },
+        "up": "shield_up",
+        "down": "shield_down",
+        "idle_up": "shield_idle"
       }
     },
     {
@@ -333,6 +348,23 @@
           "armor_ratio": 0.525,
           "penetration": 1
         }
+      },
+      "shield": {
+        "view_model": "v_shield_glock18.mdl",
+        "player_model": "p_shield_glock18.mdl",
+        "sequences": {
+          "idle": "idle1",
+          "draw": "draw",
+          "reload": "reload",
+          "shoot": [
+            "shoot1",
+            "shoot2"
+          ],
+          "shoot_empty": "shoot_empty"
+        },
+        "up": "shield_up",
+        "down": "shield_down",
+        "idle_up": "shield_idle"
       }
     },
     {
@@ -497,6 +529,23 @@
           "armor_ratio": 0.5,
           "penetration": 1
         }
+      },
+      "shield": {
+        "view_model": "v_shield_usp.mdl",
+        "player_model": "p_shield_usp.mdl",
+        "sequences": {
+          "idle": "idle1",
+          "draw": "draw",
+          "reload": "reload",
+          "shoot": [
+            "shoot1",
+            "shoot2"
+          ],
+          "shoot_empty": "shoot_empty"
+        },
+        "up": "shield_up",
+        "down": "shield_down",
+        "idle_up": "shield_idle"
       }
     },
     {
@@ -583,6 +632,23 @@
         },
         "armor_ratio": 0.625,
         "penetration": 1
+      },
+      "shield": {
+        "view_model": "v_shield_p228.mdl",
+        "player_model": "p_shield_p228.mdl",
+        "sequences": {
+          "idle": "idle1",
+          "draw": "draw",
+          "reload": "reload",
+          "shoot": [
+            "shoot1",
+            "shoot2"
+          ],
+          "shoot_empty": "shoot_empty"
+        },
+        "up": "shield_up",
+        "down": "shield_down",
+        "idle_up": "shield_idle"
       }
     },
     {
@@ -669,6 +735,23 @@
         },
         "armor_ratio": 0.75,
         "penetration": 2
+      },
+      "shield": {
+        "view_model": "v_shield_deagle.mdl",
+        "player_model": "p_shield_deagle.mdl",
+        "sequences": {
+          "idle": "idle1",
+          "draw": "draw",
+          "reload": "reload",
+          "shoot": [
+            "shoot1",
+            "shoot2"
+          ],
+          "shoot_empty": "shoot_empty"
+        },
+        "up": "shield_up",
+        "down": "shield_down",
+        "idle_up": "shield_idle"
       }
     },
     {
@@ -851,6 +934,23 @@
         },
         "armor_ratio": 0.75,
         "penetration": 1
+      },
+      "shield": {
+        "view_model": "v_shield_fiveseven.mdl",
+        "player_model": "p_shield_fiveseven.mdl",
+        "sequences": {
+          "idle": "idle1",
+          "draw": "draw",
+          "reload": "reload",
+          "shoot": [
+            "shoot1",
+            "shoot2"
+          ],
+          "shoot_empty": "shoot_empty"
+        },
+        "up": "shield_up",
+        "down": "shield_down",
+        "idle_up": "shield_idle"
       }
     },
     {
@@ -3263,6 +3363,22 @@
           "weapons/debris2.wav",
           "weapons/debris3.wav"
         ]
+      },
+      "shield": {
+        "view_model": "v_shield_hegrenade.mdl",
+        "player_model": "p_shield_hegrenade.mdl",
+        "sequences": {
+          "idle": "idle1",
+          "draw": "draw",
+          "reload": null,
+          "shoot": [
+            "throw"
+          ],
+          "pullpin": "pullpin"
+        },
+        "up": "shield_up",
+        "down": "shield_down",
+        "idle_up": "shield_idle"
       }
     },
     {
@@ -3321,6 +3437,22 @@
           "weapons/flashbang-1.wav",
           "weapons/flashbang-2.wav"
         ]
+      },
+      "shield": {
+        "view_model": "v_shield_flashbang.mdl",
+        "player_model": "p_shield_flashbang.mdl",
+        "sequences": {
+          "idle": "idle1",
+          "draw": "draw",
+          "reload": null,
+          "shoot": [
+            "throw"
+          ],
+          "pullpin": "pullpin"
+        },
+        "up": "shield_up",
+        "down": "shield_down",
+        "idle_up": "shield_idle"
       }
     },
     {
@@ -3377,6 +3509,22 @@
         "explode": [
           "weapons/sg_explode.wav"
         ]
+      },
+      "shield": {
+        "view_model": "v_shield_smokegrenade.mdl",
+        "player_model": "p_shield_smokegrenade.mdl",
+        "sequences": {
+          "idle": "idle1",
+          "draw": "draw",
+          "reload": null,
+          "shoot": [
+            "throw"
+          ],
+          "pullpin": "pullpin"
+        },
+        "up": "shield_up",
+        "down": "shield_down",
+        "idle_up": "shield_idle"
       }
     },
     {

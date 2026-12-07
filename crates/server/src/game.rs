@@ -9,9 +9,9 @@ use sim::playeranim::{death_sequence, AnimInput, AnimScratch, PlayerAnim, DEATH_
 use sim::pmove::{TICK_DT, TICK_RATE};
 use sim::solids::WithPlayers;
 use crate::rules::{Action, Rules, BUY_TICKS, KILL_REWARD, MAX_MONEY, START_MONEY};
-use sim::protocol::{buy, end, item_sound, phase, team, ClientMsg, GameEvent, ItemSnap, PlayerSnap, MAX_ITEMS, RoundInfo, ScoreEntry, ServerMsg, Snapshot, MAX_NAME, MAX_PLAYERS, SKINS, SNAPSHOT_EVERY, VERSION};
+use sim::protocol::{buy, end, item_sound, phase, team, ClientMsg, GameEvent, ItemSnap, PlayerSnap, MAX_ITEMS, SHIELD_ITEM, RoundInfo, ScoreEntry, ServerMsg, Snapshot, MAX_NAME, MAX_PLAYERS, SKINS, SNAPSHOT_EVERY, VERSION};
 use sim::trace::{Collide, Hull};
-use sim::weapons::{slot, Ammo, GrenadeKind, WeaponDef, GRENADE_FUSE};
+use sim::weapons::{anim_ext, slot, Ammo, GrenadeKind, WeaponDef, GRENADE_FUSE, SHIELD_PRICE};
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
@@ -35,7 +35,11 @@ const GRAVITY: f32 = 800.0;
 /// packed with it, and is picked up by touching it once it has landed.
 struct Item {
     id: u16,
+    /// The weapon definition, unless this is a tactical shield (`shield`; `def` is then unused).
     def: usize,
+    shield: bool,
+    /// CS `SetCantBePickedUpByUser`: this player can't take it before this tick.
+    ignore: Option<(u8, u32)>,
     clip: u32,
     alt: bool,
     ammo: u32,
@@ -192,6 +196,9 @@ struct History {
     ducked: bool,
     alive: bool,
     weapon: usize,
+    /// `Loadout::shield` / `shield_up`.
+    shield: bool,
+    shield_up: bool,
     anim: PlayerAnim,
 }
 
@@ -399,8 +406,14 @@ impl Game {
             return self.buy(id, item).map(|text| ServerMsg::Notice { text });
         }
         if let ClientMsg::Drop = m {
-            let current = self.players.get(&id).filter(|p| p.actor.alive)?.actor.loadout.current;
-            self.drop_weapon(id, current, false);
+            let l = &self.players.get(&id).filter(|p| p.actor.alive)?.actor.loadout;
+            // CS DropPlayerItem: the shield goes first, unless the C4 is in hand.
+            if l.shield && self.a.defs[l.current].bomb.is_none() {
+                self.drop_shield(id);
+            } else {
+                let current = l.current;
+                self.drop_weapon(id, current, false);
+            }
             return None;
         }
         if let ClientMsg::NightVision = m {
@@ -473,6 +486,10 @@ impl Game {
             _ => item_sound::WEAPON,
         };
         let mut replaced = None;
+        let mut shield = None; // Some(true): bought the shield; Some(false): a primary replaces it
+        // CS CanBuyThis: the shield and the Elites don't go together (refused silently).
+        let elites = |d: &WeaponDef| d.slot == slot::PISTOL && d.shield.is_none();
+        let has_elites = actor.loadout.in_slot(&a.defs, slot::PISTOL).is_some_and(|w| elites(&a.defs[w]));
         let r = match item {
             buy::VEST if actor.armor >= 100.0 => Err("You already have kevlar!".into()),
             buy::VEST => pay(650).map(|_| actor.armor = 100.0),
@@ -482,6 +499,10 @@ impl Game {
             buy::DEFUSER | buy::NVG if (if item == buy::NVG { actor.nvg } else { actor.defuser }) => Err("You already have one!".into()),
             buy::DEFUSER => pay(200).map(|_| actor.defuser = true),
             buy::NVG => pay(1250).map(|_| actor.nvg = true),
+            buy::SHIELD if p.team != team::CT => Err("You cannot buy this item!".into()),
+            buy::SHIELD if actor.loadout.shield => Err("You already have one!".into()),
+            buy::SHIELD if has_elites => Ok(()),
+            buy::SHIELD => pay(SHIELD_PRICE).map(|_| shield = Some(true)),
             buy::PRIMARY_AMMO..=buy::SECONDARY_AMMO_FULL => {
                 let s = if matches!(item, buy::PRIMARY_AMMO | buy::PRIMARY_AMMO_FULL) { slot::PRIMARY } else { slot::PISTOL };
                 let full = matches!(item, buy::PRIMARY_AMMO_FULL | buy::SECONDARY_AMMO_FULL);
@@ -506,6 +527,7 @@ impl Game {
             }
             i => match a.defs.get(i as usize) {
                 Some(d) if d.buy.is_some() && !d.buyable_by(p.team) => Err(format!("The \"{}\"\nis not available for your team to buy.", d.id)),
+                Some(d) if d.buy.is_some() && actor.loadout.shield && elites(d) => Ok(()),
                 Some(d) if d.buy.is_some() => {
                     let i = i as usize;
                     if let Some(ai) = d.ammo_index.filter(|_| d.grenade.is_some()) {
@@ -526,7 +548,13 @@ impl Game {
                     } else {
                         // A bought gun comes with a full magazine; the one it replaces is dropped
                         // (CS DropPlayerItem: thrown forward, the spare ammo stays with the player).
-                        pay(d.buy.as_ref().map_or(0, |b| b.price)).map(|_| replaced = actor.loadout.give(&a.defs, i))
+                        pay(d.buy.as_ref().map_or(0, |b| b.price)).map(|_| {
+                            // CS DropPrimary: a bought primary throws the shield away.
+                            if d.slot == slot::PRIMARY && actor.loadout.shield {
+                                shield = Some(false);
+                            }
+                            replaced = actor.loadout.give(&a.defs, i)
+                        })
                     }
                 }
                 _ => Err("You cannot buy this item!".into()),
@@ -539,6 +567,19 @@ impl Game {
         }
         if let Some((old, state)) = replaced {
             self.spawn_item(id, old, state.clip, state.alt, 0, false);
+        }
+        match shield {
+            Some(false) => self.drop_shield(id),
+            Some(true) => {
+                // CS BuyItem: DropPrimary, then GiveShield.
+                let primary = self.players.get(&id).and_then(|p| p.actor.loadout.in_slot(&a.defs, slot::PRIMARY));
+                if let Some(gun) = primary {
+                    self.drop_weapon(id, gun, false);
+                }
+                let p = self.players.get_mut(&id)?;
+                p.actor.loadout.set_shield(&a.defs, true, time_of(p.last_seq), &mut Vec::new());
+            }
+            None => {}
         }
         r.err()
     }
@@ -584,7 +625,18 @@ impl Game {
             self.items.remove(0);
         }
         self.next_item = self.next_item.wrapping_add(1);
-        self.items.push(Item { id: self.next_item, def, clip, alt, ammo, origin, velocity, yaw, on_ground: false, expires: self.tick + ITEM_STAY_TICKS });
+        self.items.push(Item { id: self.next_item, def, shield: false, ignore: None, clip, alt, ammo, origin, velocity, yaw, on_ground: false, expires: self.tick + ITEM_STAY_TICKS });
+    }
+
+    /// CS `DropShield`: thrown forward like a dropped gun (also on death), the weapon in hand
+    /// drawn again, and out of the dropper's reach for 2 s.
+    fn drop_shield(&mut self, id: u8) {
+        let Some(p) = self.players.get_mut(&id).filter(|p| p.actor.loadout.shield) else { return };
+        p.actor.loadout.set_shield(&self.a.defs, false, time_of(p.last_seq), &mut Vec::new());
+        self.spawn_item(id, 0, 0, false, 0, false);
+        if let Some(it) = self.items.last_mut() {
+            (it.shield, it.ignore) = (true, Some((id, self.tick + 2 * TICK_RATE)));
+        }
     }
 
     /// Dropped guns fall, expire, and go to the first living player touching them who has that
@@ -601,10 +653,21 @@ impl Game {
             let it = &self.items[i];
             let slot = a.defs[it.def].slot;
             let taker = it.on_ground.then(|| {
-                self.players.iter().find(|(_, p)| {
+                self.players.iter().find(|(&id, p)| {
                     let (o, half) = (p.actor.state.origin, Vec3::new(17.0, 17.0, if p.actor.state.ducked { 19.0 } else { 37.0 }));
-                    let allowed = a.defs[it.def].bomb.is_none() || p.team == team::T;
-                    allowed && p.actor.alive && p.team != team::SPEC && (it.origin - o).abs().cmple(half).all() && p.actor.loadout.in_slot(&a.defs, slot).is_none()
+                    let l = &p.actor.loadout;
+                    // The shield and the Elites don't go together; the shield takes the primary's place.
+                    let elites = l.in_slot(&a.defs, slot::PISTOL).is_some_and(|w| a.defs[w].shield.is_none());
+                    let allowed = if it.shield {
+                        // CS CWShield::Touch.
+                        !l.shield && l.in_slot(&a.defs, slot::PRIMARY).is_none() && !elites && l.arming(0.0).is_none() && it.ignore.is_none_or(|(who, until)| who != id || tick >= until)
+                    } else {
+                        let d = &a.defs[it.def];
+                        (d.bomb.is_none() || p.team == team::T)
+                            && l.in_slot(&a.defs, slot).is_none()
+                            && !(l.shield && (slot == slot::PRIMARY || (slot == slot::PISTOL && d.shield.is_none())))
+                    };
+                    allowed && p.actor.alive && p.team != team::SPEC && (it.origin - o).abs().cmple(half).all()
                 })
             });
             let Some((&id, _)) = taker.flatten() else {
@@ -612,7 +675,13 @@ impl Game {
                 continue;
             };
             let it = self.items.remove(i);
-            let l = &mut self.players.get_mut(&id).expect("found").actor.loadout;
+            let p = self.players.get_mut(&id).expect("found");
+            let l = &mut p.actor.loadout;
+            if it.shield {
+                l.set_shield(&a.defs, true, time_of(p.last_seq), &mut Vec::new());
+                self.events.push(GameEvent::Item { player: id, sound: item_sound::WEAPON });
+                continue;
+            }
             l.give(&a.defs, it.def);
             (l.weapons[it.def].clip, l.weapons[it.def].alt) = (it.clip, it.alt);
             if let Some(ai) = a.defs[it.def].ammo_index {
@@ -772,7 +841,7 @@ impl Game {
             ducked: near.ducked,
             on_ground: true, // advance-only
             reloading: false,
-            anim_ext: &self.a.defs[near.weapon].anim_ext,
+            anim_ext: anim_ext(&self.a.defs[near.weapon], near.shield, near.shield_up),
         };
         near.anim.pose(&self.a.models[p.model as usize], &input, scratch, out);
         true
@@ -803,7 +872,9 @@ impl Game {
                 ids.push(id);
             }
         }
-        let targets = ids.iter().zip(&bones).map(|(&id, b)| Target { id: id as usize, hitboxes: &self.a.models[self.players[&id].model as usize].hitboxes, bones: b });
+        // CS IsHittingShield: the shield hitbox counts while carried, unless the C4 is in hand.
+        let shielded = |id: u8| Self::history_at(&self.players[&id], t).is_some_and(|h| h.shield && self.a.defs[h.weapon].bomb.is_none());
+        let targets = ids.iter().zip(&bones).map(|(&id, b)| Target { id: id as usize, hitboxes: &self.a.models[self.players[&id].model as usize].hitboxes, bones: b, shield: shielded(id) });
         let c = self.a.defs[weapon].mode(alt).combat;
         let armor_ratio = c.armor_ratio;
         let mut hit = hitscan(&*self.a.world, targets, origin, dir, c.range);
@@ -831,6 +902,13 @@ impl Game {
         let victim = victim as u8;
         let variant = self.random();
         let Some(v) = self.players.get_mut(&victim) else { return };
+        if g == group::SHIELD {
+            // CS HitShield (also for teammates): a metal ricochet and sparks, no damage, and the
+            // view punch computed from the damage already zeroed: always 4 degrees up.
+            v.actor.loadout.punch.x = -4.0;
+            self.events.push(GameEvent::Hit { attacker: shooter, victim, group: g as i8, damage: 0.0 });
+            return;
+        }
         if v.team == shooter_team {
             return; // no friendly fire: teammates block bullets but take no damage
         }
@@ -861,7 +939,10 @@ impl Game {
         // CS PackDeadPlayerItems: the best gun (primary, else pistol) drops with its ammo.
         let a = Rc::clone(&self.a);
         let defs = &a.defs;
-        if let Some(gun) = self.players.get(&victim).and_then(|v| v.actor.loadout.in_slot(defs, slot::PRIMARY).or_else(|| v.actor.loadout.in_slot(defs, slot::PISTOL))) {
+        // With the shield, only the shield drops.
+        if self.players.get(&victim).is_some_and(|v| v.actor.loadout.shield) {
+            self.drop_shield(victim);
+        } else if let Some(gun) = self.players.get(&victim).and_then(|v| v.actor.loadout.in_slot(defs, slot::PRIMARY).or_else(|| v.actor.loadout.in_slot(defs, slot::PISTOL))) {
             self.drop_weapon(victim, gun, true);
         }
         if let Some(c4) = self.players.get(&victim).and_then(|v| v.actor.loadout.in_slot(defs, slot::C4)) {
@@ -1169,10 +1250,10 @@ impl Game {
                 ducked: s.ducked,
                 on_ground: s.on_ground,
                 reloading,
-                anim_ext: &self.a.defs[weapon].anim_ext,
+                anim_ext: anim_ext(&self.a.defs[weapon], p.actor.loadout.shield, p.actor.loadout.shield_up),
             };
             p.anim.advance(&self.a.models[p.model as usize], &input, TICK_DT);
-            p.history.push_back(History { tick, origin: s.origin, velocity: s.velocity, yaw: input.yaw, pitch: input.pitch, ducked: s.ducked, alive: p.actor.alive, weapon, anim: p.anim });
+            p.history.push_back(History { tick, origin: s.origin, velocity: s.velocity, yaw: input.yaw, pitch: input.pitch, ducked: s.ducked, alive: p.actor.alive, weapon, shield: p.actor.loadout.shield, shield_up: p.actor.loadout.shield_up, anim: p.anim });
             while p.history.len() > (MAX_UNLAG + 2) as usize {
                 p.history.pop_front();
             }
@@ -1198,6 +1279,8 @@ impl Game {
                     reloading: p.actor.loadout.weapons.get(p.actor.loadout.current).is_some_and(|w| w.reloading()),
                     weapon: p.actor.loadout.current as u8,
                     death_seq: p.death_seq,
+                    shield: p.actor.loadout.shield,
+                    shield_up: p.actor.loadout.shield_up,
                 })
                 .collect();
             let events = std::mem::take(&mut self.events);
@@ -1207,7 +1290,7 @@ impl Game {
             let bomb = self.bomb.as_ref().map(|b| (b.origin, b.yaw));
             let round = RoundInfo { phase: self.rules.phase, time_left: self.rules.time_left(self.tick), score: self.rules.score, money: 0, can_buy: false, bomb };
             let thrown = self.grenades.iter().map(|g| ItemSnap { id: g.id, weapon: g.def as u8, origin: g.origin, yaw: g.yaw });
-            let items: Vec<ItemSnap> = self.items.iter().map(|it| ItemSnap { id: it.id, weapon: it.def as u8, origin: it.origin, yaw: it.yaw }).chain(thrown).take(MAX_ITEMS).collect();
+            let items: Vec<ItemSnap> = self.items.iter().map(|it| ItemSnap { id: it.id, weapon: if it.shield { SHIELD_ITEM } else { it.def as u8 }, origin: it.origin, yaw: it.yaw }).chain(thrown).take(MAX_ITEMS).collect();
             for (&id, p) in &self.players {
                 let players = all.iter().filter(|s| s.id != id).cloned().collect();
                 let round = RoundInfo { money: p.money.min(u16::MAX as u32) as u16, can_buy: self.can_buy(p), ..round };
@@ -1715,6 +1798,42 @@ pub(crate) mod tests {
         assert!(!g.players[&ct].actor.alive, "the CT 250 units away dies");
         assert!(g.players[&t].actor.alive && g.players[&t].actor.health < 100.0, "the far terrorist is only hurt");
         assert!(ev.contains(&GameEvent::Kill { killer: ct, victim: ct, weapon: c4 as u8, headshot: false }));
+    }
+
+    #[test]
+    fn the_shield_replaces_the_primary_stops_bullets_and_drops_alone_on_death() {
+        let Some(a) = assets() else { return };
+        let mut g = Game::new(Rc::new(a));
+        let (t, ct) = (enter(&mut g, "t"), enter(&mut g, "ct"));
+        go_live(&mut g);
+        let usp = g.a.defs.iter().position(|d| d.id == "usp").unwrap();
+        g.players.get_mut(&ct).unwrap().money = 10000;
+        assert_eq!(g.buy(t, buy::SHIELD).as_deref(), Some("You cannot buy this item!"));
+        assert_eq!(g.buy(ct, buy::SHIELD), None);
+        let l = &g.players[&ct].actor.loadout;
+        assert!(l.shield && !l.owns(ak() as usize) && g.players[&ct].money == 10000 - SHIELD_PRICE, "the AK-47 is dropped for it");
+        assert_eq!(g.buy(ct, buy::SHIELD).as_deref(), Some("You already have one!"));
+        let m4 = g.a.defs.iter().position(|d| d.id == "m4a1").unwrap() as u8;
+        assert_eq!(g.buy(ct, m4), None);
+        assert!(!g.players[&ct].actor.loadout.shield && g.items.iter().any(|it| it.shield), "a bought primary throws the shield away");
+        assert_eq!(g.buy(ct, buy::SHIELD), None);
+
+        // The CT raises it facing the terrorist, who fires two shots at its chest.
+        let cmd = |id: u8, seq: u32, fire: bool| {
+            let c = aim_east(id, seq, t, fire);
+            if id == ct { PlayerCmd { weapon: usp as u8, buttons: if seq == 64 { buttons::ATTACK2 } else { 0 }, ..c } } else { c }
+        };
+        play(&mut g, 96, |id, s| cmd(id, s, false), &[t, ct], 0.0);
+        assert!(g.players[&ct].actor.loadout.shield_up);
+        let events = play(&mut g, 13, |id, s| cmd(id, s, true), &[t, ct], 0.0);
+        let hits: Vec<i8> = events.iter().filter_map(|e| if let GameEvent::Hit { victim, group, .. } = e { (*victim == ct).then_some(*group) } else { None }).collect();
+        assert!(!hits.is_empty() && hits.iter().all(|&h| h as i32 == group::SHIELD), "{hits:?}");
+        assert_eq!(g.players[&ct].actor.health, 100.0);
+
+        g.players.get_mut(&ct).unwrap().actor.damage(f32::INFINITY);
+        g.kill(ct, t, 0, 0, false, 0);
+        let shields = g.items.iter().filter(|it| it.shield).count();
+        assert!(shields == 2 && !g.items.iter().any(|it| !it.shield && it.def == usp), "only the shield drops");
     }
 
     #[test]

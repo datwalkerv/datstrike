@@ -45,7 +45,7 @@ const BUY = JSON.parse(buyMenuJson) as {
   items: Record<string, { label: string; picture: string; stats: [string, string][] }>;
 };
 /** `Engine::buy` codes for what isn't a weapon (`sim::protocol::buy`); weapons use their index. */
-const BUY_CODE: Record<string, number> = { primammo: 202, secammo: 203, vest: 204, vesthelm: 205, defuser: 206, nvg: 207 };
+const BUY_CODE: Record<string, number> = { primammo: 202, secammo: 203, vest: 204, vesthelm: 205, defuser: 206, nvg: 207, shield: 208 };
 const AMMO_PACK = { primary: 200, secondary: 201 };
 
 // ---- teams (protocol `team`: 0 T, 1 CT, 2 spectator, 255 auto) ----
@@ -495,7 +495,7 @@ function csCrosshair(weapon: string, clip: number, alt: number, speed: number, o
 /** Update the HUD from `Engine::hud()`: see crates/client/src/web/mod.rs for the layout. */
 /** `round`: `Engine::round_state()` when online, else null (offline practice has no rounds). */
 function drawHud(view: Hud, h: Float32Array | number[], weapon: string, now: number, spectating: boolean, round: Float32Array | null, watching: string) {
-  const [health, alive, clip, reserve, , , , , hit, respawnIn, alt, speed, onGround, ducked, zoomFov, sniper, armor, helmet, defuser, flash, progress, c4, nvg] = h;
+  const [health, alive, clip, reserve, , , , , hit, respawnIn, alt, speed, onGround, ducked, zoomFov, sniper, armor, helmet, defuser, flash, progress, c4, nvg, shieldUp] = h;
   hud.flash.style.opacity = String(flash);
   hud.nvg.hidden = !(nvg > 0);
   // CS BarTime: planting or defusing.
@@ -522,7 +522,7 @@ function drawHud(view: Hud, h: Float32Array | number[], weapon: string, now: num
             ? `Spectating ${watching} · click for the next teammate`
             : "You died · wait for the next round",
     );
-  hud.crosshair.hidden = !alive || scoped;
+  hud.crosshair.hidden = !alive || scoped || shieldUp > 0; // CS UpdateShieldCrosshair
   const dpr = canvas.width / canvas.clientWidth;
   const dt = Math.min(0.1, Math.max(0, (now - xh.last) / 1000));
   xh.last = now;
@@ -693,7 +693,7 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
   const buyable = (id: string, team: number) => {
     const d = weaponDefs.find((w) => w.id === id);
     if (d) return !!d.buy && (!d.buy.team || d.buy.team === (team ? "ct" : "t"));
-    return id !== "defuser" || team === 1;
+    return !["defuser", "shield"].includes(id) || team === 1; // CT-only equipment
   };
   const buyCategory = (m: (typeof BUY.menus)[number]) => {
     const [team, money] = [engine.net_team(), engine.round_state()[4]];
