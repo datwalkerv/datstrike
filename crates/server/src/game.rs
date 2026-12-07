@@ -9,7 +9,7 @@ use sim::playeranim::{death_sequence, AnimInput, AnimScratch, PlayerAnim, DEATH_
 use sim::pmove::{TICK_DT, TICK_RATE};
 use sim::solids::WithPlayers;
 use crate::rules::{Action, Rules, BUY_TICKS, KILL_REWARD, MAX_MONEY, START_MONEY};
-use sim::protocol::{buy, end, item_sound, phase, team, ClientMsg, GameEvent, ItemSnap, PlayerSnap, MAX_ITEMS, SHIELD_ITEM, RoundInfo, ScoreEntry, ServerMsg, Snapshot, MAX_NAME, MAX_PLAYERS, SKINS, SNAPSHOT_EVERY, VERSION};
+use sim::protocol::{buy, chat, end, item_sound, phase, team, ClientMsg, GameEvent, ItemSnap, PlayerSnap, MAX_ITEMS, SHIELD_ITEM, RoundInfo, ScoreEntry, ServerMsg, Snapshot, MAX_NAME, MAX_PLAYERS, SKINS, SNAPSHOT_EVERY, VERSION};
 use sim::trace::{Collide, Hull};
 use sim::weapons::{anim_ext, slot, Ammo, GrenadeKind, WeaponDef, GRENADE_FUSE, SHIELD_PRICE};
 use std::collections::{BTreeMap, VecDeque};
@@ -227,6 +227,8 @@ struct Player {
     /// Night vision switched on (CS `m_bNightVisionOn`), and the tick the next toggle is allowed.
     nvg_on: bool,
     nvg_next: u32,
+    /// CS `m_flLastTalk` as the tick the next chat message is allowed.
+    talk_next: u32,
 }
 
 pub struct Game {
@@ -247,6 +249,8 @@ pub struct Game {
     c4_guy: usize,
     /// Centre messages for single players, sent with the next tick.
     notices: Vec<(u8, String)>,
+    /// Chat lines per receiver, sent with the next tick.
+    chats: Vec<(u8, ServerMsg)>,
     /// CS `mp_startmoney`: money at join and at a match restart (a room setting).
     pub start_money: u32,
 }
@@ -269,7 +273,7 @@ fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
 impl Game {
     /// `a` is shared by every room on the server.
     pub fn new(a: Rc<Assets>) -> Game {
-        Game { a, players: BTreeMap::new(), tick: 0, events: Vec::new(), rng: 0x1234_5678, spawn_cursor: [0, 0], scratch: AnimScratch::default(), bones: Vec::new(), rules: Rules::default(), items: Vec::new(), grenades: Vec::new(), next_item: 0, bomb: None, c4_guy: 0, notices: Vec::new(), start_money: START_MONEY }
+        Game { a, players: BTreeMap::new(), tick: 0, events: Vec::new(), rng: 0x1234_5678, spawn_cursor: [0, 0], scratch: AnimScratch::default(), bones: Vec::new(), rules: Rules::default(), items: Vec::new(), grenades: Vec::new(), next_item: 0, bomb: None, c4_guy: 0, notices: Vec::new(), chats: Vec::new(), start_money: START_MONEY }
     }
 
     pub fn player_count(&self) -> usize {
@@ -347,6 +351,7 @@ impl Game {
                 money: self.start_money,
                 nvg_on: false,
                 nvg_next: 0,
+                talk_next: 0,
             },
         );
         Ok((id, ServerMsg::Welcome { id, team, tick: self.tick, room: String::new() }))
@@ -426,9 +431,13 @@ impl Game {
             self.toggle_nvg(id);
             return None;
         }
+        if let ClientMsg::Say { team, text } = &m {
+            self.say(id, *team, text);
+            return None;
+        }
         let p = self.players.get_mut(&id)?;
         match m {
-            ClientMsg::Hello { .. } | ClientMsg::Rename { .. } | ClientMsg::JoinTeam { .. } | ClientMsg::Buy { .. } | ClientMsg::Drop | ClientMsg::NightVision | ClientMsg::ListRooms { .. } => None,
+            ClientMsg::Hello { .. } | ClientMsg::Rename { .. } | ClientMsg::JoinTeam { .. } | ClientMsg::Buy { .. } | ClientMsg::Drop | ClientMsg::NightVision | ClientMsg::ListRooms { .. } | ClientMsg::Say { .. } => None,
             ClientMsg::Ping { client_time, rtt_ms } => {
                 p.ping_ms = rtt_ms;
                 Some(ServerMsg::Pong { client_time })
@@ -927,6 +936,47 @@ impl Game {
         }
     }
 
+    /// CS `Host_Say` / `SendSayMessage`: at most one message per 0.66 s (the wait starts even for an
+    /// empty one); team chat reaches teammates only; the living and the dead (spectators count as
+    /// dead) don't hear each other; the sender always gets their own line.
+    fn say(&mut self, id: u8, team_only: bool, raw: &str) {
+        let tick = self.tick;
+        let Some(p) = self.players.get_mut(&id) else { return };
+        if tick < p.talk_next {
+            return;
+        }
+        p.talk_next = tick + TICK_RATE * 66 / 100;
+        let text: String = raw.chars().filter(|c| !c.is_control()).collect();
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let dead = !p.actor.alive || p.team == team::SPEC;
+        let format = match (team_only, p.team, dead) {
+            (_, team::SPEC, _) if team_only => chat::SPEC,
+            (true, team::CT, false) => chat::CT,
+            (true, team::CT, true) => chat::CT_DEAD,
+            (true, _, false) => chat::T,
+            (true, _, true) => chat::T_DEAD,
+            (false, team::SPEC, _) => chat::ALL_SPEC,
+            (false, _, true) => chat::ALL_DEAD,
+            (false, _, false) => chat::ALL,
+        };
+        // CS: `text[128]` holds the message, "\n", NUL and room for the localization key.
+        let mut limit = 128 - 3 - chat::KEYS[format as usize].len();
+        while !text.is_char_boundary(limit.min(text.len())) {
+            limit -= 1;
+        }
+        let msg = ServerMsg::Chat { format, team: p.team, name: p.name.clone(), text: text[..limit.min(text.len())].to_string() };
+        let sender_team = p.team;
+        for (&r, q) in &self.players {
+            let q_dead = !q.actor.alive || q.team == team::SPEC;
+            if r == id || ((!team_only || q.team == sender_team) && q_dead == dead) {
+                self.chats.push((r, msg.clone()));
+            }
+        }
+    }
+
     /// CS `nightvision`: living players only, at most every 0.3 s (the wait starts even without
     /// the goggles); everyone near hears it switch.
     fn toggle_nvg(&mut self, id: u8) {
@@ -1293,6 +1343,7 @@ impl Game {
             for (id, text) in self.notices.drain(..) {
                 out.push((id, ServerMsg::Notice { text }));
             }
+            out.append(&mut self.chats);
             let bomb = self.bomb.as_ref().map(|b| (b.origin, b.yaw));
             let round = RoundInfo { phase: self.rules.phase, time_left: self.rules.time_left(self.tick), score: self.rules.score, money: 0, can_buy: false, bomb };
             let thrown = self.grenades.iter().map(|g| ItemSnap { id: g.id, weapon: g.def as u8, origin: g.origin, yaw: g.yaw });
@@ -1752,6 +1803,43 @@ pub(crate) mod tests {
         g.players.get_mut(&t).unwrap().actor.damage(f32::INFINITY);
         g.kill(t, ct, 0, 0, false, 0);
         assert!(!g.players[&t].nvg_on);
+    }
+
+    #[test]
+    fn chat_follows_cs_team_and_dead_rules_and_flood_limit() {
+        let Some(a) = assets() else { return };
+        let mut g = Game::new(Rc::new(a));
+        let (t, ct, t2) = (enter(&mut g, "t"), enter(&mut g, "ct"), enter(&mut g, "t2"));
+        go_live(&mut g);
+        let spec = g.join(&hello("spec")).unwrap().0;
+        let said = |g: &mut Game, id: u8, team: bool, text: &str| {
+            g.tick += TICK_RATE;
+            g.message(id, ClientMsg::Say { team, text: text.into() });
+            let mut got: Vec<(u8, u8, String)> = g.chats.drain(..).map(|(r, m)| match m {
+                ServerMsg::Chat { format, text, .. } => (r, format, text),
+                _ => unreachable!(),
+            }).collect();
+            got.sort();
+            got
+        };
+        let s = |t: &str| t.to_string();
+        assert_eq!(said(&mut g, t, false, "  hi\u{7} "), [(t, chat::ALL, s("hi")), (ct, chat::ALL, s("hi")), (t2, chat::ALL, s("hi"))], "the living hear it; the spectator doesn't");
+        assert_eq!(said(&mut g, t, true, "rush"), [(t, chat::T, s("rush")), (t2, chat::T, s("rush"))]);
+        assert_eq!(said(&mut g, ct, true, "x"), [(ct, chat::CT, s("x"))], "no teammates: only the sender");
+        assert_eq!(said(&mut g, spec, false, "gg"), [(spec, chat::ALL_SPEC, s("gg"))], "the living don't hear spectators");
+        assert_eq!(said(&mut g, spec, true, "gg"), [(spec, chat::SPEC, s("gg"))]);
+        g.players.get_mut(&t2).unwrap().actor.alive = false;
+        assert_eq!(said(&mut g, t2, false, "ugh"), [(t2, chat::ALL_DEAD, s("ugh")), (spec, chat::ALL_DEAD, s("ugh"))]);
+        assert_eq!(said(&mut g, t2, true, "ugh"), [(t2, chat::T_DEAD, s("ugh"))], "team chat: dead teammates only");
+        assert!(said(&mut g, t, false, "   ").is_empty(), "empty");
+        g.tick += TICK_RATE;
+        g.message(t, ClientMsg::Say { team: false, text: "a".into() });
+        g.tick += TICK_RATE * 66 / 100 - 1;
+        g.message(t, ClientMsg::Say { team: false, text: "b".into() });
+        assert_eq!(g.chats.len(), 2, "the second message is inside 0.66 s");
+        g.chats.clear();
+        let long = said(&mut g, t, false, &"é".repeat(100));
+        assert_eq!(long[0].2.len(), 108, "cut to CS's 108 bytes (54 two-byte chars)");
     }
 
     #[test]

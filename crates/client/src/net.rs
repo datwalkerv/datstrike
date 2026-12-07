@@ -46,6 +46,8 @@ pub struct Net {
     team_refused: bool,
     /// Centre-screen messages from the server (`ServerMsg::Notice`), not yet shown.
     notices: Vec<String>,
+    /// Chat lines (`ServerMsg::Chat`: format, sender team, name, text), not yet shown.
+    chat: Vec<(u8, u8, String, String)>,
     /// Round state from the newest snapshot (phase, clock, score, our money).
     pub round: RoundInfo,
 }
@@ -72,6 +74,7 @@ impl Net {
             you: None,
             team_refused: false,
             notices: Vec::new(),
+            chat: Vec::new(),
             round: RoundInfo::default(),
         }
     }
@@ -103,6 +106,7 @@ impl Net {
             }
             ServerMsg::Notice { text } => self.notices.push(text),
             ServerMsg::Rooms { .. } => {}
+            ServerMsg::Chat { format, team, name, text } => self.chat.push((format, team, name, text)),
         }
         Ok(())
     }
@@ -188,6 +192,19 @@ impl Net {
 
     pub fn take_notices(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notices)
+    }
+
+    pub fn take_chat(&mut self) -> Vec<(u8, u8, String, String)> {
+        std::mem::take(&mut self.chat)
+    }
+
+    /// Chat (CS `say`, or `say_team` when `team`).
+    pub fn say(&mut self, team: bool, text: &str) {
+        let mut end = text.len().min(sim::protocol::MAX_SAY);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.outgoing.push(ClientMsg::Say { team, text: text[..end].to_string() }.encode());
     }
 
     /// Our team (`team::SPEC` until one is chosen, or before connecting).

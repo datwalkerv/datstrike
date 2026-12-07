@@ -1,4 +1,4 @@
-# DatStrike network protocol (version 10)
+# DatStrike network protocol (version 11)
 
 The code is in `crates/sim/src/protocol.rs`, the server in `crates/server`, and the client in `crates/client/src/net.rs` (the page owns the socket).
 
@@ -39,6 +39,7 @@ The code is in `crates/sim/src/protocol.rs`, the server in `crates/server`, and 
 | 7 | Drop | (none): drop the weapon in hand |
 | 8 | NightVision | (none): switch night vision on or off. Living owners only, at most every 0.3 s; answered with an Item event (sound 5 on, 6 off) |
 | 9 | ListRooms | `version u16`: sent instead of Hello on a fresh connection. Answered with Rooms (or Reject on a version mismatch), then the server closes the connection |
+| 10 | Say | `team u8, text str (≤ 127 bytes)`: chat, CS `say` (key Y) or `say_team` (key U, `team` 1). See Chat below |
 
 `cmd` = `forward i8, side i8` (move intent ×127), `yaw f32, pitch f32` (degrees), `buttons u8` (1 jump, 2 duck, 4 walk, 8 attack, 16 reload, 32 attack2: right click, the silencer toggle or knife stab, 64 use: defusing the bomb) and `weapon u8` (the weapon the player wants out). That's 12 bytes.
 
@@ -58,6 +59,7 @@ Commands are numbered: the commands in one Input have sequence numbers `first_se
 | 6 | Team | `team u8, refused u8` (the answer to JoinTeam: the team now; refused when the chosen team was full) |
 | 7 | Notice | `text str` (a centre-screen message, e.g. a buy refusal) |
 | 8 | Rooms | `count u8, count × map str` (maps a new room can use), `count u8, count × (code str, name str, map str, players u8, max u8, phase u8)` (public rooms only) |
+| 9 | Chat | `format u8, team u8, name str, text str`: a chat line. `format` picks the CS `#Cstrike_Chat_*` string: 0 All, 1 AllDead, 2 AllSpec, 3 CT, 4 T, 5 CT_Dead, 6 T_Dead, 7 Spec; `team` is the sender's (colours the name) |
 
 - `actor` is the receiver's full authoritative state after command `ack_seq`:
   - Movement: origin, velocity, flags (1 on ground, 2 ducked, 4 frozen, 8 helmet, 16 defuse kit, 32 night vision, 64 tactical shield, 128 shield raised), previous buttons.
@@ -112,6 +114,17 @@ Measured size: a snapshot for a 10-player game (own actor, 9 players, 4 events) 
   - Money (CS values, capped at $16000): $800 start, kill $300, win $3250 ($3500 for the bomb), loss $1400 + $500 per further loss (at most $3400), +$800 to Ts who planted and lost.
   - Halftime after 15 rounds: teams swap, money resets. First to 16 wins; at 15–15 it's a draw. The final result shows for 10 s, then a new match.
   - Spawns: T players use `info_player_deathmatch` and CT players `info_player_start`.
+
+## Chat
+
+Follows ReGameDLL `Host_Say`:
+- At most one message per 0.66 s per player. The wait starts even when the message is dropped as empty.
+- Control characters are stripped and the text is trimmed; empty text is dropped. It's cut to `125 − len(format key)` bytes (108 for `#Cstrike_Chat_All`).
+- Team chat (`say_team`) reaches teammates only.
+- The living and the dead don't hear each other. Spectators count as dead.
+- The sender always gets their own line.
+
+The client draws it like CS's `CHudSayText`: 5 lines at the bottom left, the top one scrolling away every 5 s, names in their team colour and the rest in `con_color` (255 180 30). `misc/talk.wav` plays for each line. A grenade throw also adds the CS radio line `<name> (RADIO): Fire in the hole!` for the thrower's team (drawn by the client from the Throw event, with the radio sound instead of talk.wav).
 
 ## Rooms
 

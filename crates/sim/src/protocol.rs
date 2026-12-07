@@ -8,7 +8,7 @@ use crate::pmove::PlayerState;
 use formats::reader::Reader;
 use glam::{Vec2, Vec3};
 
-pub const VERSION: u16 = 10;
+pub const VERSION: u16 = 11;
 /// Largest message a client may send (the server drops the connection above this).
 pub const MAX_CLIENT_MESSAGE: usize = 4096;
 pub const MAX_NAME: usize = 24;
@@ -60,7 +60,27 @@ pub enum ClientMsg {
     /// Sent instead of `Hello` on a fresh connection: the server answers with `Rooms` (or
     /// `Reject` on a version mismatch) and closes.
     ListRooms { version: u16 },
+    /// Chat (CS `say`, key Y; `say_team`, key U): answered with `Chat` to each recipient.
+    Say { team: bool, text: String },
 }
+
+/// `ServerMsg::Chat` formats: CS `#Cstrike_Chat_*` (`cstrike_english.txt`).
+pub mod chat {
+    pub const ALL: u8 = 0;
+    pub const ALL_DEAD: u8 = 1;
+    pub const ALL_SPEC: u8 = 2;
+    pub const CT: u8 = 3;
+    pub const T: u8 = 4;
+    pub const CT_DEAD: u8 = 5;
+    pub const T_DEAD: u8 = 6;
+    pub const SPEC: u8 = 7;
+    /// `#Game_radio`: drawn by the client for radio messages (never sent in `Chat`).
+    pub const RADIO: u8 = 8;
+    /// The localization keys, by format: their length sets the CS text limit.
+    pub const KEYS: [&str; 8] = ["#Cstrike_Chat_All", "#Cstrike_Chat_AllDead", "#Cstrike_Chat_AllSpec", "#Cstrike_Chat_CT", "#Cstrike_Chat_T", "#Cstrike_Chat_CT_Dead", "#Cstrike_Chat_T_Dead", "#Cstrike_Chat_Spec"];
+}
+/// Longest chat text a client may send (the CS message-mode buffer).
+pub const MAX_SAY: usize = 127;
 
 /// A new room's settings (the server validates them).
 #[derive(Clone, Debug, PartialEq)]
@@ -287,6 +307,8 @@ pub enum ServerMsg {
     Notice { text: String },
     /// Answer to `ListRooms`: the maps a new room can use and the public rooms.
     Rooms { maps: Vec<String>, rooms: Vec<RoomInfo> },
+    /// A chat line: `format` (a `chat` value), the sender's team (colours the name) and name.
+    Chat { format: u8, team: u8, name: String, text: String },
 }
 
 // ---- writer ----
@@ -565,6 +587,11 @@ impl ClientMsg {
                 w.u8(9);
                 w.u16(*version);
             }
+            ClientMsg::Say { team, text } => {
+                w.u8(10);
+                w.bool(*team);
+                w.str(text);
+            }
         }
         w.0
     }
@@ -618,6 +645,7 @@ impl ClientMsg {
             7 => ClientMsg::Drop,
             8 => ClientMsg::NightVision,
             9 => ClientMsg::ListRooms { version: r.u16()? },
+            10 => ClientMsg::Say { team: r.bool()?, text: r.str(MAX_SAY)? },
             t => return Err(format!("unknown client message {t}")),
         };
         r.end()?;
@@ -790,6 +818,13 @@ impl ServerMsg {
                     w.u8(i.phase);
                 }
             }
+            ServerMsg::Chat { format, team, name, text } => {
+                w.u8(9);
+                w.u8(*format);
+                w.u8(*team);
+                w.str(name);
+                w.str(text);
+            }
             ServerMsg::Scores(list) => {
                 w.u8(5);
                 w.count(list.len());
@@ -891,6 +926,7 @@ impl ServerMsg {
                 }
                 ServerMsg::Rooms { maps, rooms }
             }
+            9 => ServerMsg::Chat { format: r.u8()?, team: r.u8()?, name: r.str(255)?, text: r.str(255)? },
             t => return Err(format!("unknown server message {t}")),
         };
         r.end()?;
@@ -951,6 +987,7 @@ mod tests {
             ClientMsg::Drop,
             ClientMsg::NightVision,
             ClientMsg::ListRooms { version: VERSION },
+            ClientMsg::Say { team: true, text: "rush b ünï".into() },
         ];
         let snap = Snapshot {
             tick: 4000,
@@ -988,6 +1025,7 @@ mod tests {
             ServerMsg::Notice { text: "You have insufficient funds!".into() },
             ServerMsg::Rooms { maps: vec!["de_dust2".into()], rooms: vec![RoomInfo { code: "K7QX2".into(), name: "Test".into(), map: "de_dust2".into(), players: 1, max: 4, phase: phase::LIVE }] },
             ServerMsg::Rooms { maps: vec![], rooms: vec![] },
+            ServerMsg::Chat { format: chat::T_DEAD, team: team::T, name: "a".into(), text: "hi".into() },
         ];
         (client, server)
     }

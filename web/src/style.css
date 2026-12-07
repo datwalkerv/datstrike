@@ -123,6 +123,9 @@ table.rooms tr.full { color: var(--muted); cursor: not-allowed; }
 #dead { position: absolute; top: 30%; width: 100%; text-align: center; font-size: 16px; color: rgb(255 160 0); text-shadow: 0 1px 2px #000; }
 
 /* Death notices (deathmsg.cpp): top right, names in team colours around the weapon icon. */
+#chat { position: absolute; white-space: pre; text-shadow: 1px 1px 0 #000; color: rgb(255 180 30); }
+#chat label { display: flex; pointer-events: auto; }
+#chat input { flex: 1; font: inherit; color: inherit; background: none; border: 0; padding: 0; outline: none; text-shadow: inherit; caret-color: rgb(255 180 30); min-width: 20em; }
 #feed { position: absolute; top: 34px; right: 12px; margin: 0; padding: 0; list-style: none;
   display: flex; flex-direction: column; align-items: flex-end; gap: 4px; font-size: 13px; }
 #feed li { display: flex; align-items: center; gap: 6px; text-shadow: 0 1px 1px #000; }

@@ -94,7 +94,7 @@ export class Input {
   }
 
   /** Let go of every key, button and pending mouse movement. */
-  private release() {
+  release() {
     this.held = this.tapped = this.dx = this.dy = 0;
   }
 

@@ -112,6 +112,8 @@ pub struct Engine {
     feed: Vec<String>,
     /// Centre-screen announcements not yet shown ("Terrorists Win!").
     center: Vec<String>,
+    /// Chat lines not yet shown by the page (JSON `{format, team, name, text}`).
+    chat: Vec<String>,
     /// The teammate watched while dead (online, during rounds).
     spectating: Option<u8>,
     /// Buttons held last frame (edge detection for spectator clicks).
@@ -222,6 +224,7 @@ impl Engine {
             remote_snaps: Vec::new(),
             feed: Vec::new(),
             center: Vec::new(),
+            chat: Vec::new(),
             spectating: None,
             last_buttons: 0,
             dead_time: 0.0,
@@ -606,6 +609,18 @@ impl Engine {
         std::mem::take(&mut self.feed)
     }
 
+    /// Chat lines since the last call, each JSON `{format (sim::protocol::chat), team, name, text}`.
+    pub fn take_chat(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.chat)
+    }
+
+    /// Send a chat message (key Y: all, key U: `team`).
+    pub fn say(&mut self, team: bool, text: String) {
+        if let Some(net) = &mut self.net {
+            net.say(team, &text);
+        }
+    }
+
     /// [health, alive, clip (-1: no ammo), reserve, reloading, crosshair gap (canvas px), kills, headshots,
     ///  hit marker 0..1, seconds to respawn, alt mode, horizontal speed, on ground, ducked,
     ///  zoom FOV (90: unzoomed), the weapon has a sniper scope, armor, helmet, defuse kit,
@@ -774,6 +789,13 @@ impl Engine {
             _ => self.bomb_elapsed = None,
         }
         self.center.extend(net.take_notices());
+        for (format, team, name, text) in net.take_chat() {
+            // CS CHudSayText::SayTextPrint plays this for every line.
+            if let Some(a) = &mut self.audio {
+                a.play("misc/talk.wav", None, 1.0);
+            }
+            self.chat.push(serde_json::json!({ "format": format, "team": team, "name": name, "text": text }).to_string());
+        }
         let me = net.id();
         let mut shots = Vec::new();
         for e in net.take_events() {
@@ -854,12 +876,15 @@ impl Engine {
                     if Some(player) != me {
                         self.scene.remote_throw(player);
                     }
-                    // CS: the thrower's team hears it on the radio (not for the C4's arming).
+                    // CS: the thrower's team hears it on the radio and reads it in the chat
+                    // (Radio("%!MRAD_FIREINHOLE", "#Fire_in_the_hole")); not for the C4's arming.
                     let grenade = self.defs.get(weapon as usize).is_some_and(|d| d.grenade.is_some());
                     if grenade && net.team_of(player) == me.and_then(|m| net.team_of(m)) {
                         if let Some(a) = &mut self.audio {
                             a.play("radio/ct_fireinhole.wav", None, 1.0);
                         }
+                        let (name, team) = (net.name_of(player), net.team_of(player));
+                        self.chat.push(serde_json::json!({ "format": sim::protocol::chat::RADIO, "team": team, "name": name, "text": "Fire in the hole!" }).to_string());
                     }
                 }
                 GameEvent::Bounce { weapon, origin } => {

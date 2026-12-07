@@ -5,6 +5,7 @@ import * as assets from "./assets";
 import * as config from "./settings";
 import { menuSounds } from "./menu-sounds";
 import { Hud, TEAM_RGB, type KillEntry } from "./hud";
+import { Chat, type ChatLine } from "./chat";
 import { tgaCanvas } from "./tga";
 import type { ServerEntry } from "../api/servers";
 import weaponsJson from "../../data/weapons.json?raw";
@@ -93,6 +94,7 @@ function vgui(name: string, tint?: string): HTMLCanvasElement {
 }
 // The HUD sprite sheets load at boot alongside the engine.
 const hudReady = Hud.load(hud.sprites, hud.feed);
+const chat = new Chat($("chat"));
 
 let settings = config.load();
 const input = new Input(canvas);
@@ -393,7 +395,7 @@ const ACTION_LABELS: Record<config.Action, string> = {
   JUMP: "Jump", DUCK: "Crouch", WALK: "Walk", RELOAD: "Reload", USE: "Use (defuse)",
 };
 /** Key codes reserved by the game UI. */
-const RESERVED = new Set(["Escape", "Tab", "Backquote", "KeyV", "KeyP", "KeyB", "KeyG", "KeyN", "KeyQ", "KeyM", "KeyF", "Comma", "Period", ...[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `Digit${n}`)]);
+const RESERVED = new Set(["Escape", "Tab", "Backquote", "KeyV", "KeyP", "KeyB", "KeyG", "KeyN", "KeyY", "KeyU", "KeyQ", "KeyM", "KeyF", "Comma", "Period", ...[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `Digit${n}`)]);
 const keyName = (code: string) => code.replace(/^Key|^Digit/, "").replace(/(Left|Right)$/, " $1");
 
 function drawBinds() {
@@ -813,7 +815,23 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
   // Keys the browser keeps for itself outside fullscreen (Ctrl+W) ask before leaving a game.
   addEventListener("beforeunload", (e) => quitting || e.preventDefault());
   let pausedAt = 0;
+  // Chat message mode (CS messagemode / messagemode2): the text box keeps the keyboard, so its keys
+  // never reach the game's handlers; the mouse still looks and fires.
+  chat.input.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Tab") e.preventDefault();
+    if (e.key === "Enter") {
+      const text = chat.input.value.trim();
+      if (text) engine.say(chat.team === true, text);
+      chat.close();
+    }
+    if (e.key === "Escape") chat.close();
+  });
+  chat.input.addEventListener("keyup", (e) => e.stopPropagation());
+  // A click while the mouse is locked would otherwise take the focus away from the text box.
+  chat.input.addEventListener("blur", () => chat.team !== null && input.locked && setTimeout(() => chat.input.focus()));
   document.addEventListener("pointerlockchange", () => {
+    if (!input.locked) chat.close();
     if (input.locked) show(null);
     else if (current === "game") (show("pause"), (pausedAt = performance.now()));
   });
@@ -825,6 +843,11 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
     if (e.code === "KeyB" && input.locked && server && engine.round_state()[6]) openBuyMenu();
     if (e.code === "KeyG" && input.locked) engine.drop_weapon();
     if (e.code === "KeyN" && input.locked && !e.repeat) engine.night_vision();
+    if ((e.code === "KeyY" || e.code === "KeyU") && input.locked && server && !e.repeat) {
+      e.preventDefault(); // the key that opens the box isn't typed into it
+      input.release();
+      chat.open(e.code === "KeyU");
+    }
     if (e.code === "Comma" && input.locked) engine.buy(AMMO_PACK.primary);
     if (e.code === "Period" && input.locked) engine.buy(AMMO_PACK.secondary);
     if (e.code === "KeyQ" && input.locked) engine.select_last();
@@ -874,6 +897,8 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
     }
     if (engine.net_take_team_refused()) openTeamMenu("That team is full: pick the other one or Auto-Select.");
     for (const k of engine.take_feed()) hudView.pushKill(JSON.parse(k) as KillEntry);
+    for (const c of engine.take_chat()) chat.push(JSON.parse(c) as ChatLine, now);
+    chat.update(now);
     if (ws?.readyState === WebSocket.OPEN) for (const m of engine.net_take()) ws.send(m);
     if (!roomShown && server && engine.net_room()) {
       roomShown = true;

@@ -25,6 +25,7 @@
 - **🛡️ Armor That Works**: Kevlar soaks damage with each gun's armor penetration, the helmet saves your head, and legs are never covered, exactly as in CS.
 - **🧑‍🤝‍🧑 Teams and Classes**: Pick Terrorists or Counter-Terrorists and one of the 8 original skins. Dead players spectate their living teammates.
 - **🔗 Rooms**: Create a room with your own name, max players and start money. Public rooms show up in Join Room; private ones are joined by invite link or code. No sign-up.
+- **💬 Chat**: Y for everyone, U for your team, as in CS 1.6. Dead players talk among themselves.
 - **📡 Authoritative Server**: The server decides every hit, rewinding players to what you saw (lag compensation). Your own movement is predicted, so it reacts instantly.
 - **🖥️ The Original HUD**: Health, armor, ammo, money and the round timer drawn from the game's own sprites, with the kill feed, scoreboard and radio calls.
 - **⚙️ Your Settings**: Sensitivity, FOV, volume, brightness, crosshair and key bindings, saved in your browser.
