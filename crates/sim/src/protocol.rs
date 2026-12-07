@@ -3,12 +3,12 @@
 //! Decoding is bounds-checked and returns an error on any malformed input (never panics).
 
 use crate::combat::{Loadout, ShellStage, WeaponState};
-use crate::player::{Actor, PlayerCmd};
+use crate::player::{addons, Actor, AddonState, PlayerCmd};
 use crate::pmove::PlayerState;
 use formats::reader::Reader;
 use glam::{Vec2, Vec3};
 
-pub const VERSION: u16 = 11;
+pub const VERSION: u16 = 12;
 /// Largest message a client may send (the server drops the connection above this).
 pub const MAX_CLIENT_MESSAGE: usize = 4096;
 pub const MAX_NAME: usize = 24;
@@ -94,11 +94,13 @@ pub struct RoomSettings {
     pub start_money: u16,
     /// Map name (e.g. "de_dust2"); empty is the server's map.
     pub map: String,
+    /// `player::addons` bits.
+    pub addons: u8,
 }
 
 impl Default for RoomSettings {
     fn default() -> Self {
-        RoomSettings { name: String::new(), public: true, max_players: 16, start_money: 800, map: String::new() }
+        RoomSettings { name: String::new(), public: true, max_players: 16, start_money: 800, map: String::new(), addons: 0 }
     }
 }
 
@@ -112,6 +114,7 @@ pub struct RoomInfo {
     pub max: u8,
     /// A `phase` value.
     pub phase: u8,
+    pub addons: u8,
 }
 
 /// A weapon lying in (or flying through) the world, dropped by a player.
@@ -165,6 +168,8 @@ pub struct PlayerSnap {
     /// Carries the tactical shield (`Loadout::shield`), and has it raised.
     pub shield: bool,
     pub shield_up: bool,
+    /// Parachute addon: open (drawn with `parachute.mdl`).
+    pub parachute: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -476,6 +481,12 @@ fn write_actor(w: &mut W, a: &Actor) {
     for &n in &l.ammo {
         w.u16(n as u16);
     }
+    let ad = &a.addons;
+    w.u8(ad.flags);
+    if ad.flags != 0 {
+        w.u8(ad.air_jumps | (ad.parachute as u8) << 4 | (ad.low_gravity as u8) << 5);
+        w.u32(ad.air_jump_at);
+    }
 }
 
 fn read_actor(r: &mut R) -> Res<Actor> {
@@ -526,7 +537,16 @@ fn read_actor(r: &mut R) -> Res<Actor> {
     }
     let ammo = (0..r.u8()?).map(|_| r.u16().map(u32::from)).collect::<Res<Vec<u32>>>()?;
     let loadout = Loadout { weapons, owned, ammo, current, last, punch, next_attack, next_attack2, prev_attack, prev_attack2, shield: flags & 64 != 0, shield_up: flags & 128 != 0 };
-    Ok(Actor { state, loadout, health, alive, frozen: flags & 4 != 0, armor, helmet: flags & 8 != 0, defuser: flags & 16 != 0, nvg: flags & 32 != 0 })
+    let mut ad = AddonState { flags: r.u8()?, ..Default::default() };
+    if ad.flags & !addons::ALL != 0 {
+        return Err("unknown addon".into());
+    }
+    if ad.flags != 0 {
+        let f = r.u8()?;
+        (ad.air_jumps, ad.parachute, ad.low_gravity) = (f & 15, f & 16 != 0, f & 32 != 0);
+        ad.air_jump_at = r.u32()?;
+    }
+    Ok(Actor { state, loadout, health, alive, frozen: flags & 4 != 0, armor, helmet: flags & 8 != 0, defuser: flags & 16 != 0, nvg: flags & 32 != 0, addons: ad })
 }
 
 // ---- messages ----
@@ -547,6 +567,7 @@ impl ClientMsg {
                 w.u8(settings.max_players);
                 w.u16(settings.start_money);
                 w.str(&settings.map);
+                w.u8(settings.addons);
             }
             ClientMsg::Input { view_tick, first_seq, cmds } => {
                 w.u8(2);
@@ -608,7 +629,7 @@ impl ClientMsg {
                 weapons_hash: r.u64()?,
                 name: r.str(MAX_NAME * 4)?,
                 room: r.room()?,
-                settings: RoomSettings { name: r.str(MAX_NAME * 4)?, public: r.bool()?, max_players: r.u8()?, start_money: r.u16()?, map: r.str(64)? },
+                settings: RoomSettings { name: r.str(MAX_NAME * 4)?, public: r.bool()?, max_players: r.u8()?, start_money: r.u16()?, map: r.str(64)?, addons: r.u8()? },
             },
             2 => {
                 let view_tick = r.f64()?;
@@ -699,7 +720,7 @@ impl ServerMsg {
                     w.vec3(p.velocity);
                     w.f32(p.yaw);
                     w.f32(p.pitch);
-                    w.u8(p.ducked as u8 | (p.alive as u8) << 1 | (p.on_ground as u8) << 2 | (p.reloading as u8) << 3 | (p.shield as u8) << 4 | (p.shield_up as u8) << 5);
+                    w.u8(p.ducked as u8 | (p.alive as u8) << 1 | (p.on_ground as u8) << 2 | (p.reloading as u8) << 3 | (p.shield as u8) << 4 | (p.shield_up as u8) << 5 | (p.parachute as u8) << 6);
                     w.u8(p.weapon);
                     w.u8(p.death_seq);
                 }
@@ -816,6 +837,7 @@ impl ServerMsg {
                     w.u8(i.players);
                     w.u8(i.max);
                     w.u8(i.phase);
+                    w.u8(i.addons);
                 }
             }
             ServerMsg::Chat { format, team, name, text } => {
@@ -863,7 +885,7 @@ impl ServerMsg {
                     let (origin, velocity) = (r.vec3()?, r.vec3()?);
                     let (yaw, pitch) = (r.f32()?, r.f32()?);
                     let flags = r.u8()?;
-                    players.push(PlayerSnap { id, team, model, origin, velocity, yaw, pitch, ducked: flags & 1 != 0, alive: flags & 2 != 0, on_ground: flags & 4 != 0, reloading: flags & 8 != 0, weapon: r.u8()?, death_seq: r.u8()?, shield: flags & 16 != 0, shield_up: flags & 32 != 0 });
+                    players.push(PlayerSnap { id, team, model, origin, velocity, yaw, pitch, ducked: flags & 1 != 0, alive: flags & 2 != 0, on_ground: flags & 4 != 0, reloading: flags & 8 != 0, weapon: r.u8()?, death_seq: r.u8()?, shield: flags & 16 != 0, shield_up: flags & 32 != 0, parachute: flags & 64 != 0 });
                 }
                 let n = r.u8()? as usize;
                 if n > MAX_ITEMS {
@@ -922,7 +944,7 @@ impl ServerMsg {
                 let n = r.u8()?;
                 let mut rooms = Vec::with_capacity(n as usize);
                 for _ in 0..n {
-                    rooms.push(RoomInfo { code: r.str(255)?, name: r.str(255)?, map: r.str(255)?, players: r.u8()?, max: r.u8()?, phase: r.u8()? });
+                    rooms.push(RoomInfo { code: r.str(255)?, name: r.str(255)?, map: r.str(255)?, players: r.u8()?, max: r.u8()?, phase: r.u8()?, addons: r.u8()? });
                 }
                 ServerMsg::Rooms { maps, rooms }
             }
@@ -954,6 +976,7 @@ mod tests {
         a.loadout.ammo[defs.iter().find(|d| d.id == "m4a1").unwrap().ammo_index.unwrap()] = 90;
         a.loadout.current = defs.iter().position(|d| d.id == "m4a1").unwrap();
         (a.armor, a.helmet, a.defuser) = (73.25, true, true);
+        a.addons = AddonState { flags: addons::ALL, air_jumps: 1, air_jump_at: 123_456, parachute: true, low_gravity: true };
         let mut ev = Vec::new();
         for s in 1..40 {
             let c = PlayerCmd { forward: 1.0, buttons: crate::player::buttons::ATTACK, ..Default::default() };
@@ -975,7 +998,7 @@ mod tests {
                 weapons_hash: 2,
                 name: "a".into(),
                 room: String::new(),
-                settings: RoomSettings { name: "Röom".into(), public: false, max_players: 4, start_money: 5000, map: "de_dust2".into() },
+                settings: RoomSettings { name: "Röom".into(), public: false, max_players: 4, start_money: 5000, map: "de_dust2".into(), addons: addons::ALL },
             },
             ClientMsg::Input { view_tick: 12345.375, first_seq: 77, cmds },
             ClientMsg::Ping { client_time: 98765.4321, rtt_ms: 48 },
@@ -994,7 +1017,7 @@ mod tests {
             ack_seq: 3990,
             you: Some(actor()),
             round: RoundInfo { phase: phase::PLANTED, time_left: 34.5, score: [7, 9], money: 16000, can_buy: true, bomb: Some((Vec3::new(1.0, -2.0, 3.0), 45.0)) },
-            players: vec![PlayerSnap { id: 3, team: team::CT, model: 2, origin: Vec3::new(1.0, 2.0, 3.0), velocity: Vec3::X * 250.0, yaw: 90.0, pitch: -10.0, ducked: true, alive: false, on_ground: false, reloading: true, weapon: 1, death_seq: 4, shield: true, shield_up: true }],
+            players: vec![PlayerSnap { id: 3, team: team::CT, model: 2, origin: Vec3::new(1.0, 2.0, 3.0), velocity: Vec3::X * 250.0, yaw: 90.0, pitch: -10.0, ducked: true, alive: false, on_ground: false, reloading: true, weapon: 1, death_seq: 4, shield: true, shield_up: true, parachute: true }],
             items: vec![ItemSnap { id: 513, weapon: 16, origin: Vec3::new(-5.0, 6.5, 7.0), yaw: 270.0 }],
             events: vec![
                 GameEvent::Shot { player: 3, weapon: 0, alt: true, pellet: true, origin: Vec3::new(1.0, 2.0, 3.0), dir: Vec3::X },
@@ -1023,7 +1046,7 @@ mod tests {
             ServerMsg::Scores(vec![ScoreEntry { id: 1, team: 0, name: "a".into(), kills: 3, deaths: 2, ping_ms: 40, alive: true, bomb: true }]),
             ServerMsg::Team { team: team::CT, refused: true },
             ServerMsg::Notice { text: "You have insufficient funds!".into() },
-            ServerMsg::Rooms { maps: vec!["de_dust2".into()], rooms: vec![RoomInfo { code: "K7QX2".into(), name: "Test".into(), map: "de_dust2".into(), players: 1, max: 4, phase: phase::LIVE }] },
+            ServerMsg::Rooms { maps: vec!["de_dust2".into()], rooms: vec![RoomInfo { code: "K7QX2".into(), name: "Test".into(), map: "de_dust2".into(), players: 1, max: 4, phase: phase::LIVE, addons: 1 }] },
             ServerMsg::Rooms { maps: vec![], rooms: vec![] },
             ServerMsg::Chat { format: chat::T_DEAD, team: team::T, name: "a".into(), text: "hi".into() },
         ];
@@ -1074,7 +1097,7 @@ mod tests {
 
     #[test]
     fn ten_player_snapshot_size() {
-        let p = PlayerSnap { id: 0, team: 0, model: 0, origin: Vec3::ZERO, velocity: Vec3::ZERO, yaw: 0.0, pitch: 0.0, ducked: false, alive: true, on_ground: true, reloading: false, weapon: 0, death_seq: 0, shield: false, shield_up: false };
+        let p = PlayerSnap { id: 0, team: 0, model: 0, origin: Vec3::ZERO, velocity: Vec3::ZERO, yaw: 0.0, pitch: 0.0, ducked: false, alive: true, on_ground: true, reloading: false, weapon: 0, death_seq: 0, shield: false, shield_up: false, parachute: false };
         let s = ServerMsg::Snapshot(Snapshot { tick: 1, ack_seq: 1, you: Some(actor()), round: RoundInfo::default(), players: vec![p; 9], items: vec![], events: vec![GameEvent::Shot { player: 1, weapon: 0, alt: false, pellet: false, origin: Vec3::ZERO, dir: Vec3::X }; 4] });
         let n = s.encode().len();
         println!("10-player snapshot: {n} bytes, {:.1} KB/s per client at 32 Hz", n as f32 * 32.0 / 1024.0);

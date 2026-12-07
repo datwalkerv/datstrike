@@ -70,7 +70,11 @@
             <label class="field"><span>Max players</span> <input id="create-max" type="number" min="2" max="16" value="16" required /></label>
             <label class="field"><span>Start money</span> <input id="create-money" type="number" min="800" max="16000" step="100" value="800" required /></label>
             <label class="field"><span>Public</span> <input id="create-public" type="checkbox" checked /></label>
-            <p class="hint" id="create-status" role="status">Public rooms are listed in Join Room; private rooms are joined by code or invite link.</p>
+            <details class="addons">
+              <summary>Addons</summary>
+              <label class="field"><span>Double jump + parachute</span> <input id="create-addon-jump" type="checkbox" /></label>
+            </details>
+            <p class="hint" id="create-status" role="status"></p>
             <div class="buttons">
               <button type="submit" class="default">Create</button>
               <button type="button" id="create-cancel">Cancel</button>

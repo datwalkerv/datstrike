@@ -97,6 +97,8 @@ struct Puppet {
     merge_weapon: (usize, bool),
     /// Networked players: the tactical shield, carried and raised.
     shield: Shield,
+    /// The parachute canopy: sequence (0 deploy, 1 idle, 2 detach) and seconds into it.
+    chute: Option<(usize, f32)>,
     origin: Vec3,
     yaw: f32,
     pitch: f32,
@@ -121,6 +123,8 @@ pub struct Scene {
     shield: Shield,
     /// The dropped shield's model.
     shield_item: usize,
+    /// The parachute addon's canopy (`parachute.mdl`, from amx_parachute).
+    parachute: usize,
     models: Vec<Loaded>,
     weapons: Vec<Weapon>,
     current: usize,
@@ -142,6 +146,17 @@ pub struct Scene {
     pub items: Vec<ItemSnap>,
     /// The planted bomb: where and its yaw.
     pub bomb: Option<(Vec3, f32)>,
+}
+
+/// The canopy's frame `t` seconds into `seq`: idle loops at framerate 0.4 (amx_parachute).
+fn chute_frame(mdl: &Mdl, seq: usize, t: f32) -> f32 {
+    let Some(s) = mdl.sequences.get(seq) else { return 0.0 };
+    let frames = s.num_frames.max(1) as f32;
+    if seq == 1 {
+        (t * s.fps * 0.4) % frames
+    } else {
+        (t * s.fps).min(frames - 1.0)
+    }
 }
 
 fn load_model(gpu: &Gpu, pass: &mut ModelPass, pak: &Pak, name: &str, index: &mut HashMap<String, usize>, models: &mut Vec<Loaded>) -> Result<usize, String> {
@@ -201,11 +216,13 @@ impl Scene {
             weapons.push(Weapon { def, view, held, seqs, alt_seqs, attach, held_flash, world, planted, shield });
         }
         let shield_item = load_model(gpu, pass, &pak, SHIELD_WORLD_MODEL, &mut index, &mut models)?;
+        let parachute = load_model(gpu, pass, &pak, sim::player::PARACHUTE_MODEL, &mut index, &mut models)?;
         let view_anim = ViewAnim::new(&weapons[0].seqs);
         Ok(Scene {
             nvg: 0.0,
             shield: (false, false),
             shield_item,
+            parachute,
             models,
             weapons,
             current: 0,
@@ -267,6 +284,7 @@ impl Scene {
             anim: PlayerAnim::default(),
             merge,
             merge_weapon: (weapon, false),
+            chute: None,
             shield: (false, false),
             origin: Vec3::ZERO,
             yaw: 0.0,
@@ -304,6 +322,13 @@ impl Scene {
             r.weapon = (s.weapon as usize).min(self.weapons.len() - 1);
             (r.origin, r.yaw, r.pitch, r.velocity, r.ducked, r.on_ground, r.reloading) = (s.origin, s.yaw, s.pitch, s.velocity, s.ducked, s.on_ground, s.reloading);
             r.shield = (s.shield, s.shield_up);
+            // amx_parachute: the canopy deploys when it opens, detaches on landing, and is
+            // gone at once when E is let go in the air.
+            r.chute = match (r.chute, s.parachute && s.alive) {
+                (None | Some((2, _)), true) => Some((0, 0.0)),
+                (Some((0 | 1, _)), false) => s.on_ground.then_some((2, 0.0)),
+                (c, _) => c,
+            };
         }
     }
 
@@ -460,6 +485,18 @@ impl Scene {
             let input = AnimInput { origin: d.origin, yaw: d.yaw, pitch: d.pitch, velocity: d.velocity, ducked: d.ducked, on_ground: d.on_ground, reloading: d.reloading, anim_ext: anim_ext(&self.weapons[d.weapon].def, d.shield.0, d.shield.1) };
             d.anim.update(pm, &input, dt, &mut self.scratch, &mut d.bones);
         }
+        let chute = &self.models[self.parachute].mdl;
+        for r in &mut self.remotes {
+            let Some((seq, t)) = &mut r.chute else { continue };
+            *t += dt;
+            let frames = chute.sequences.get(*seq).map_or(1, |s| s.num_frames) as f32;
+            // shortcut: the plugin steps frames per server think; here the sequence's own fps.
+            if *seq == 0 && chute_frame(chute, 0, *t) >= frames * 100.0 / 255.0 {
+                r.chute = Some((1, 0.0)); // deploy stops at pev->frame 100 of 255, then idle
+            } else if *seq == 2 && chute_frame(chute, 2, *t) >= frames - 1.0 {
+                r.chute = None;
+            }
+        }
     }
 
     /// Where the first-person weapon's muzzle is (attachment 0 of the v_ model, as last drawn).
@@ -580,6 +617,13 @@ impl Scene {
             if sp.merge_weapon != (sp.weapon, sp.shield.0) {
                 sp.merge = BoneMerge::new(&wm.mdl, &pm.mdl);
                 sp.merge_weapon = (sp.weapon, sp.shield.0);
+            }
+            if let Some((seq, t)) = sp.chute {
+                // MOVETYPE_FOLLOW: at the player's origin, turned with it.
+                let m = &self.models[self.parachute];
+                sample(&m.mdl, seq, chute_frame(&m.mdl, seq, t), 0.0, &mut self.poses);
+                build_matrices(&m.mdl, &self.poses, Mat4::from_translation(sp.origin) * Mat4::from_rotation_z(sp.yaw.to_radians()), &mut self.bones);
+                pass.push(m.gpu, &vp, &light, &self.bones, false);
             }
             sp.merge.update(&wm.mdl, &sp.bones, Mat4::IDENTITY, &mut self.held_bones);
             sp.muzzle = w.held_flash(sp.shield.0).and_then(|i| self.held_bones.get(i)).map(|m| m.w_axis.truncate());

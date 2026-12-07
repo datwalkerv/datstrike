@@ -253,6 +253,8 @@ pub struct Game {
     chats: Vec<(u8, ServerMsg)>,
     /// CS `mp_startmoney`: money at join and at a match restart (a room setting).
     pub start_money: u32,
+    /// Room addons (`sim::player::addons`), given to every spawned player.
+    pub addons: u8,
 }
 
 pub fn clean_name(raw: &str) -> String {
@@ -273,7 +275,7 @@ fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
 impl Game {
     /// `a` is shared by every room on the server.
     pub fn new(a: Rc<Assets>) -> Game {
-        Game { a, players: BTreeMap::new(), tick: 0, events: Vec::new(), rng: 0x1234_5678, spawn_cursor: [0, 0], scratch: AnimScratch::default(), bones: Vec::new(), rules: Rules::default(), items: Vec::new(), grenades: Vec::new(), next_item: 0, bomb: None, c4_guy: 0, notices: Vec::new(), chats: Vec::new(), start_money: START_MONEY }
+        Game { a, players: BTreeMap::new(), tick: 0, events: Vec::new(), rng: 0x1234_5678, spawn_cursor: [0, 0], scratch: AnimScratch::default(), bones: Vec::new(), rules: Rules::default(), items: Vec::new(), grenades: Vec::new(), next_item: 0, bomb: None, c4_guy: 0, notices: Vec::new(), chats: Vec::new(), start_money: START_MONEY, addons: 0 }
     }
 
     pub fn player_count(&self) -> usize {
@@ -327,6 +329,7 @@ impl Game {
         let team = team::SPEC;
         let mut actor = Actor::spawn(&*self.a.world, self.a.spawns[0].first().copied().unwrap_or_default(), &self.a.defs);
         actor.alive = false;
+        actor.addons.flags = self.addons;
         self.players.insert(
             id,
             Player {
@@ -1190,6 +1193,7 @@ impl Game {
         let origin = self.spawn_point(team);
         let mut actor = Actor::spawn(&*self.a.world, origin, &self.a.defs);
         actor.frozen = self.rules.phase == phase::FREEZE;
+        actor.addons.flags = self.addons;
         let p = self.players.get_mut(&id).expect("present");
         if keep_loadout {
             let old = &p.actor;
@@ -1337,6 +1341,8 @@ impl Game {
                     death_seq: p.death_seq,
                     shield: p.actor.loadout.shield,
                     shield_up: p.actor.loadout.shield_up,
+                    // amx_parachute shows the canopy while E is held and the player falls.
+                    parachute: p.actor.addons.parachute && p.actor.state.velocity.z < 0.0,
                 })
                 .collect();
             let events = std::mem::take(&mut self.events);

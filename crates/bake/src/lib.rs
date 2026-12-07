@@ -52,6 +52,7 @@ pub fn used_files(files: &[SourceFile], weapons: &[WeaponDef]) -> Result<Vec<Sou
     let mut model_names: Vec<String> = sim::player::PLAYER_MODELS.iter().map(|s| s.to_string()).collect();
     // The dropped tactical shield, CS HitShield's ricochets and the chat line sound (CHudSayText).
     model_names.push(sim::weapons::SHIELD_WORLD_MODEL.to_string());
+    model_names.push(sim::player::PARACHUTE_MODEL.to_string()); // the parachute addon's canopy
     let mut sounds: Vec<String> = vec!["weapons/ric_metal-1.wav".into(), "weapons/ric_metal-2.wav".into(), "misc/talk.wav".into()];
     for w in weapons {
         model_names.extend([w.view_model.to_lowercase(), w.player_model.to_lowercase()]);

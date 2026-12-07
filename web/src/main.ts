@@ -222,10 +222,12 @@ function parseRoom(text: string): [string, string | undefined] | null {
   return /^[A-Z0-9]{1,8}$/.test(code) ? [code, server] : null;
 }
 
-interface RoomInfo { code: string; name: string; map: string; players: number; max: number; phase: number }
+interface RoomInfo { code: string; name: string; map: string; players: number; max: number; phase: number; addons: number }
 interface RoomList { maps: string[]; rooms: RoomInfo[] }
 /** A new room's settings (the server checks them). */
-interface RoomSettings { name: string; public: boolean; maxPlayers: number; startMoney: number; map: string }
+interface RoomSettings { name: string; public: boolean; maxPlayers: number; startMoney: number; map: string; addons: number }
+/** sim::player::addons bits. */
+const ADDON_JUMP_PARACHUTE = 1;
 const PHASE_NAMES = ["Warmup", "Freeze time", "Live", "Bomb planted", "Round over", "Match over"];
 
 /** Ask `server` for its maps and public rooms: a short-lived connection (`ListRooms`). */
@@ -311,6 +313,7 @@ $<HTMLFormElement>("create-form").onsubmit = (e) => {
     maxPlayers: num("create-max"),
     startMoney: num("create-money"),
     map: createMap.value,
+    addons: $<HTMLInputElement>("create-addon-jump").checked ? ADDON_JUMP_PARACHUTE : 0,
   });
 };
 $("create-cancel").onclick = closeCreate;
@@ -510,8 +513,8 @@ function connect(engine: Engine, url: string, name: string, room: string, create
   let opened = false;
   ws.onopen = () => {
     opened = true;
-    const c = create ?? { name: "", public: true, maxPlayers: 16, startMoney: 800, map: "" };
-    engine.net_connect(name, room, c.name, c.public, c.maxPlayers, c.startMoney, c.map);
+    const c = create ?? { name: "", public: true, maxPlayers: 16, startMoney: 800, map: "", addons: 0 };
+    engine.net_connect(name, room, c.name, c.public, c.maxPlayers, c.startMoney, c.map, c.addons);
     // Send the hello now: a background tab gets no animation frames to flush it.
     for (const m of engine.net_take()) ws.send(m);
   };

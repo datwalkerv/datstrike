@@ -74,7 +74,7 @@ pub fn rooms_request() -> Vec<u8> {
 pub fn decode_rooms(bytes: &[u8]) -> String {
     match ServerMsg::decode(bytes) {
         Ok(ServerMsg::Rooms { maps, rooms }) => {
-            let rooms: Vec<_> = rooms.iter().map(|r| serde_json::json!({ "code": r.code, "name": r.name, "map": r.map, "players": r.players, "max": r.max, "phase": r.phase })).collect();
+            let rooms: Vec<_> = rooms.iter().map(|r| serde_json::json!({ "code": r.code, "name": r.name, "map": r.map, "players": r.players, "max": r.max, "phase": r.phase, "addons": r.addons })).collect();
             serde_json::json!({ "maps": maps, "rooms": rooms })
         }
         Ok(ServerMsg::Reject { reason }) => serde_json::json!({ "error": reason }),
@@ -473,8 +473,8 @@ impl Engine {
     /// Start joining: `room` is a room code, or empty to create a room with the other arguments
     /// (`map` empty is the server's map).
     #[allow(clippy::too_many_arguments)] // flat arguments are the plain wasm-bindgen boundary
-    pub fn net_connect(&mut self, name: String, room: String, room_name: String, public: bool, max_players: u8, start_money: u16, map: String) {
-        let settings = RoomSettings { name: room_name, public, max_players, start_money, map };
+    pub fn net_connect(&mut self, name: String, room: String, room_name: String, public: bool, max_players: u8, start_money: u16, map: String, addons: u8) {
+        let settings = RoomSettings { name: room_name, public, max_players, start_money, map, addons };
         self.net = Some(Net::new(&name, &room, settings, &self.map_bsp, &self.weapons_json));
     }
 

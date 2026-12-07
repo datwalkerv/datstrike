@@ -66,11 +66,47 @@ pub struct Actor {
     /// Defuse kit (CT) and night vision goggles: bought items kept while alive.
     pub defuser: bool,
     pub nvg: bool,
+    /// Room addons (set by the server, sent in snapshots so prediction runs them too).
+    pub addons: AddonState,
 }
+
+/// Room addon bits (`RoomSettings::addons`).
+pub mod addons {
+    /// Double jump + parachute: lonewolf's Enhanced MultiJump 0.7.1 and Enhanced Parachute Lite 0.2.
+    pub const JUMP_PARACHUTE: u8 = 1;
+    pub const ALL: u8 = JUMP_PARACHUTE;
+}
+
+/// Addon state of one player.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AddonState {
+    /// `addons` bits on for this player's room.
+    pub flags: u8,
+    /// Air jumps left (MultiJump `airjumps`; `amx_maxjumps 1`).
+    pub air_jumps: u8,
+    /// Earliest command seq for an air jump (`next_jump_time`).
+    pub air_jump_at: u32,
+    /// E held since leaving the ground (Parachute `in_parachute`).
+    pub parachute: bool,
+    /// Parachute gravity (0.1337) for the next move.
+    pub low_gravity: bool,
+}
+
+/// MultiJump `JUMP_TIME_WAIT` 0.2 s, in ticks.
+const AIR_JUMP_WAIT: u32 = (0.2 / TICK_DT as f64 + 0.5) as u32;
+/// √(2 · 800 · 45): CS's jump speed.
+const JUMP_SPEED: f32 = 268.328_16;
+const BUNNYHOP_MAX_SPEED_FACTOR: f32 = 1.2;
+const PARACHUTE_GRAVITY: f32 = 0.1337;
+/// The canopy other players see (amx_parachute's model).
+pub const PARACHUTE_MODEL: &str = "parachute.mdl";
+/// `parachute_fallspeed 100` and `parachute_maxspeed 2000`.
+const PARACHUTE_FALL: f32 = -100.0;
+const PARACHUTE_MAX_SPEED: f32 = 2000.0;
 
 impl Actor {
     pub fn spawn(world: &dyn Collide, origin: glam::Vec3, defs: &[WeaponDef]) -> Actor {
-        Actor { state: PlayerState::spawn(world, origin), loadout: Loadout::full(defs), health: MAX_HEALTH, alive: true, frozen: false, armor: 0.0, helmet: false, defuser: false, nvg: false }
+        Actor { state: PlayerState::spawn(world, origin), loadout: Loadout::full(defs), health: MAX_HEALTH, alive: true, frozen: false, armor: 0.0, helmet: false, defuser: false, nvg: false, addons: AddonState::default() }
     }
 
     pub fn stance(&self) -> Stance {
@@ -146,12 +182,31 @@ pub fn run_cmd(world: &dyn Collide, defs: &[WeaponDef], a: &mut Actor, cmd: &Pla
     if cmd.weapon as usize != a.loadout.current {
         a.loadout.select(defs, cmd.weapon as usize, t, events);
     }
-    let vars = MoveVars { max_speed: a.loadout.max_speed(defs), ..MoveVars::default() };
+    let mut vars = MoveVars { max_speed: a.loadout.max_speed(defs), ..MoveVars::default() };
     let before = a.state;
     // Frozen: no walking or jumping (crouching is allowed, as in CS freeze time).
     let (forward, side, move_buttons) = if a.frozen { (0.0, 0.0, pmove::buttons::DUCK) } else { (cmd.forward, cmd.side, pmove::buttons::JUMP | pmove::buttons::DUCK | pmove::buttons::WALK) };
     let mv = UserCmd { forward, side, yaw: cmd.yaw, pitch: cmd.pitch, buttons: cmd.buttons & move_buttons };
+    let addon = a.addons.flags & addons::JUMP_PARACHUTE != 0;
+    let jump_press = mv.buttons & pmove::buttons::JUMP != 0 && before.old_buttons & pmove::buttons::JUMP == 0;
+    if addon {
+        air_jump(a, &vars, jump_press, seq);
+        // Parachute client_cmdStart: E pressed while airborne opens it.
+        a.addons.parachute |= cmd.buttons & buttons::USE != 0 && !before.on_ground;
+        if a.addons.low_gravity {
+            vars.gravity *= PARACHUTE_GRAVITY;
+        }
+    }
     pmove(world, &vars, &mut a.state, &mv, TICK_DT);
+    if addon {
+        if jump_press && before.on_ground && !a.state.on_ground {
+            a.addons.air_jump_at = seq + AIR_JUMP_WAIT;
+        }
+        parachute(a, cmd.buttons & buttons::USE != 0);
+        if a.state.on_ground {
+            a.addons.air_jumps = 1;
+        }
+    }
     if !before.on_ground && a.state.on_ground {
         let speed = -before.velocity.z;
         r.landed = Some(speed);
@@ -174,6 +229,60 @@ pub fn run_cmd(world: &dyn Collide, defs: &[WeaponDef], a: &mut Actor, cmd: &Pla
     };
     a.loadout.tick(defs, &inp, t, TICK_DT, events);
     r
+}
+
+/// Enhanced MultiJump's Jump hook, on a fresh press in the air (the plugin also fires while the
+/// key is held). datstrike's pmove has no `fuser2` jump slowdown, so the plugin's fuser2 term is 0.
+fn air_jump(a: &mut Actor, vars: &MoveVars, pressed: bool, seq: u32) {
+    if !pressed || a.state.on_ground || seq < a.addons.air_jump_at || a.addons.air_jumps == 0 {
+        return;
+    }
+    let v = &mut a.state.velocity;
+    // amx_airjumplikebhop: horizontal speed as in a bunnyhop (upspeed -4 u/s).
+    let speed = (v.x * v.x + v.y * v.y + 16.0).sqrt();
+    let max = BUNNYHOP_MAX_SPEED_FACTOR * vars.max_speed;
+    if max > 0.0 && speed > max {
+        let f = max / speed * 0.8;
+        v.x *= f;
+        v.y *= f;
+    }
+    v.z = if v.z <= 0.0 {
+        JUMP_SPEED
+    } else {
+        // Torricelli: reach the first jump's apex plus one more jump height (45 + 45 at 800).
+        let inv2g = 1.0 / (2.0 * vars.gravity);
+        let max_height = JUMP_SPEED * JUMP_SPEED * inv2g + 2.0 * 800.0 * 45.0 * inv2g;
+        let elapsed = (JUMP_SPEED * JUMP_SPEED - v.z * v.z) * inv2g;
+        (2.0 * vars.gravity * (max_height - elapsed)).sqrt()
+    };
+    a.addons.air_jumps -= 1;
+    a.addons.air_jump_at = seq + AIR_JUMP_WAIT;
+}
+
+/// Enhanced Parachute Lite's PostThink: while E is held in the air, fall at most 100 u/s.
+fn parachute(a: &mut Actor, use_held: bool) {
+    let p = &mut a.addons;
+    if !p.parachute {
+        return;
+    }
+    if a.state.on_ground || !use_held {
+        (p.parachute, p.low_gravity) = (false, false);
+        return;
+    }
+    let v = &mut a.state.velocity;
+    if v.z >= PARACHUTE_FALL {
+        p.low_gravity = false;
+        return;
+    }
+    let speed = v.truncate().length();
+    if speed > PARACHUTE_MAX_SPEED {
+        let c = PARACHUTE_MAX_SPEED / speed;
+        v.x *= c;
+        v.y *= c;
+    }
+    p.low_gravity = true;
+    // shortcut: the plugin adds 40 u/s per server frame; here per 64 Hz tick, so the brake is tied to TICK_RATE.
+    v.z = if v.z + 40.0 < PARACHUTE_FALL { v.z + 40.0 } else { PARACHUTE_FALL };
 }
 
 #[cfg(test)]
@@ -242,6 +351,75 @@ mod tests {
         a.armor = 2.0;
         assert_eq!((a.armored(100.0, 0.5, 2), a.armor, a.helmet), (96.0, 0.0, false));
         assert_eq!(a.armored(50.0, 0.5, 2), 50.0);
+    }
+
+    /// Runs `cmd(tick)` from `seq` for `n` ticks; returns the highest origin z reached.
+    fn drive(w: &BoxWorld, defs: &[WeaponDef], a: &mut Actor, seq: &mut u32, n: u32, cmd: impl Fn(u32) -> u8) -> f32 {
+        let mut top = a.state.origin.z;
+        for i in 0..n {
+            *seq += 1;
+            let c = PlayerCmd { buttons: cmd(i), weapon: a.loadout.current as u8, ..Default::default() };
+            run_cmd(w, defs, a, &c, *seq, &mut Vec::new());
+            top = top.max(a.state.origin.z);
+        }
+        top
+    }
+
+    #[test]
+    fn double_jump_and_parachute_follow_the_plugins() {
+        let defs = WeaponDefs::from_json(include_str!("../../../data/weapons.json")).unwrap().weapons;
+        let w = BoxWorld::default().with([-4096.0, -4096.0, -64.0], [4096.0, 4096.0, 0.0]);
+        let spawn = |on: bool| {
+            let mut a = Actor::spawn(&w, Vec3::new(0.0, 0.0, 40.0), &defs);
+            a.addons.flags = if on { addons::ALL } else { 0 };
+            a
+        };
+        let jump = |i: u32| if i == 0 { buttons::JUMP } else { 0 };
+        for on in [false, true] {
+            let (mut a, mut seq) = (spawn(on), 0);
+            drive(&w, &defs, &mut a, &mut seq, 10, |_| 0);
+            let ground = a.state.origin.z;
+            // Second press 0.1 s in: inside the 0.2 s wait, nothing happens either way.
+            let early = drive(&w, &defs, &mut a, &mut seq, 120, |i| if i == 0 || i == 6 { buttons::JUMP } else { 0 });
+            assert!((early - ground - 45.0).abs() < 2.0, "{early}");
+            // Fresh press near the apex (vz ≈ 0, falling): a full 268.33 jump.
+            drive(&w, &defs, &mut a, &mut seq, 1, jump);
+            let top = drive(&w, &defs, &mut a, &mut seq, 120, |i| if i == 19 { buttons::JUMP } else { 0 });
+            if on {
+                assert!((top - ground - 90.0).abs() < 3.0, "double jump apex {}", top - ground);
+                // Holding the key doesn't fire it, and there is one per airtime.
+                let held = drive(&w, &defs, &mut a, &mut seq, 120, |i| if i < 60 { buttons::JUMP } else { 0 });
+                assert!((held - ground - 45.0).abs() < 2.0, "held {}", held - ground);
+                // Rising, 0.25 s in: the apex is still first jump + one jump height (Torricelli).
+                let rising = drive(&w, &defs, &mut a, &mut seq, 120, |i| if i == 0 || i == 16 { buttons::JUMP } else { 0 });
+                assert!((rising - ground - 90.0).abs() < 3.0, "rising {}", rising - ground);
+            } else {
+                assert!((top - ground - 45.0).abs() < 2.0, "addon off: one jump");
+            }
+        }
+        // Air jump speed cap: 1.2 × maxspeed, scaled to 0.8 of that.
+        let mut a = spawn(true);
+        a.state.origin.z = 500.0;
+        a.state.velocity = Vec3::new(1000.0, 0.0, -10.0);
+        a.addons.air_jumps = 1;
+        let max = a.loadout.max_speed(&defs);
+        let mut seq = 100;
+        drive(&w, &defs, &mut a, &mut seq, 1, jump);
+        assert!((a.state.velocity.x - 1.2 * max * 0.8).abs() < 5.0, "{}", a.state.velocity.x);
+        // Parachute: hold E from high up; the fall settles at 100 u/s, and lets go on release.
+        for on in [true, false] {
+            let mut a = spawn(on);
+            a.state.origin.z = 2000.0;
+            let mut seq = 0;
+            drive(&w, &defs, &mut a, &mut seq, if on { 200 } else { 60 }, |_| buttons::USE);
+            if on {
+                assert!((a.state.velocity.z + 100.0).abs() < 20.0 && a.addons.low_gravity, "{}", a.state.velocity.z);
+                drive(&w, &defs, &mut a, &mut seq, 1, |_| 0);
+                assert!(!a.addons.parachute && !a.addons.low_gravity);
+            } else {
+                assert!(a.state.velocity.z < -500.0, "addon off: free fall");
+            }
+        }
     }
 
     #[test]

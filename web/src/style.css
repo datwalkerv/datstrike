@@ -82,6 +82,11 @@ progress { width: 20rem; height: 12px; accent-color: var(--label); }
   letter-spacing: 0.02em; color: #e3c050; text-shadow: 0 2px 0 #3a2a00, 0 0 10px rgba(0, 0, 0, 0.6); }
 .main .join { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(30rem, calc(100vw - 2rem)); box-sizing: border-box; }
 #overlay table.rooms { min-width: 0; width: 100%; font-size: 12px; }
+details.addons summary { color: var(--label); cursor: pointer; list-style: none; }
+details.addons summary::before { content: "▸ "; }
+details.addons[open] summary::before { content: "▾ "; }
+details.addons[open] summary { margin-bottom: 0.6rem; }
+#create-status:empty { display: none; }
 table.rooms th { text-align: left; font-weight: normal; color: var(--label); padding: 0.2rem 0.6rem; }
 table.rooms tbody tr { cursor: pointer; }
 table.rooms tbody tr:hover, table.rooms tbody tr:focus-visible { color: #fff; outline: 1px dotted var(--fg); }

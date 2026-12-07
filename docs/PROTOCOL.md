@@ -1,4 +1,4 @@
-# DatStrike network protocol (version 11)
+# DatStrike network protocol (version 12)
 
 The code is in `crates/sim/src/protocol.rs`, the server in `crates/server`, and the client in `crates/client/src/net.rs` (the page owns the socket).
 
@@ -30,7 +30,7 @@ The code is in `crates/sim/src/protocol.rs`, the server in `crates/server`, and 
 
 | type | message | fields |
 |---|---|---|
-| 1 | Hello | `version u16, map_hash u64, weapons_hash u64, name str, room str` (room: empty, or ≤ 8 of `A–Z 0–9`), then the new room's settings: `room_name str, public u8, max_players u8 (2–16), start_money u16 (800–16000), map str` (empty: the server's map) |
+| 1 | Hello | `version u16, map_hash u64, weapons_hash u64, name str, room str` (room: empty, or ≤ 8 of `A–Z 0–9`), then the new room's settings: `room_name str, public u8, max_players u8 (2–16), start_money u16 (800–16000), map str` (empty: the server's map), `addons u8` (bit 1: double jump + parachute) |
 | 2 | Input | `view_tick f64, first_seq u32, count u8 (≤64), count × cmd` |
 | 3 | Ping | `client_time f64, rtt_ms u16` |
 | 4 | Rename | `name str` (cleaned and made unique like the Hello name; shown from the next Scores) |
@@ -58,7 +58,7 @@ Commands are numbered: the commands in one Input have sequence numbers `first_se
 | 5 | Scores | `count u8, count × (id u8, team u8, name str, kills u16, deaths u16, ping_ms u16, alive u8, bomb u8)` (once per second; `bomb`: carries the C4) |
 | 6 | Team | `team u8, refused u8` (the answer to JoinTeam: the team now; refused when the chosen team was full) |
 | 7 | Notice | `text str` (a centre-screen message, e.g. a buy refusal) |
-| 8 | Rooms | `count u8, count × map str` (maps a new room can use), `count u8, count × (code str, name str, map str, players u8, max u8, phase u8)` (public rooms only) |
+| 8 | Rooms | `count u8, count × map str` (maps a new room can use), `count u8, count × (code str, name str, map str, players u8, max u8, phase u8, addons u8)` (public rooms only, the pinned room first) |
 | 9 | Chat | `format u8, team u8, name str, text str`: a chat line. `format` picks the CS `#Cstrike_Chat_*` string: 0 All, 1 AllDead, 2 AllSpec, 3 CT, 4 T, 5 CT_Dead, 6 T_Dead, 7 Spec; `team` is the sender's (colours the name) |
 
 - `actor` is the receiver's full authoritative state after command `ack_seq`:
@@ -115,6 +115,15 @@ Measured size: a snapshot for a 10-player game (own actor, 9 players, 4 events) 
   - Halftime after 15 rounds: teams swap, money resets. First to 16 wins; at 15–15 it's a draw. The final result shows for 10 s, then a new match.
   - Spawns: T players use `info_player_deathmatch` and CT players `info_player_start`.
 
+## Addons
+
+A room's `addons` bits are set on every player it spawns (`actor` ends with `addons u8`, then, when nonzero, `jump_flags u8` (air jumps left in bits 0–3, 16 parachute open, 32 parachute gravity) and `air_jump_at u32`). The shared simulation runs them, so prediction matches. Player snapshot flag 64 means the parachute is open.
+
+**Double jump + parachute** (bit 1), rewritten from lonewolf's Enhanced MultiJump 0.7.1 and Enhanced Parachute Lite 0.2:
+- One air jump per airtime, on a fresh Space press at least 0.2 s after the ground jump. Falling, it gives the full jump speed (268.33); rising, it reaches the first jump's apex plus one jump height (Torricelli). Horizontal speed above 1.2 × max speed is cut to 0.8 of that, as in a bunnyhop.
+- Holding E in the air opens the parachute: below −100 u/s the fall is braked by 40 u/s per tick with gravity × 0.1337. Releasing E or landing closes it.
+- Other players see amx_parachute's `parachute.mdl`: deploy (to frame 100/255), idle at framerate 0.4, detach on landing; gone at once when E is released in the air.
+
 ## Chat
 
 Follows ReGameDLL `Host_Say`:
@@ -128,6 +137,7 @@ The client draws it like CS's `CHudSayText`: 5 lines at the bottom left, the top
 
 ## Rooms
 
+- The pinned room `JUTALOM`, "[datstrike] Jutalom a nap végén", always exists (16 players, $800, every addon) and never expires.
 - One server process hosts up to **64 rooms**, each an independent game: its own players, tick, events and scores.
 - Every room shares the map and models loaded once at startup.
 - Codes are 5 characters from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`. Confusable characters are left out because codes are read aloud and typed.
