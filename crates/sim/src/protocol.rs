@@ -8,7 +8,7 @@ use crate::pmove::PlayerState;
 use formats::reader::Reader;
 use glam::{Vec2, Vec3};
 
-pub const VERSION: u16 = 12;
+pub const VERSION: u16 = 13;
 /// Largest message a client may send (the server drops the connection above this).
 pub const MAX_CLIENT_MESSAGE: usize = 4096;
 pub const MAX_NAME: usize = 24;
@@ -468,7 +468,14 @@ fn write_actor(w: &mut W, a: &Actor) {
         w.f64(ws.decrease_at);
         w.f32(ws.accuracy);
         w.f64(ws.last_fire);
-        w.u8(ws.spraying as u8 | (ws.kick_right as u8) << 1 | (ws.alt as u8) << 2 | (ws.left as u8) << 3);
+        // C4 arming and grenade throw state (bit 128: their timers follow): without them a replay
+        // restarts the plant every snapshot.
+        let timed = ws.armed_at.is_some() || ws.pin || ws.thrown;
+        w.u8(ws.spraying as u8 | (ws.kick_right as u8) << 1 | (ws.alt as u8) << 2 | (ws.left as u8) << 3 | (ws.placing as u8) << 4 | (ws.pin as u8) << 5 | (ws.thrown as u8) << 6 | (timed as u8) << 7);
+        if timed {
+            w.f64(ws.armed_at.unwrap_or(-1.0));
+            w.f64(ws.idle_at);
+        }
         w.u8(ws.zoom);
         w.u8(ws.resume_zoom);
         w.u8(ws.burst_left);
@@ -484,7 +491,7 @@ fn write_actor(w: &mut W, a: &Actor) {
     let ad = &a.addons;
     w.u8(ad.flags);
     if ad.flags != 0 {
-        w.u8(ad.air_jumps | (ad.parachute as u8) << 4 | (ad.low_gravity as u8) << 5);
+        w.u8(ad.air_jumps | (ad.parachute as u8) << 4 | (ad.low_gravity as u8) << 5 | (ad.use_from_ground as u8) << 6);
         w.u32(ad.air_jump_at);
     }
 }
@@ -527,6 +534,12 @@ fn read_actor(r: &mut R) -> Res<Actor> {
         ws.last_fire = r.f64()?;
         let f = r.u8()?;
         (ws.spraying, ws.kick_right, ws.alt, ws.left) = (f & 1 != 0, f & 2 != 0, f & 4 != 0, f & 8 != 0);
+        (ws.placing, ws.pin, ws.thrown) = (f & 16 != 0, f & 32 != 0, f & 64 != 0);
+        if f & 128 != 0 {
+            let armed = r.f64()?;
+            ws.armed_at = (armed >= 0.0).then_some(armed);
+            ws.idle_at = r.f64()?;
+        }
         ws.zoom = r.u8()?;
         ws.resume_zoom = r.u8()?;
         ws.burst_left = r.u8()?;
@@ -543,7 +556,7 @@ fn read_actor(r: &mut R) -> Res<Actor> {
     }
     if ad.flags != 0 {
         let f = r.u8()?;
-        (ad.air_jumps, ad.parachute, ad.low_gravity) = (f & 15, f & 16 != 0, f & 32 != 0);
+        (ad.air_jumps, ad.parachute, ad.low_gravity, ad.use_from_ground) = (f & 15, f & 16 != 0, f & 32 != 0, f & 64 != 0);
         ad.air_jump_at = r.u32()?;
     }
     Ok(Actor { state, loadout, health, alive, frozen: flags & 4 != 0, armor, helmet: flags & 8 != 0, defuser: flags & 16 != 0, nvg: flags & 32 != 0, addons: ad })
@@ -976,7 +989,7 @@ mod tests {
         a.loadout.ammo[defs.iter().find(|d| d.id == "m4a1").unwrap().ammo_index.unwrap()] = 90;
         a.loadout.current = defs.iter().position(|d| d.id == "m4a1").unwrap();
         (a.armor, a.helmet, a.defuser) = (73.25, true, true);
-        a.addons = AddonState { flags: addons::ALL, air_jumps: 1, air_jump_at: 123_456, parachute: true, low_gravity: true };
+        a.addons = AddonState { flags: addons::ALL, air_jumps: 1, air_jump_at: 123_456, parachute: true, low_gravity: true, use_from_ground: true };
         let mut ev = Vec::new();
         for s in 1..40 {
             let c = PlayerCmd { forward: 1.0, buttons: crate::player::buttons::ATTACK, ..Default::default() };
@@ -1015,7 +1028,13 @@ mod tests {
         let snap = Snapshot {
             tick: 4000,
             ack_seq: 3990,
-            you: Some(actor()),
+            you: Some({
+                // Mid-plant and mid-throw state travels too (set on a carried weapon; only the codec is under test).
+                let mut a = actor();
+                let ws = &mut a.loadout.weapons[a.loadout.current];
+                (ws.armed_at, ws.placing, ws.pin, ws.thrown, ws.idle_at) = (Some(1.5), true, true, true, 2.25);
+                a
+            }),
             round: RoundInfo { phase: phase::PLANTED, time_left: 34.5, score: [7, 9], money: 16000, can_buy: true, bomb: Some((Vec3::new(1.0, -2.0, 3.0), 45.0)) },
             players: vec![PlayerSnap { id: 3, team: team::CT, model: 2, origin: Vec3::new(1.0, 2.0, 3.0), velocity: Vec3::X * 250.0, yaw: 90.0, pitch: -10.0, ducked: true, alive: false, on_ground: false, reloading: true, weapon: 1, death_seq: 4, shield: true, shield_up: true, parachute: true }],
             items: vec![ItemSnap { id: 513, weapon: 16, origin: Vec3::new(-5.0, 6.5, 7.0), yaw: 270.0 }],

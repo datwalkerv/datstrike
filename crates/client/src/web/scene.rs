@@ -99,6 +99,8 @@ struct Puppet {
     shield: Shield,
     /// The parachute canopy: sequence (0 deploy, 1 idle, 2 detach) and seconds into it.
     chute: Option<(usize, f32)>,
+    /// The canopy's harness bones (`Bip01` … `Spine2`) on this player's skeleton.
+    chute_merge: BoneMerge,
     origin: Vec3,
     yaw: f32,
     pitch: f32,
@@ -285,6 +287,7 @@ impl Scene {
             merge,
             merge_weapon: (weapon, false),
             chute: None,
+            chute_merge: BoneMerge::new(&self.models[self.parachute].mdl, &self.models[model].mdl),
             shield: (false, false),
             origin: Vec3::ZERO,
             yaw: 0.0,
@@ -619,13 +622,13 @@ impl Scene {
                 sp.merge_weapon = (sp.weapon, sp.shield.0);
             }
             if let Some((seq, t)) = sp.chute {
-                // MOVETYPE_FOLLOW: at the player's origin, turned with it.
+                // MOVETYPE_FOLLOW: the harness bones merge onto the player's spine (the pack sits on
+                // its back); the canopy bones play the chute's own sequence.
                 let m = &self.models[self.parachute];
-                sample(&m.mdl, seq, chute_frame(&m.mdl, seq, t), 0.0, &mut self.poses);
-                build_matrices(&m.mdl, &self.poses, Mat4::from_translation(sp.origin) * Mat4::from_rotation_z(sp.yaw.to_radians()), &mut self.bones);
+                sp.chute_merge.update(&m.mdl, &sp.bones, Mat4::IDENTITY, seq, chute_frame(&m.mdl, seq, t), &mut self.bones);
                 pass.push(m.gpu, &vp, &light, &self.bones, false);
             }
-            sp.merge.update(&wm.mdl, &sp.bones, Mat4::IDENTITY, &mut self.held_bones);
+            sp.merge.update(&wm.mdl, &sp.bones, Mat4::IDENTITY, 0, 0.0, &mut self.held_bones);
             sp.muzzle = w.held_flash(sp.shield.0).and_then(|i| self.held_bones.get(i)).map(|m| m.w_axis.truncate());
             pass.push(wm.gpu, &vp, &light, &self.held_bones, false);
         }

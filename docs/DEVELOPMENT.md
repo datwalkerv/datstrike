@@ -25,8 +25,9 @@ assets/gfx/env/des{up,dn,lf,rt,ft,bk}.tga    skybox
 assets/maps/dust2/de_dust2.{bsp,nav,res,txt}
 assets/models/{players,weapons}/**.mdl         players: terror, leet, arctic, guerilla, urban, gsg9, sas, gign
 assets/sound/{player,weapons}/*.wav
-assets/decals.wad                            bullet holes ({shot1-5})
+assets/decals.wad                            bullet holes ({shot1-5}), HE scorch marks ({scorch1,2})
 assets/sprites/muzzleflash{1,2,3}.spr, assets/sprites/wall_puff1.spr   shot effects
+assets/sprites/black_smoke{1-4}.spr          smoke grenade's dark puffs (cstrike/sprites)
 assets/ui/vgui/*.tga                         team/class menu pictures (cstrike/gfx/vgui)
 ```
 
@@ -57,7 +58,7 @@ cargo run -p server --release -- --assets assets/baked   # ws://[::]:27015 (IPv6
 # (http://localhost:5173/?room=CODE) or type the code. ?play starts the offline sandbox (dev only).
 ```
 
-The Vite dev server serves `assets/baked/` at `/dev-assets/`; `pnpm build` ships the same paks zstd-compressed. Controls: WASD to move, the mouse to look, click to fire, right click for the secondary (silencer, scope, burst mode, knife stab), R to reload, 1–5 to pick a weapon slot, Q for the last weapon, the mouse wheel to cycle, B for the buy menu, `,` and `.` to buy ammo, M for the team menu, Space to jump, Ctrl or C to crouch, Shift to walk, Tab for the scoreboard, P to toggle PVS culling, `` ` `` for the performance overlay, and Esc for the pause menu.
+The Vite dev server serves `assets/baked/` at `/dev-assets/`; `pnpm build` ships the same paks zstd-compressed. Controls: WASD to move, the mouse to look, click to fire, right click for the secondary (silencer, scope, burst mode, knife stab), R to reload, 1–5 to pick a weapon slot, Q for the last weapon, the mouse wheel to cycle, B for the buy menu, `,` and `.` to buy ammo, M for the team menu, Space to jump, Ctrl or C to crouch, Shift to walk, Tab for the scoreboard, P to toggle PVS culling, `` ` `` for the performance overlay, Alt+Enter for fullscreen, and Esc for the pause menu.
 
 ## Layout
 

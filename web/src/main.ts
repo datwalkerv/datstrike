@@ -398,7 +398,7 @@ const ACTION_LABELS: Record<config.Action, string> = {
   JUMP: "Jump", DUCK: "Crouch", WALK: "Walk", RELOAD: "Reload", USE: "Use (defuse)",
 };
 /** Key codes reserved by the game UI. */
-const RESERVED = new Set(["Escape", "Tab", "Backquote", "KeyV", "KeyP", "KeyB", "KeyG", "KeyN", "KeyY", "KeyU", "KeyQ", "KeyM", "KeyF", "Comma", "Period", ...[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `Digit${n}`)]);
+const RESERVED = new Set(["Escape", "Tab", "Backquote", "KeyV", "KeyP", "KeyB", "KeyG", "KeyN", "KeyY", "KeyU", "KeyQ", "KeyM", "Comma", "Period", ...[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `Digit${n}`)]);
 const keyName = (code: string) => code.replace(/^Key|^Digit/, "").replace(/(Left|Right)$/, " $1");
 
 function drawBinds() {
@@ -858,7 +858,8 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
     // Esc in the pause menu goes back in. In fullscreen the page itself released the mouse, so
     // Chrome re-locks without a click; outside it the browser took Esc and only a click re-locks.
     if (e.code === "Escape" && current === "pause" && !e.repeat && performance.now() - pausedAt > 300) resume(); // not the Esc that paused
-    if (e.code === "KeyF" && !e.repeat && !e.ctrlKey && !e.metaKey && (input.locked || current === "pause")) toggleFullscreen();
+    // Alt+Enter (Option+Enter on a Mac), the classic game toggle: a lone key was too easy to hit.
+    if (e.code === "Enter" && e.altKey && !e.repeat && (input.locked || current === "pause")) (e.preventDefault(), toggleFullscreen());
     if (e.code === "Escape" && current === "team") teamList.querySelector<HTMLButtonElement>("button.cancel")?.click();
     if (e.code === "KeyM" && input.locked && server) openTeamMenu();
     if (e.code === "Backquote") hud.fps.style.visibility = (perfEl.hidden = !perfEl.hidden) ? "" : "hidden";

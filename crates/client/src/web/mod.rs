@@ -937,8 +937,16 @@ impl Engine {
                 GameEvent::Explode { weapon, origin } => {
                     let Some(g) = self.defs.get(weapon as usize).and_then(|d| d.grenade.clone()) else { continue };
                     match g.kind {
-                        GrenadeKind::He => self.effects.explosion(&self.atlas, origin),
-                        GrenadeKind::Smoke => self.effects.smoke(origin),
+                        GrenadeKind::He => {
+                            self.effects.explosion(&self.atlas, origin);
+                            // CS Explode3 traces 40 u down from where it landed; the server sends the
+                            // fireball lifted ~46 u off that spot, so reach down past it.
+                            let tr = self.collision.trace(origin, origin - Vec3::Z * 64.0, Hull::Point);
+                            if tr.fraction < 1.0 {
+                                self.effects.scorch(&self.atlas, tr.end, tr.normal);
+                            }
+                        }
+                        GrenadeKind::Smoke => self.effects.smoke(&self.atlas, origin),
                         GrenadeKind::Flash => {}
                     }
                     if let Some(a) = &mut self.audio {
@@ -1104,13 +1112,15 @@ impl Engine {
 
 /// The shot effect images from the common pak (`spr/`, `dcl/`; see `sim::weapons`).
 fn effect_atlas(common: &[u8]) -> Result<Atlas, String> {
-    use sim::weapons::{DECALS, EFFECT_SPRITES};
+    use sim::weapons::{DECALS, EFFECT_SPRITES, SCORCH_DECALS};
     let pak = Pak::parse(common).map_err(|e| e.to_string())?;
     let get = |name: String| pak.get(&name).ok_or(format!("{name} is not in common.pak (re-bake it)"));
     let sprites = EFFECT_SPRITES.iter().map(|s| get(format!("spr/{s}"))).collect::<Result<Vec<_>, _>>()?;
     let decals = DECALS.iter().map(|d| get(format!("dcl/{d}"))).collect::<Result<Vec<_>, _>>()?;
-    let [f1, f2, f3, puff, fexplo, eexplo, zerog, smoke, glow] = sprites[..] else { unreachable!("EFFECT_SPRITES has 9") };
-    Atlas::build(&[f1, f2, f3], puff, &[fexplo, eexplo, zerog], smoke, glow, &decals)
+    let scorches = SCORCH_DECALS.iter().map(|d| get(format!("dcl/{d}"))).collect::<Result<Vec<_>, _>>()?;
+    let [f1, f2, f3, puff, fexplo, eexplo, zerog, smoke, glow, b1, b2, b3, b4] = sprites[..] else { unreachable!("EFFECT_SPRITES has 13") };
+    // The dark smoke puffs ride along as explosions[BLACK_SMOKE..] (same additive one-shot sprites).
+    Atlas::build(&[f1, f2, f3], puff, &[fexplo, eexplo, zerog, b1, b2, b3, b4], smoke, glow, &decals, &scorches)
 }
 
 /// Real time (monotonic) in seconds.

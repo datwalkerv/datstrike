@@ -107,3 +107,40 @@ fn shots_into_the_sky_end_next_to_sky() {
     assert!(!near_sky(Vec3::NEG_Z), "the floor is not sky");
     assert!(!near_sky(Vec3::X) || !near_sky(Vec3::NEG_X), "some wall is not sky");
 }
+
+/// Holding fire with the C4 in each dust2 bomb site: kneels, stays put, and plants in 3 s.
+#[test]
+fn plants_in_both_bomb_sites_kneeling() {
+    use sim::combat::WeaponEvent;
+    use sim::player::{buttons as cmd_buttons, run_cmd, Actor, PlayerCmd};
+    let Some((_, w)) = load() else { return };
+    let defs = sim::weapons::WeaponDefs::from_json(include_str!("../../../data/weapons.json")).unwrap().weapons;
+    let c4 = defs.iter().position(|d| d.id == "c4").unwrap();
+    assert_eq!(w.bomb_zones.len(), 2);
+    for &(lo, hi) in &w.bomb_zones {
+        // Stand on the floor under the zone's centre.
+        let top = Vec3::new((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0, hi.z - 40.0);
+        let floor = w.trace(top, top - Vec3::Z * 1000.0, Hull::Stand);
+        let mut a = Actor::spawn(&w, floor.end, &defs);
+        a.loadout.give(&defs, c4);
+        a.loadout.ammo[defs[c4].ammo_index.unwrap()] = 1;
+        let mut ev = Vec::new();
+        let start = a.state.origin;
+        let mut seq = 1;
+        let mut drive = |a: &mut Actor, ev: &mut Vec<WeaponEvent>, ticks: u32, buttons: u8| {
+            for _ in 0..ticks {
+                let cmd = PlayerCmd { forward: 1.0, buttons, weapon: c4 as u8, ..Default::default() };
+                run_cmd(&w, &defs, a, &cmd, seq, ev);
+                seq += 1;
+            }
+        };
+        drive(&mut a, &mut ev, 64, 0); // settle and draw the C4 (walking forward)
+        ev.clear();
+        let at = a.state.origin;
+        drive(&mut a, &mut ev, 64, cmd_buttons::ATTACK);
+        assert!(a.state.ducked, "kneels while arming at {start}");
+        assert!(a.state.origin.truncate().distance(at.truncate()) < 1.0, "stays put while arming");
+        drive(&mut a, &mut ev, 160, cmd_buttons::ATTACK);
+        assert!(ev.iter().any(|e| matches!(e, WeaponEvent::Plant { .. })), "planted at {start}: {ev:?}");
+    }
+}

@@ -456,10 +456,16 @@ pub struct Sounds {
 }
 
 /// Effect sprites shipped in the common pak as `spr/<name>`: three muzzle flashes, the wall puff,
-/// the explosion sprites (CS `Fireball3`, `Fireball2`, `Fireball`), the smoke puff and the C4's LED glow.
-pub const EFFECT_SPRITES: [&str; 9] = ["muzzleflash1.spr", "muzzleflash2.spr", "muzzleflash3.spr", "wall_puff1.spr", "fexplo.spr", "eexplo.spr", "zerogxplode.spr", "gas_puff_01.spr", "ledglow.spr"];
+/// the explosion sprites (CS `Fireball3`, `Fireball2`, `Fireball`), the smoke puff, the C4's LED glow
+/// and the smoke grenade's dark puffs (cs16-client `SMOKE_BLACK`).
+pub const EFFECT_SPRITES: [&str; 13] = [
+    "muzzleflash1.spr", "muzzleflash2.spr", "muzzleflash3.spr", "wall_puff1.spr", "fexplo.spr", "eexplo.spr", "zerogxplode.spr", "gas_puff_01.spr", "ledglow.spr",
+    "black_smoke1.spr", "black_smoke2.spr", "black_smoke3.spr", "black_smoke4.spr",
+];
 /// Bullet hole decals from `decals.wad`, shipped as `dcl/<name>` (raw miptex).
 pub const DECALS: [&str; 5] = ["{shot1", "{shot2", "{shot3", "{shot4", "{shot5"];
+/// The HE grenade's scorch marks (CS Explode3: `DECAL_SCORCH1` or `2`, 50/50), shipped the same way.
+pub const SCORCH_DECALS: [&str; 2] = ["{scorch1", "{scorch2"];
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]

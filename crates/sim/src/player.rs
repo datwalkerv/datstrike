@@ -74,7 +74,9 @@ pub struct Actor {
 pub mod addons {
     /// Double jump + parachute: lonewolf's Enhanced MultiJump 0.7.1 and Enhanced Parachute Lite 0.2.
     pub const JUMP_PARACHUTE: u8 = 1;
-    pub const ALL: u8 = JUMP_PARACHUTE;
+    /// `/rs` or `/resetscore` in chat zeroes the sender's kills and deaths (AMXX "Reset Score").
+    pub const RESET_SCORE: u8 = 2;
+    pub const ALL: u8 = JUMP_PARACHUTE | RESET_SCORE;
 }
 
 /// Addon state of one player.
@@ -90,6 +92,9 @@ pub struct AddonState {
     pub parachute: bool,
     /// Parachute gravity (0.1337) for the next move.
     pub low_gravity: bool,
+    /// E has been held since the player was last on the ground: the parachute stays shut until it
+    /// is let go (else landing with E held, or stepping down a stair, reopens it).
+    pub use_from_ground: bool,
 }
 
 /// MultiJump `JUMP_TIME_WAIT` 0.2 s, in ticks.
@@ -186,13 +191,17 @@ pub fn run_cmd(world: &dyn Collide, defs: &[WeaponDef], a: &mut Actor, cmd: &Pla
     let before = a.state;
     // Frozen: no walking or jumping (crouching is allowed, as in CS freeze time).
     let (forward, side, move_buttons) = if a.frozen { (0.0, 0.0, pmove::buttons::DUCK) } else { (cmd.forward, cmd.side, pmove::buttons::JUMP | pmove::buttons::DUCK | pmove::buttons::WALK) };
-    let mv = UserCmd { forward, side, yaw: cmd.yaw, pitch: cmd.pitch, buttons: cmd.buttons & move_buttons };
+    let mut mv = UserCmd { forward, side, yaw: cmd.yaw, pitch: cmd.pitch, buttons: cmd.buttons & move_buttons };
+    // Arming the C4: kneel and stay put until it is planted or let go.
+    if a.loadout.arming(t).is_some() {
+        (mv.forward, mv.side, mv.buttons) = (0.0, 0.0, pmove::buttons::DUCK);
+    }
     let addon = a.addons.flags & addons::JUMP_PARACHUTE != 0;
     let jump_press = mv.buttons & pmove::buttons::JUMP != 0 && before.old_buttons & pmove::buttons::JUMP == 0;
     if addon {
         air_jump(a, &vars, jump_press, seq);
         // Parachute client_cmdStart: E pressed while airborne opens it.
-        a.addons.parachute |= cmd.buttons & buttons::USE != 0 && !before.on_ground;
+        a.addons.parachute |= cmd.buttons & buttons::USE != 0 && !before.on_ground && !a.addons.use_from_ground;
         if a.addons.low_gravity {
             vars.gravity *= PARACHUTE_GRAVITY;
         }
@@ -202,7 +211,9 @@ pub fn run_cmd(world: &dyn Collide, defs: &[WeaponDef], a: &mut Actor, cmd: &Pla
         if jump_press && before.on_ground && !a.state.on_ground {
             a.addons.air_jump_at = seq + AIR_JUMP_WAIT;
         }
-        parachute(a, cmd.buttons & buttons::USE != 0);
+        let use_held = cmd.buttons & buttons::USE != 0;
+        parachute(a, use_held);
+        a.addons.use_from_ground = use_held && (a.addons.use_from_ground || a.state.on_ground);
         if a.state.on_ground {
             a.addons.air_jumps = 1;
         }
@@ -420,6 +431,46 @@ mod tests {
                 assert!(a.state.velocity.z < -500.0, "addon off: free fall");
             }
         }
+        // E still held on landing: the parachute closes on the ground and stays closed.
+        let mut a = spawn(true);
+        a.state.origin.z = 300.0;
+        let mut seq = 0;
+        drive(&w, &defs, &mut a, &mut seq, 30, |_| buttons::USE);
+        assert!(a.addons.parachute, "open in the air");
+        for _ in 0..600 {
+            drive(&w, &defs, &mut a, &mut seq, 1, |_| buttons::USE);
+            if a.state.on_ground {
+                assert!(!a.addons.parachute && !a.addons.low_gravity, "closed on landing at seq {seq}");
+            }
+        }
+        assert!(a.state.on_ground, "landed: {}", a.state.origin.z);
+        // Still holding E: a new jump, or a step down, doesn't reopen it until E is let go.
+        drive(&w, &defs, &mut a, &mut seq, 1, |_| buttons::USE | buttons::JUMP);
+        let mut opened = false;
+        for _ in 0..80 {
+            drive(&w, &defs, &mut a, &mut seq, 1, |_| buttons::USE);
+            opened |= a.addons.parachute;
+        }
+        assert!(!opened && a.state.on_ground, "E held from the ground keeps it shut");
+        drive(&w, &defs, &mut a, &mut seq, 1, |_| 0);
+        drive(&w, &defs, &mut a, &mut seq, 1, |_| buttons::JUMP);
+        drive(&w, &defs, &mut a, &mut seq, 30, |_| 0);
+        drive(&w, &defs, &mut a, &mut seq, 1, |_| buttons::USE);
+        assert!(a.addons.parachute, "let go, jump, press E in the air: it opens");
+        // Walking off a step with E held from the ground: no canopy.
+        let stairs = BoxWorld::default().with([-4096.0, -4096.0, -64.0], [4096.0, 4096.0, 0.0]).with([-4096.0, -4096.0, 0.0], [0.0, 4096.0, 16.0]);
+        let mut a = Actor::spawn(&stairs, Vec3::new(-100.0, 0.0, 60.0), &defs);
+        a.addons.flags = addons::ALL;
+        let mut seq = 0;
+        drive(&stairs, &defs, &mut a, &mut seq, 32, |_| 0); // settle on the step
+        let mut opened = false;
+        for _ in 0..200 {
+            seq += 1;
+            let c = PlayerCmd { forward: 1.0, buttons: buttons::USE, weapon: a.loadout.current as u8, ..Default::default() };
+            run_cmd(&stairs, &defs, &mut a, &c, seq, &mut Vec::new());
+            opened |= a.addons.parachute;
+        }
+        assert!(a.state.origin.x > 100.0 && !opened, "stepped down without a canopy: x {}", a.state.origin.x);
     }
 
     #[test]

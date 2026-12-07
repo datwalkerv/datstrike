@@ -446,6 +446,16 @@ mod tests {
     }
 
     #[test]
+    fn jumps_while_ducked() {
+        let w = floor();
+        let mut p = standing(&w);
+        let duck = UserCmd { buttons: buttons::DUCK, ..Default::default() };
+        run(&w, &mut p, duck, 8);
+        run(&w, &mut p, UserCmd { buttons: buttons::DUCK | buttons::JUMP, ..Default::default() }, 1);
+        assert!(p.ducked && !p.on_ground && p.velocity.z > 200.0, "crouched jump: {p:?}");
+    }
+
+    #[test]
     fn duck_keeps_feet_and_cannot_stand_under_low_ceiling() {
         // Ceiling 50 units above the floor: fits ducked (36) but not standing (72).
         let w = floor().with([100.0, -512.0, 50.0], [512.0, 512.0, 100.0]);

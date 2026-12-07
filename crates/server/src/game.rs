@@ -4,7 +4,7 @@
 use formats::mdl::Mdl;
 use glam::{Mat4, Vec3};
 use sim::combat::{angle_vectors, group, hit_damage, hitscan, melee_hit, Target, WeaponEvent};
-use sim::player::{buttons, run_cmd, time_of, Actor, PlayerCmd};
+use sim::player::{addons, buttons, run_cmd, time_of, Actor, PlayerCmd};
 use sim::playeranim::{death_sequence, AnimInput, AnimScratch, PlayerAnim, DEATH_SEQUENCES};
 use sim::pmove::{TICK_DT, TICK_RATE};
 use sim::solids::WithPlayers;
@@ -954,6 +954,12 @@ impl Game {
         if text.is_empty() {
             return;
         }
+        // Reset Score addon: the command is handled, not said (the plugin's PLUGIN_HANDLED).
+        if self.addons & addons::RESET_SCORE != 0 && (text.eq_ignore_ascii_case("/rs") || text.eq_ignore_ascii_case("/resetscore")) {
+            (p.kills, p.deaths) = (0, 0);
+            self.notices.push((id, "You have just reset your score".into()));
+            return;
+        }
         let dead = !p.actor.alive || p.team == team::SPEC;
         let format = match (team_only, p.team, dead) {
             (_, team::SPEC, _) if team_only => chat::SPEC,
@@ -1846,6 +1852,24 @@ pub(crate) mod tests {
         g.chats.clear();
         let long = said(&mut g, t, false, &"é".repeat(100));
         assert_eq!(long[0].2.len(), 108, "cut to CS's 108 bytes (54 two-byte chars)");
+    }
+
+    #[test]
+    fn reset_score_addon_zeroes_kills_and_deaths_silently() {
+        let Some(a) = assets() else { return };
+        let mut g = Game::new(Rc::new(a));
+        let t = enter(&mut g, "t");
+        let reset = |g: &mut Game, on: bool| {
+            g.addons = if on { addons::RESET_SCORE } else { 0 };
+            (g.players.get_mut(&t).unwrap().kills, g.players.get_mut(&t).unwrap().deaths) = (7, 3);
+            g.tick += TICK_RATE; // past the chat flood wait
+            g.chats.clear();
+            g.message(t, ClientMsg::Say { team: false, text: " /RS ".into() });
+            (g.players[&t].kills, g.players[&t].deaths, g.chats.len())
+        };
+        assert_eq!(reset(&mut g, false), (7, 3, 1), "without the addon it is just chat");
+        assert_eq!(reset(&mut g, true), (0, 0, 0), "reset, and nobody sees the command");
+        assert!(g.notices.iter().any(|(id, n)| *id == t && n.contains("reset your score")));
     }
 
     #[test]

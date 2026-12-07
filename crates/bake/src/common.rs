@@ -6,7 +6,7 @@
 
 use crate::{basename, sound_path, SourceFile};
 use formats::{mdl::Mdl, miptex::MipTex, pak::PakWriter, spr::Spr, wad::Wad, wav::Wav};
-use sim::weapons::{DECALS, EFFECT_SPRITES};
+use sim::weapons::{DECALS, EFFECT_SPRITES, SCORCH_DECALS};
 use std::collections::HashSet;
 
 /// Returns the pak and a one-line summary.
@@ -24,7 +24,7 @@ pub fn build(files: &[SourceFile]) -> Result<(Vec<u8>, Vec<String>), String> {
         }
         if name == "decals.wad" && seen.insert(name.clone()) {
             let wad = Wad::parse(d).map_err(|e| format!("{path}: {e}"))?;
-            for dcl in DECALS {
+            for dcl in DECALS.iter().chain(&SCORCH_DECALS) {
                 let e = wad.find(dcl).ok_or_else(|| format!("{path}: no {dcl}"))?;
                 MipTex::parse(wad.raw(e)).map_err(|e| format!("{path} {dcl}: {e}"))?;
                 pak.add(format!("dcl/{dcl}"), wad.raw(e).to_vec());
@@ -53,7 +53,7 @@ pub fn build(files: &[SourceFile]) -> Result<(Vec<u8>, Vec<String>), String> {
         }
         pak.add(entry, d.clone());
     }
-    let need = EFFECT_SPRITES.iter().map(|s| format!("spr/{s}")).chain(DECALS.iter().map(|d| format!("dcl/{d}")));
+    let need = EFFECT_SPRITES.iter().map(|s| format!("spr/{s}")).chain(DECALS.iter().chain(&SCORCH_DECALS).map(|d| format!("dcl/{d}")));
     let missing: Vec<String> = need.filter(|e| !seen.contains(e)).collect();
     if !missing.is_empty() {
         return Err(format!("missing shot effects (copy decals.wad and sprites/ into assets): {}", missing.join(", ")));

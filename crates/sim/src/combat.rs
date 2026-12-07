@@ -489,10 +489,10 @@ impl Loadout {
             return;
         }
         let def = &defs[i];
-        // CS ShieldSecondaryFire: with the shield, right click raises or lowers it (again every
-        // 0.4 s while held, and also during a reload, which it cancels).
+        // CS ShieldSecondaryFire: with the shield, a right click raises or lowers it (at most every
+        // 0.4 s, and also during a reload, which it cancels). One flip per press, not per 0.4 s held.
         let w = &mut self.weapons[i];
-        if self.shield && def.shield.is_some() && inp.attack2 && (t >= self.next_attack2 || w.reloading()) && !w.pin {
+        if self.shield && def.shield.is_some() && fresh2 && (t >= self.next_attack2 || w.reloading()) && !w.pin {
             w.stop_reload();
             self.shield_up = !self.shield_up;
             self.next_attack = t + 0.4;
@@ -587,7 +587,9 @@ impl Loadout {
                 return;
             }
         }
-        if inp.attack2 && t >= self.next_attack2 {
+        // With the shield, right click is the shield's alone (CS ShieldSecondaryFire replaces it).
+        let shielded = self.shield && def.shield.is_some();
+        if inp.attack2 && t >= self.next_attack2 && !shielded {
             let w = &mut self.weapons[i];
             match &def.secondary {
                 Some(Secondary::Silencer { toggle_time, .. }) if fresh2 => {
@@ -1266,12 +1268,14 @@ mod tests {
         let ev = run2(&mut l, &d, 64, 1, |_| true);
         assert_eq!(ev, [WeaponEvent::Shield { weapon: glock, up: true }]);
         assert_eq!(l.max_speed(&d), 180.0);
-        assert!(run2(&mut l, &d, 65, 25, |_| true).is_empty(), "held: 0.4 s before it can drop again");
-        assert_eq!(run2(&mut l, &d, 90, 1, |_| true), [WeaponEvent::Shield { weapon: glock, up: false }]);
-        run2(&mut l, &d, 91, 30, |k| k == 116);
+        assert!(run2(&mut l, &d, 65, 40, |_| true).is_empty(), "held: one flip per press");
+        assert!(run2(&mut l, &d, 105, 1, |_| true).is_empty() && run2(&mut l, &d, 106, 1, |_| false).is_empty());
+        assert_eq!(run2(&mut l, &d, 107, 1, |_| true), [WeaponEvent::Shield { weapon: glock, up: false }]);
+        assert!(run2(&mut l, &d, 108, 2, |k| k == 109).is_empty(), "a quick second press waits out the 0.4 s");
+        run2(&mut l, &d, 110, 30, |k| k == 136);
         assert!(l.shield_up && !l.weapons[glock].alt, "right click no longer toggles burst");
-        assert_eq!(fires(&run(&mut l, &d, 150, 1, |_| true, false)), 1, "pistols fire with it raised (no check in CS)");
-        assert!(!run(&mut l, &d, 160, 64, |_| false, true).iter().any(|e| matches!(e, WeaponEvent::Reload { .. })), "no reload while raised");
+        assert_eq!(fires(&run(&mut l, &d, 170, 1, |_| true, false)), 1, "pistols fire with it raised (no check in CS)");
+        assert!(!run(&mut l, &d, 180, 64, |_| false, true).iter().any(|e| matches!(e, WeaponEvent::Reload { .. })), "no reload while raised");
         l.select(&d, he, 300.0 * DT as f64, &mut Vec::new());
         assert!(!l.shield_up, "drawing a weapon lowers it");
         run2(&mut l, &d, 400, 1, |_| true);

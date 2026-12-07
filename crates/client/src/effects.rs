@@ -35,6 +35,10 @@ const SMOKE_SCALE: f32 = 5.0;
 const SMOKE_FADE_AT: f32 = 15.0;
 const SMOKE_FADE_RATE: f32 = 18.0 / 255.0;
 const SMOKE_LIFE: f32 = 30.0;
+/// Engine `FTENT_SPRANIMATELOOP`: looping temp entities step 10 frames a second.
+const SMOKE_FPS: f32 = 10.0;
+/// `atlas.explosions[BLACK_SMOKE..BLACK_SMOKE + 4]`: `black_smoke1-4.spr`.
+pub const BLACK_SMOKE: usize = 3;
 /// Decals sit this far off the wall so they don't z-fight with it.
 const DECAL_OFFSET: f32 = 0.2;
 
@@ -52,6 +56,8 @@ pub struct Atlas {
     pub rgba: Vec<u8>,
     pub images: Vec<Image>,
     pub decals: Range<usize>,
+    /// The HE scorch marks (`{scorch1`, `{scorch2`).
+    pub scorch: Range<usize>,
     /// Frames of each muzzle flash sprite.
     pub flashes: Vec<Range<usize>>,
     pub puff: Range<usize>,
@@ -68,20 +74,24 @@ const ATLAS_WIDTH: u32 = 1024;
 
 impl Atlas {
     /// `flashes`: muzzle flash sprites; `puff`: the wall puff sprite; `explosions`/`smoke`: the
-    /// grenade sprites; `decals`: `{shot` miptex lumps.
-    pub fn build(flashes: &[&[u8]], puff: &[u8], explosions: &[&[u8]], smoke: &[u8], glow: &[u8], decals: &[&[u8]]) -> Result<Atlas, String> {
+    /// grenade sprites; `decals`/`scorches`: `{shot`/`{scorch` miptex lumps.
+    pub fn build(flashes: &[&[u8]], puff: &[u8], explosions: &[&[u8]], smoke: &[u8], glow: &[u8], decals: &[&[u8]], scorches: &[&[u8]]) -> Result<Atlas, String> {
         let mut pics: Vec<(u32, u32, Vec<u8>)> = Vec::new();
-        let decal_start = pics.len();
-        for d in decals {
-            let mt = MipTex::parse(d).map_err(|e| e.to_string())?;
-            let data = mt.data.as_ref().ok_or("decal without pixels")?;
-            // GoldSrc '{' decals: the palette's last colour, with the pixel index as coverage
-            // (boosted: at most ~57% in `{shot`, too faint on dust2's dark walls).
-            let c = &data.palette[765..768];
-            let rgba = data.mips[0].iter().flat_map(|&i| [c[0], c[1], c[2], (i as f32 * 1.6).min(255.0) as u8]).collect();
-            pics.push((mt.width, mt.height, rgba));
-        }
-        let decals = decal_start..pics.len();
+        let decal = |lumps: &[&[u8]], pics: &mut Vec<(u32, u32, Vec<u8>)>| -> Result<Range<usize>, String> {
+            let start = pics.len();
+            for d in lumps {
+                let mt = MipTex::parse(d).map_err(|e| e.to_string())?;
+                let data = mt.data.as_ref().ok_or("decal without pixels")?;
+                // GoldSrc '{' decals: the palette's last colour, with the pixel index as coverage
+                // (boosted: at most ~57% in `{shot`, too faint on dust2's dark walls).
+                let c = &data.palette[765..768];
+                let rgba = data.mips[0].iter().flat_map(|&i| [c[0], c[1], c[2], (i as f32 * 1.6).min(255.0) as u8]).collect();
+                pics.push((mt.width, mt.height, rgba));
+            }
+            Ok(start..pics.len())
+        };
+        let decals = decal(decals, &mut pics)?;
+        let scorch = decal(scorches, &mut pics)?;
         let sprite = |raw: &[u8], pics: &mut Vec<(u32, u32, Vec<u8>)>| -> Result<Range<usize>, String> {
             let s = Spr::parse(raw).map_err(|e| e.to_string())?;
             let start = pics.len();
@@ -121,7 +131,7 @@ impl Atlas {
             let (aw, ah) = (ATLAS_WIDTH as f32, height as f32);
             images.push(Image { uv: [x as f32 / aw, y as f32 / ah, (x + w) as f32 / aw, (y + h) as f32 / ah], size: [*w as f32, *h as f32] });
         }
-        Ok(Atlas { width: ATLAS_WIDTH, height, rgba, images, decals, flashes, puff, explosions, smoke, glow, white })
+        Ok(Atlas { width: ATLAS_WIDTH, height, rgba, images, decals, scorch, flashes, puff, explosions, smoke, glow, white })
     }
 }
 
@@ -215,6 +225,28 @@ impl Effects {
 
     /// An HE grenade went off at `pos` (ReGameDLL `Explode3`): the fireball 20 units up, and
     /// the second explosion sprite up to 64 units off to the side.
+    /// An HE grenade's scorch mark on the surface at `point` (CS Explode3 `UTIL_DecalTrace`).
+    pub fn scorch(&mut self, atlas: &Atlas, point: Vec3, normal: Vec3) {
+        self.decal(atlas, atlas.scorch.clone(), point, normal.normalize_or(Vec3::Z));
+    }
+
+    /// One of `images` flat on the surface at `point`, randomly turned; the oldest goes when full.
+    fn decal(&mut self, atlas: &Atlas, images: Range<usize>, point: Vec3, n: Vec3) {
+        let pick = self.random();
+        let image = images.start + ((pick * images.len() as f32) as usize).min(images.len().saturating_sub(1));
+        let size = atlas.images.get(image).map_or([16.0, 16.0], |i| i.size);
+        let (a, b) = plane_axes(n);
+        let (s, c) = (self.random() * std::f32::consts::TAU).sin_cos();
+        let (u, v) = (a * c + b * s, b * c - a * s);
+        let decal = Decal { center: point + n * DECAL_OFFSET, u: u * size[0] * 0.5, v: v * size[1] * 0.5, image };
+        if self.decals.len() < MAX_DECALS {
+            self.decals.push(decal);
+        } else {
+            self.decals[self.next_decal] = decal;
+        }
+        self.next_decal = (self.next_decal + 1) % MAX_DECALS;
+    }
+
     pub fn explosion(&mut self, atlas: &Atlas, pos: Vec3) {
         if atlas.explosions.len() < 2 {
             return;
@@ -250,8 +282,18 @@ impl Effects {
     }
 
     /// A smoke grenade went off at `pos` (cs16-client `EV_CreateSmoke`): 20 light grey puffs,
-    /// the first on it and the rest up to 100 units around, 30 units up, drifting slowly.
-    pub fn smoke(&mut self, pos: Vec3) {
+    /// the first on it and the rest up to 100 units around, 30 units up, drifting slowly. Then
+    /// ReGameDLL `SG_Smoke` sends a dark puff 0.1 s later and every 1 s after, 22 in all.
+    pub fn smoke(&mut self, atlas: &Atlas, pos: Vec3) {
+        for k in 0..22 {
+            let pick = (self.random() * 4.0) as usize;
+            let Some(frames) = atlas.explosions.get(BLACK_SMOKE + pick.min(3)).cloned() else { break };
+            // Additive, renderamt 100-180, grey 155-175, scale 1, 25 fps.
+            let b = (100.0 + self.random() * 80.0) / 255.0 * (155.0 + self.random() * 20.0) / 255.0;
+            // shortcut: no EV_WallPuff_Wind drift (a few units); add it if the puffs look static.
+            self.sprite(frames, pos, 1.0, 25.0, b);
+            self.explosions.last_mut().expect("just pushed").age = -(0.1 + k as f32);
+        }
         for i in 0..20 {
             let (dx, dy) = if i == 0 { (0.0, 0.0) } else { (self.random() * 200.0 - 100.0, self.random() * 200.0 - 100.0) };
             let vel = Vec3::new(self.random() * 10.0 - 5.0, self.random() * 10.0 - 5.0, 0.0);
@@ -263,19 +305,7 @@ impl Effects {
     /// A bullet struck the world at `point` (surface normal `normal`): hole and puff.
     pub fn impact(&mut self, atlas: &Atlas, point: Vec3, normal: Vec3) {
         let n = normal.normalize_or(Vec3::Z);
-        let pick = self.random();
-        let image = atlas.decals.start + ((pick * atlas.decals.len() as f32) as usize).min(atlas.decals.len().saturating_sub(1));
-        let size = atlas.images.get(image).map_or([16.0, 16.0], |i| i.size);
-        let (a, b) = plane_axes(n);
-        let (s, c) = (self.random() * std::f32::consts::TAU).sin_cos();
-        let (u, v) = (a * c + b * s, b * c - a * s);
-        let decal = Decal { center: point + n * DECAL_OFFSET, u: u * size[0] * 0.5, v: v * size[1] * 0.5, image };
-        if self.decals.len() < MAX_DECALS {
-            self.decals.push(decal);
-        } else {
-            self.decals[self.next_decal] = decal;
-        }
-        self.next_decal = (self.next_decal + 1) % MAX_DECALS;
+        self.decal(atlas, atlas.decals.clone(), point, n);
         let vel = n * 12.0 + Vec3::Z * 8.0;
         self.puffs.push(Puff { pos: point + n * 2.0, vel, age: 0.0 });
     }
@@ -355,10 +385,11 @@ impl Effects {
         let mut smoke: Vec<&Smoke> = self.smoke.iter().collect();
         smoke.sort_by(|a, b| b.pos.distance_squared(eye).total_cmp(&a.pos.distance_squared(eye)));
         for s in smoke {
-            let Some(img) = atlas.images.get(atlas.smoke.start) else { break };
+            let frame = atlas.smoke.start + (s.age * SMOKE_FPS) as usize % atlas.smoke.len().max(1);
+            let Some(img) = atlas.images.get(frame) else { break };
             let half = img.size[0] * SMOKE_SCALE * 0.5;
             let a = (1.0 - (s.age - SMOKE_FADE_AT).max(0.0) * SMOKE_FADE_RATE).max(0.0);
-            quad(out, s.pos, right * half, up * half, atlas.smoke.start, [s.grey, s.grey, s.grey, a], 0.0);
+            quad(out, s.pos, right * half, up * half, frame, [s.grey, s.grey, s.grey, a], 0.0);
         }
         let alpha = a0..n(out);
 
@@ -370,7 +401,7 @@ impl Effects {
             let k = 0.22 * (1.0 - t);
             quad(out, p.pos, right * half, up * half, frame, [k, k, k, 1.0], 0.0);
         }
-        for e in &self.explosions {
+        for e in self.explosions.iter().filter(|e| e.age >= 0.0) {
             let frame = e.frames.start + ((e.age * e.fps) as usize).min(e.frames.len().saturating_sub(1));
             let Some(img) = atlas.images.get(frame) else { continue };
             let b = e.brightness;
@@ -479,12 +510,14 @@ mod tests {
             width: 8,
             height: 8,
             rgba: vec![0; 256],
-            images: vec![img(16.0), img(16.0), img(48.0), img(48.0), img(72.0), img(72.0), img(72.0), img(4.0), img(80.0), img(80.0), img(64.0), img(32.0)],
+            images: vec![img(16.0), img(16.0), img(48.0), img(48.0), img(72.0), img(72.0), img(72.0), img(4.0), img(80.0), img(80.0), img(64.0), img(32.0), img(96.0), img(96.0)],
             decals: 0..2,
+            scorch: 12..14,
             flashes: std::iter::once(2..4).collect(),
             puff: 4..7,
             white: 7,
-            explosions: vec![8..9, 9..10, 8..9],
+            // fexplo, eexplo, zerogxplode, then black_smoke1-4 (BLACK_SMOKE).
+            explosions: vec![8..9, 9..10, 8..9, 9..10, 9..10, 9..10, 9..10],
             smoke: 10..11,
             glow: 11..12,
         }
@@ -503,6 +536,20 @@ mod tests {
         assert_eq!(b.alpha.len(), MAX_DECALS * 6);
         // Every decal vertex is just off the wall (y = 0), on the normal's side.
         assert!(out[b.alpha.start as usize..b.alpha.end as usize].iter().all(|v| (v.pos[1] - DECAL_OFFSET).abs() < 1e-4));
+    }
+
+    #[test]
+    fn scorch_lies_on_the_floor_with_a_scorch_image() {
+        let a = atlas();
+        let mut e = Effects::default();
+        e.scorch(&a, Vec3::new(5.0, 5.0, 0.0), Vec3::Z);
+        let mut out = Vec::new();
+        let b = e.build(&a, Vec3::new(0.0, 0.0, 100.0), Vec3::X, Vec3::Y, None, &mut out);
+        let quad = &out[b.alpha.start as usize..b.alpha.end as usize];
+        assert_eq!(quad.len(), 6);
+        assert!(quad.iter().all(|v| (v.pos[2] - DECAL_OFFSET).abs() < 1e-4), "flat on the floor");
+        let span = quad.iter().map(|v| (v.pos[0] - 5.0).abs().max((v.pos[1] - 5.0).abs())).fold(0.0, f32::max);
+        assert!(span > 40.0, "96-pixel scorch, not a 16-pixel hole: {span}");
     }
 
     #[test]
@@ -533,7 +580,7 @@ mod tests {
         let a = atlas();
         let mut e = Effects::default();
         e.explosion(&a, Vec3::ZERO);
-        e.smoke(Vec3::ZERO);
+        e.smoke(&a, Vec3::ZERO);
         let mut out = Vec::new();
         let b = e.build(&a, Vec3::new(0.0, -1000.0, 0.0), Vec3::X, Vec3::Z, None, &mut out);
         assert_eq!((b.alpha.len(), b.additive.len()), (20 * 6, 2 * 6));
@@ -545,6 +592,25 @@ mod tests {
         assert!(out.iter().all(|v| (v.color[3] - (1.0 - 6.0 * 18.0 / 255.0)).abs() < 1e-4), "fading at 21 s");
         e.advance(10.0);
         assert_eq!(e.build(&a, Vec3::new(0.0, -1000.0, 0.0), Vec3::X, Vec3::Z, None, &mut out).alpha.len(), 0);
+    }
+
+    #[test]
+    fn smoke_vents_a_dark_puff_every_second_22_times() {
+        let a = atlas();
+        let mut e = Effects::default();
+        e.smoke(&a, Vec3::ZERO);
+        let mut out = Vec::new();
+        let mut additive = |e: &mut Effects, dt: f32| {
+            e.advance(dt);
+            e.build(&a, Vec3::new(0.0, -1000.0, 0.0), Vec3::X, Vec3::Z, None, &mut out).additive.len() / 6
+        };
+        assert_eq!(additive(&mut e, 0.0), 0, "none before 0.1 s");
+        assert_eq!(additive(&mut e, 0.12), 1);
+        assert_eq!(additive(&mut e, 0.5), 0, "a 1-frame test sprite is gone at 25 fps");
+        assert_eq!(additive(&mut e, 0.5), 1, "the next one at 1.1 s");
+        assert_eq!(additive(&mut e, 20.0), 1, "the 22nd at 21.1 s");
+        assert_eq!(additive(&mut e, 1.0), 0);
+        assert_eq!(e.explosions.len(), 0, "all 22 spent");
     }
 
     #[test]
@@ -613,10 +679,18 @@ mod tests {
         };
         let wad = formats::wad::Wad::parse(&wad).unwrap();
         let shot = wad.raw(wad.find("{shot1").unwrap());
-        let a = Atlas::build(&[&f1], &puff, &[&fexplo, &eexplo], &smoke, &puff, &[shot]).unwrap();
+        let scorch = wad.raw(wad.find("{scorch1").unwrap());
+        // Every sprite the game packs (EFFECT_SPRITES), so the height check is the real one.
+        let all: Vec<Vec<u8>> = sim::weapons::EFFECT_SPRITES.iter().map(|n| read(&format!("sprites/{n}")).unwrap_or_else(|| panic!("{n}"))).collect();
+        let r: Vec<&[u8]> = all.iter().map(|v| v.as_slice()).collect();
+        let full = Atlas::build(&r[0..3], r[3], &[r[4], r[5], r[6], r[9], r[10], r[11], r[12]], r[7], r[8], &[shot], &[scorch]).unwrap();
+        assert!(full.height <= 2048, "all effects fit WebGL2's minimum texture size: {}", full.height);
+        assert_eq!(full.explosions[BLACK_SMOKE].len(), 30, "black_smoke1 frames");
+        let a = Atlas::build(&[&f1], &puff, &[&fexplo, &eexplo], &smoke, &puff, &[shot], &[scorch]).unwrap();
         assert_eq!((a.explosions[0].len(), a.explosions[1].len(), a.smoke.len()), (30, 25, 2));
         assert!(a.height <= 2048, "fits WebGL2's minimum texture size: {}", a.height);
-        assert_eq!(a.decals.len(), 1);
+        assert_eq!((a.decals.len(), a.scorch.len()), (1, 1));
+        assert_eq!(a.images[a.scorch.start].size, [96.0, 96.0]);
         assert_eq!(a.flashes.len(), 1);
         assert!(a.puff.len() >= 2);
         assert_eq!(a.rgba.len(), (a.width * a.height * 4) as usize);

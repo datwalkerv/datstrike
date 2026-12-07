@@ -266,8 +266,9 @@ impl PlayerAnim {
     }
 }
 
-/// For a weapon model held by a player (`p_` model): matrices of bones whose names match the
-/// player's skeleton come from the player (GoldSrc "bone merge"); others use their own pose.
+/// For a model following a player (a held `p_` model, the parachute: GoldSrc MOVETYPE_FOLLOW):
+/// matrices of bones whose names match the player's skeleton come from the player
+/// (`StudioMergeBones`); others use their own pose at `seq`/`frame`.
 pub struct BoneMerge {
     map: Vec<Option<usize>>,
     poses: Vec<BonePose>,
@@ -279,8 +280,8 @@ impl BoneMerge {
         BoneMerge { map, poses: vec![BonePose::default(); weapon.bones.len()] }
     }
 
-    pub fn update(&mut self, weapon: &Mdl, player_bones: &[Mat4], root: Mat4, out: &mut Vec<Mat4>) {
-        sample(weapon, 0, 0.0, 0.0, &mut self.poses);
+    pub fn update(&mut self, weapon: &Mdl, player_bones: &[Mat4], root: Mat4, seq: usize, frame: f32, out: &mut Vec<Mat4>) {
+        sample(weapon, seq, frame, 0.0, &mut self.poses);
         out.clear();
         // One pass, so the weapon's own bones (the gun mesh under `Bip01 R Hand`) follow the player's hand.
         for (i, b) in weapon.bones.iter().enumerate() {
@@ -323,7 +324,7 @@ mod tests {
         assert!(bones.iter().all(|m| m.is_finite()));
         let mut wb = Vec::new();
         let mut merge = merge;
-        merge.update(&w, &bones, Mat4::IDENTITY, &mut wb);
+        merge.update(&w, &bones, Mat4::IDENTITY, 0, 0.0, &mut wb);
         assert_eq!(wb.len(), w.bones.len());
         // The gun mesh bone hangs off the player's hand, not the weapon's own rest pose.
         let hand = pl.bones.iter().position(|b| b.name == "Bip01 R Hand").unwrap();

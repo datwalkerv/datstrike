@@ -5,8 +5,16 @@ export const Buttons = { FORWARD: 1, BACK: 2, LEFT: 4, RIGHT: 8, JUMP: 16, DUCK:
 /** GoldSrc `m_yaw`/`m_pitch`: degrees per mouse count at sensitivity 1. */
 const M_YAW = 0.022;
 
+/** Modifier keys and the event flag that says whether one is down. */
+const MODIFIER: Record<string, "ctrlKey" | "shiftKey" | "altKey" | "metaKey"> = {
+  ControlLeft: "ctrlKey", ControlRight: "ctrlKey", ShiftLeft: "shiftKey", ShiftRight: "shiftKey",
+  AltLeft: "altKey", AltRight: "altKey", MetaLeft: "metaKey", MetaRight: "metaKey",
+};
+
 export class Input {
-  private held = 0;
+  /** Mouse buttons held, and keyboard codes held (bits come from `binds`, so Ctrl and C can share one). */
+  private mouse = 0;
+  private keys = new Set<string>();
   /** Keys pressed since the last frame, so a tap shorter than one frame still registers. */
   private tapped = 0;
   private dx = 0;
@@ -29,12 +37,13 @@ export class Input {
       else kb?.unlock();
     });
     const mouse = (e: MouseEvent) => (e.button === 0 ? Buttons.ATTACK : e.button === 2 ? Buttons.ATTACK2 : 0);
-    addEventListener("mousedown", (e) => mouse(e) && this.set(mouse(e), true));
-    addEventListener("mouseup", (e) => mouse(e) && this.set(mouse(e), false));
+    addEventListener("mousedown", (e) => (this.syncModifiers(e), mouse(e) && this.setMouse(mouse(e), true)));
+    addEventListener("mouseup", (e) => mouse(e) && this.setMouse(mouse(e), false));
     // Right click is the secondary attack, never the browser's menu.
     addEventListener("contextmenu", (e) => e.preventDefault());
     addEventListener("mousemove", (e) => {
       if (document.pointerLockElement !== this.canvas) return;
+      this.syncModifiers(e);
       this.dx += e.movementX;
       this.dy += e.movementY;
     });
@@ -68,7 +77,8 @@ export class Input {
 
   /** Buttons for this frame: held keys plus any tapped since the last call. */
   takeButtons(): number {
-    const b = this.held | this.tapped;
+    let b = this.mouse | this.tapped;
+    for (const code of this.keys) b |= this.binds[code] ?? 0;
     this.tapped = 0;
     return b;
   }
@@ -88,24 +98,35 @@ export class Input {
       // In game no key does its browser action (Ctrl+S, Ctrl+D, Ctrl+F...); F-keys stay (fullscreen, devtools).
       else if (!/^F\d+$/.test(e.code)) e.preventDefault();
     }
+    this.syncModifiers(e);
     const bit = this.binds[e.code];
-    if (bit === undefined || (down && !this.locked)) return;
-    this.set(bit, down);
+    if (bit === undefined) return;
+    if (!down) return void this.keys.delete(e.code);
+    if (!this.locked) return;
+    this.keys.add(e.code);
+    this.tapped |= bit;
+  }
+
+  /** macOS Chrome can swallow a modifier's keyup (Ctrl+Space, and Ctrl stays crouched): every
+   *  event carries the real modifier state, so drop a held modifier its flag says is up. */
+  private syncModifiers(e: KeyboardEvent | MouseEvent) {
+    for (const code of this.keys) if (MODIFIER[code] && !e[MODIFIER[code]] && code !== (e as KeyboardEvent).code) this.keys.delete(code);
   }
 
   /** Let go of every key, button and pending mouse movement. */
   release() {
-    this.held = this.tapped = this.dx = this.dy = 0;
+    this.mouse = this.tapped = this.dx = this.dy = 0;
+    this.keys.clear();
   }
 
   /** Presses count only while locked; releases always do. */
-  private set(bit: number, down: boolean) {
+  private setMouse(bit: number, down: boolean) {
     if (down && !this.locked) return;
     if (down) {
-      this.held |= bit;
+      this.mouse |= bit;
       this.tapped |= bit;
     } else {
-      this.held &= ~bit;
+      this.mouse &= ~bit;
     }
   }
 }

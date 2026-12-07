@@ -1,4 +1,4 @@
-# DatStrike network protocol (version 12)
+# DatStrike network protocol (version 13)
 
 The code is in `crates/sim/src/protocol.rs`, the server in `crates/server`, and the client in `crates/client/src/net.rs` (the page owns the socket).
 
@@ -30,7 +30,7 @@ The code is in `crates/sim/src/protocol.rs`, the server in `crates/server`, and 
 
 | type | message | fields |
 |---|---|---|
-| 1 | Hello | `version u16, map_hash u64, weapons_hash u64, name str, room str` (room: empty, or ≤ 8 of `A–Z 0–9`), then the new room's settings: `room_name str, public u8, max_players u8 (2–16), start_money u16 (800–16000), map str` (empty: the server's map), `addons u8` (bit 1: double jump + parachute) |
+| 1 | Hello | `version u16, map_hash u64, weapons_hash u64, name str, room str` (room: empty, or ≤ 8 of `A–Z 0–9`), then the new room's settings: `room_name str, public u8, max_players u8 (2–16), start_money u16 (800–16000), map str` (empty: the server's map), `addons u8` (bit 1: double jump + parachute, bit 2: reset score) |
 | 2 | Input | `view_tick f64, first_seq u32, count u8 (≤64), count × cmd` |
 | 3 | Ping | `client_time f64, rtt_ms u16` |
 | 4 | Rename | `name str` (cleaned and made unique like the Hello name; shown from the next Scores) |
@@ -64,7 +64,7 @@ Commands are numbered: the commands in one Input have sequence numbers `first_se
 - `actor` is the receiver's full authoritative state after command `ack_seq`:
   - Movement: origin, velocity, flags (1 on ground, 2 ducked, 4 frozen, 8 helmet, 16 defuse kit, 32 night vision, 64 tactical shield, 128 shield raised), previous buttons.
   - Health, alive and frozen (freeze time: no moving or firing, ducking allowed).
-  - The whole weapon loadout: current weapon, punch, timers, the previous attack/attack2 buttons, and per weapon the clip, reserve, spray count, reload end, accuracy state, kick direction and `alt` (silencer on).
+  - The whole weapon loadout: current weapon, punch, timers, the previous attack/attack2 buttons, and per weapon the clip, reserve, spray count, reload end, accuracy state, kick direction, `alt` (silencer on), and the C4 arming (`armed_at`, `placing`) and grenade throw (`pin`, `thrown`, `idle_at`) state (the two timers only while arming or throwing), so the client's replay continues a plant instead of restarting it.
 - `round`: `phase u8 (0 warmup, 1 freeze, 2 live, 3 bomb planted, 4 round end, 5 match end), time_left f32 (seconds left in the phase), score_t u8, score_ct u8, money u16, can_buy u8, has_bomb u8, [bomb_origin vec3, bomb_yaw f32]` (the receiver's own money; the planted bomb, if any). While planted, `time_left` is the bomb timer, and clients play its beeps and LED blink from it.
 - `player` (38 bytes): `id, team, model, origin vec3, velocity vec3, yaw f32, pitch f32, flags u8 (1 ducked, 2 alive, 4 on ground, 8 reloading, 16 tactical shield, 32 shield raised: held and player models, animations and the shield hitbox), weapon u8, death_seq u8`.
 - `item` (18 bytes, at most 64): `id u16, weapon u8, origin vec3, yaw f32`. A dropped gun or a flying grenade, drawn with that weapon's w_ model, or (weapon 255) a dropped tactical shield (`w_shield`); the client moves each id smoothly between snapshots.
@@ -117,7 +117,9 @@ Measured size: a snapshot for a 10-player game (own actor, 9 players, 4 events) 
 
 ## Addons
 
-A room's `addons` bits are set on every player it spawns (`actor` ends with `addons u8`, then, when nonzero, `jump_flags u8` (air jumps left in bits 0–3, 16 parachute open, 32 parachute gravity) and `air_jump_at u32`). The shared simulation runs them, so prediction matches. Player snapshot flag 64 means the parachute is open.
+A room's `addons` bits are set on every player it spawns (`actor` ends with `addons u8`, then, when nonzero, `jump_flags u8` (air jumps left in bits 0–3, 16 parachute open, 32 parachute gravity, 64 E held since last on the ground: the parachute stays shut until E is let go) and `air_jump_at u32`). The shared simulation runs them, so prediction matches. Player snapshot flag 64 means the parachute is open.
+
+Reset score (bit 2) is server-only: a chat line `/rs` or `/resetscore` (any case, `say` or `say_team`) zeroes the sender's kills and deaths, isn't relayed to anyone, and answers the sender with a centre notice.
 
 **Double jump + parachute** (bit 1), rewritten from lonewolf's Enhanced MultiJump 0.7.1 and Enhanced Parachute Lite 0.2:
 - One air jump per airtime, on a fresh Space press at least 0.2 s after the ground jump. Falling, it gives the full jump speed (268.33); rising, it reaches the first jump's apex plus one jump height (Torricelli). Horizontal speed above 1.2 × max speed is cut to 0.8 of that, as in a bunnyhop.

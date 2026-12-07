@@ -26,7 +26,7 @@
 - **🧑‍🤝‍🧑 Teams and Classes**: Pick Terrorists or Counter-Terrorists and one of the 8 original skins. Dead players spectate their living teammates.
 - **🔗 Rooms**: Create a room with your own name, max players and start money. Public rooms show up in Join Room; private ones are joined by invite link or code. No sign-up.
 - **💬 Chat**: Y for everyone, U for your team, as in CS 1.6. Dead players talk among themselves.
-- **🪂 Addons**: The always-open "[datstrike] Jutalom a nap végén" room has double jump and a parachute (hold E while falling). Any room can turn them on in Create Room.
+- **🪂 Addons**: The always-open "[datstrike] Jutalom a nap végén" room has double jump, a parachute (hold E while falling) and `/rs` in chat to reset your score. Any room can turn them on in Create Room.
 - **📡 Authoritative Server**: The server decides every hit, rewinding players to what you saw (lag compensation). Your own movement is predicted, so it reacts instantly.
 - **🖥️ The Original HUD**: Health, armor, ammo, money and the round timer drawn from the game's own sprites, with the kill feed, scoreboard and radio calls.
 - **⚙️ Your Settings**: Sensitivity, FOV, volume, brightness, crosshair and key bindings, saved in your browser.
