@@ -35,6 +35,8 @@ const hud = {
   bartime: $<HTMLDivElement>("bartime"),
   feed: $<HTMLOListElement>("feed"),
   scoreboard: $<HTMLDivElement>("scoreboard"),
+  dealt: $<HTMLDivElement>("dealt"),
+  score: $<HTMLDivElement>("score"),
 };
 type WeaponJson = { id: string; buy?: { price: number; team?: "t" | "ct"; menu: string } };
 const weaponDefs = (JSON.parse(weaponsJson) as { weapons: WeaponJson[] }).weapons;
@@ -359,6 +361,8 @@ function applySettings() {
   input.binds = config.bindBits(settings.binds);
   hud.fps.hidden = !settings.showFps;
   styleCrosshair(xhPreview, settings.xhGap, devicePixelRatio);
+  hud.root.style.setProperty("--hud", settings.hudColor);
+  hudReady.then((h) => h.setColor(settings.hudColor)).catch(() => {}); // a failed load is reported by startGame
   if (game) {
     game.engine.set_fov(settings.fov);
     game.engine.set_volume(settings.vol);
@@ -591,7 +595,7 @@ function csCrosshair(weapon: string, clip: number, alt: number, speed: number, o
 /** Update the HUD from `Engine::hud()`: see crates/client/src/web/mod.rs for the layout. */
 /** `round`: `Engine::round_state()` when online, else null (offline practice has no rounds). */
 function drawHud(view: Hud, h: Float32Array | number[], weapon: string, now: number, spectating: boolean, round: Float32Array | null, watching: string) {
-  const [health, alive, clip, reserve, , , , , hit, respawnIn, alt, speed, onGround, ducked, zoomFov, sniper, armor, helmet, defuser, flash, progress, c4, nvg, shieldUp] = h;
+  const [health, alive, clip, reserve, , , , , hit, respawnIn, alt, speed, onGround, ducked, zoomFov, sniper, armor, helmet, defuser, flash, progress, c4, nvg, shieldUp, dealt, dealtFade] = h;
   hud.flash.style.opacity = String(flash);
   hud.nvg.hidden = !(nvg > 0);
   // CS BarTime: planting or defusing.
@@ -626,6 +630,13 @@ function drawHud(view: Hud, h: Float32Array | number[], weapon: string, now: num
   if (settings.xhDynamic) styleCrosshair(hud.crosshair, (d * settings.xhGap) / 4, dpr, (bar * settings.xhSize) / 5, a);
   else styleCrosshair(hud.crosshair, settings.xhGap, dpr);
   hud.hit.style.opacity = String(hit);
+  hud.dealt.style.opacity = String(dealtFade);
+  if (dealtFade > 0) setText(hud.dealt, String(Math.round(dealt)));
+  hud.score.hidden = !round;
+  if (round) {
+    setText(hud.score.firstElementChild as HTMLElement, `T ${round[2]}`);
+    setText(hud.score.lastElementChild as HTMLElement, `${round[3]} CT`);
+  }
 }
 
 /** Match the backing store to the CSS size (capped at 2x DPR). Returns true if it changed. */

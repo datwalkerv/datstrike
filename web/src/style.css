@@ -22,6 +22,8 @@ html, body { margin: 0; height: 100%; overflow: hidden; }
 #overlay[data-screen="main"], #overlay[data-screen="settings"] {
   background: var(--bg) url("@ui/background.jpg") right center / cover no-repeat;
 }
+/* Options are taller than most screens: the window scrolls. */
+section[data-screen="settings"] { max-height: min(85vh, 44rem); overflow-y: auto; box-sizing: border-box; }
 #overlay[hidden], #overlay [hidden] { display: none !important; }
 /* Menus behave like game UI: no text selection, except fields and error messages (to copy them). */
 #overlay, #hud { -webkit-user-select: none; user-select: none; }
@@ -125,6 +127,12 @@ table.rooms tr.full { color: var(--muted); cursor: not-allowed; }
   background: linear-gradient(45deg, transparent 45%, #fff 45% 55%, transparent 55%), linear-gradient(-45deg, transparent 45%, #fff 45% 55%, transparent 55%);
   -webkit-mask: radial-gradient(circle, transparent 4px, #000 4px); mask: radial-gradient(circle, transparent 4px, #000 4px); }
 #center { position: absolute; top: 22%; width: 100%; text-align: center; font: bold 22px "Trebuchet MS", sans-serif; color: rgb(255 180 0); text-shadow: 0 1px 3px #000; pointer-events: none; }
+/* Damage dealt by the last shot, right of the crosshair; coloured with the HUD colour (--hud). */
+#dealt { position: absolute; left: 58%; top: 50%; transform: translateY(-50%); font: bold 20px Tahoma, Verdana, sans-serif; color: var(--hud, rgb(255 160 0)); text-shadow: 0 1px 2px #000; opacity: 0; }
+/* Rounds won, top centre, in team colours. */
+#score { position: absolute; top: 0.5rem; width: 100%; text-align: center; font-size: 18px; color: #ddd; text-shadow: 0 1px 2px #000; }
+#score .t { color: rgb(255 64 64); }
+#score .ct { color: rgb(153 204 255); }
 #dead { position: absolute; top: 30%; width: 100%; text-align: center; font-size: 16px; color: rgb(255 160 0); text-shadow: 0 1px 2px #000; }
 
 /* Death notices (deathmsg.cpp): top right, names in team colours around the weapon icon. */

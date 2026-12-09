@@ -821,9 +821,6 @@ impl Game {
         let tr = a.world.trace(spot, spot - Vec3::Z * 40.0, Hull::Point);
         let origin = if tr.fraction < 1.0 { tr.end + tr.normal * (100.0 - 24.0) * 0.6 } else { b.origin };
         self.events.push(GameEvent::Explode { weapon: b.def as u8, origin });
-        if let Some(p) = self.players.get_mut(&b.planter) {
-            p.kills += 3; // CS: frags for the planter
-        }
         let ids: Vec<u8> = self.players.keys().copied().collect();
         for id in ids {
             let variant = self.random();
@@ -1266,6 +1263,11 @@ impl Game {
                 self.events.push(GameEvent::RoundLive);
             }
             Action::EndRound { winner, reason, money } => {
+                // CS gives the planter 3 frags when the bomb explodes; here whenever the Ts win
+                // with it planted, so a round won by elimination first still counts it.
+                if let Some(p) = self.bomb.as_ref().filter(|_| winner == team::T).and_then(|b| self.players.get_mut(&b.planter)) {
+                    p.kills += 3;
+                }
                 if reason == end::BOMB_EXPLODED {
                     self.explode_bomb();
                 }
@@ -1882,6 +1884,7 @@ pub(crate) mod tests {
             let ev = play(&mut g, 64 * 4 + 32, hold(t, buttons::ATTACK), &[t, ct], 0.0); // deploy, then 3 s
             assert!(ev.contains(&GameEvent::BombPlanted { player: t }) && g.rules.phase == phase::PLANTED);
             assert!(!g.players[&t].actor.loadout.owns(c4 as usize));
+            assert_eq!(g.players[&t].kills, 0, "the planter scores only if the Ts win");
             for _ in 0..32 {
                 g.tick(); // it falls to the floor
             }
@@ -1900,7 +1903,20 @@ pub(crate) mod tests {
             let ev = play(&mut g, 16, hold(ct, buttons::USE), &[t, ct], 0.0);
             assert!(ev.contains(&GameEvent::BombDefused { player: ct }) && ev.contains(&GameEvent::RoundEnd { winner: team::CT, reason: end::BOMB_DEFUSED }), "{ev:?}");
             assert!(g.bomb.is_none() && !g.players[&ct].actor.frozen);
+            assert_eq!((g.players[&t].kills, g.players[&ct].kills), (0, 3), "defused: only the defuser scores");
         }
+    }
+
+    #[test]
+    fn the_planter_scores_when_the_ts_win_before_the_explosion() {
+        let Some((mut g, t, ct)) = bomb_round() else { return };
+        let c4 = c4(&g);
+        g.plant(t, c4);
+        assert_eq!(g.players[&t].kills, 0);
+        g.players.get_mut(&ct).unwrap().actor.alive = false; // the last CT dies
+        g.tick();
+        assert!(g.events.contains(&GameEvent::RoundEnd { winner: team::T, reason: end::ELIMINATED }) || g.rules.phase == phase::ROUND_END, "{:?}", g.events);
+        assert_eq!(g.players[&t].kills, 3);
     }
 
     #[test]

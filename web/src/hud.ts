@@ -141,6 +141,7 @@ export class Hud {
     private feed: HTMLElement,
     private sheets: { yellow: HTMLCanvasElement; red: HTMLCanvasElement; green: HTMLCanvasElement },
     private killIcons: Record<string, string>,
+    private hud7: ArrayBuffer,
   ) {
     this.ctx = canvas.getContext("2d")!;
   }
@@ -157,7 +158,16 @@ export class Hud {
     const killIcons: Record<string, string> = { headshot: crop(icons[1], HEADSHOT), skull: crop(toCanvas(decodeSpr(hud7, KILL_ICON_RGB)), SKULL) };
     for (const [id, [n, ...r]] of Object.entries(KILL_ICON)) killIcons[id] = crop(icons[n], r as unknown as Rect);
     const sheet = (rgb: Rgb) => toCanvas(decodeSpr(hud7, rgb));
-    return new Hud(canvas, feed, { yellow: sheet(YELLOWISH), red: sheet(REDISH), green: sheet(GREENISH) }, killIcons);
+    return new Hud(canvas, feed, { yellow: sheet(YELLOWISH), red: sheet(REDISH), green: sheet(GREENISH) }, killIcons, hud7);
+  }
+
+  /** The colour of the normal (yellow) HUD, `#rrggbb`; low health and money changes keep red/green. */
+  private tint: Rgb = YELLOWISH;
+  setColor(hex: string) {
+    const rgb = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)) as unknown as Rgb;
+    if (rgb.some((c) => !Number.isFinite(c)) || rgb.join() === this.tint.join()) return;
+    this.tint = rgb;
+    this.sheets.yellow = toCanvas(decodeSpr(this.hud7, rgb));
   }
 
   /** CS draws the 640 sprites 1:1 at 1024×768; scale with the window height. */
@@ -236,7 +246,7 @@ export class Hud {
         x = this.number(this.sheets.yellow, x, y, s.clip);
         const bar = DIGIT_W / 10;
         x += DIGIT_W / 2;
-        ctx.fillStyle = `rgb(${YELLOWISH.join(" ")})`;
+        ctx.fillStyle = `rgb(${this.tint.join(" ")})`;
         ctx.fillRect(x, y, bar, FONT_H);
         x += bar + DIGIT_W / 2;
       } else x = W - 4 * DIGIT_W - icon[2];
@@ -258,7 +268,7 @@ export class Hud {
     x += STOPWATCH[2] + DIGIT_W / 2;
     this.digit(sheet, x, y, m % 10);
     x += DIGIT_W;
-    this.ctx.fillStyle = `rgb(${YELLOWISH.join(" ")})`;
+    this.ctx.fillStyle = `rgb(${this.tint.join(" ")})`;
     for (const dy of [0.3, 0.65]) this.ctx.fillRect(x + 2, y + FONT_H * dy, 3, 3);
     x += DIGIT_W / 2;
     this.digit(sheet, x, y, Math.floor(sec / 10));

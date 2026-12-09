@@ -17,6 +17,8 @@
       <div id="hitmarker" aria-hidden="true"></div>
       <div id="nvg" aria-hidden="true" hidden></div>
       <canvas id="hud-sprites" aria-hidden="true"></canvas>
+      <div id="dealt" aria-hidden="true"></div>
+      <div id="score" aria-label="Score" hidden><span class="t"></span> : <span class="ct"></span></div>
       <div id="dead" role="status" hidden></div>
       <div id="center" role="status" aria-live="polite"></div>
       <div id="bartime" role="progressbar" aria-label="Planting or defusing" hidden><i></i></div>
@@ -99,6 +101,7 @@
             <select name="renderer"><option value="auto">WebGPU (WebGL2 fallback)</option><option value="webgl2">WebGL2</option></select>
           </label>
           <label>Show FPS <input name="showFps" type="checkbox" /></label>
+          <label>HUD colour <input name="hudColor" type="color" /></label>
         </form>
         <h3>Crosshair</h3>
         <div class="xh-settings">

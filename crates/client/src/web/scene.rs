@@ -104,6 +104,8 @@ struct Puppet {
     origin: Vec3,
     yaw: f32,
     pitch: f32,
+    /// Scene time until which `yaw`/`pitch` stay on the last shot's direction, not the snapshot's.
+    aim_until: f32,
     velocity: Vec3,
     ducked: bool,
     on_ground: bool,
@@ -117,6 +119,9 @@ struct Puppet {
     /// World position of the held weapon's muzzle when last drawn.
     muzzle: Option<Vec3>,
 }
+
+/// Seconds a remote player's model keeps facing its last shot.
+const AIM_HOLD: f32 = 0.15;
 
 pub struct Scene {
     /// The night-vision light radius at the eye (0: off), as in `common.wgsl`.
@@ -292,6 +297,7 @@ impl Scene {
             origin: Vec3::ZERO,
             yaw: 0.0,
             pitch: 0.0,
+            aim_until: 0.0,
             velocity: Vec3::ZERO,
             ducked: false,
             on_ground: true,
@@ -323,7 +329,10 @@ impl Scene {
             }
             r.alive = s.alive;
             r.weapon = (s.weapon as usize).min(self.weapons.len() - 1);
-            (r.origin, r.yaw, r.pitch, r.velocity, r.ducked, r.on_ground, r.reloading) = (s.origin, s.yaw, s.pitch, s.velocity, s.ducked, s.on_ground, s.reloading);
+            (r.origin, r.velocity, r.ducked, r.on_ground, r.reloading) = (s.origin, s.velocity, s.ducked, s.on_ground, s.reloading);
+            if self.time >= r.aim_until {
+                (r.yaw, r.pitch) = (s.yaw, s.pitch);
+            }
             r.shield = (s.shield, s.shield_up);
             // amx_parachute: the canopy deploys when it opens, detaches on landing, and is
             // gone at once when E is let go in the air.
@@ -340,10 +349,15 @@ impl Scene {
     }
 
     /// A networked player's gunshot, heard at its position.
-    pub fn remote_fire(&mut self, id: u8, weapon: usize, alt: bool, audio: &mut Option<Audio>) {
+    /// `dir`: the shot's direction; the model turns to it, since the snapshot only carries the
+    /// yaw of the last command in a tick, not the one that fired.
+    pub fn remote_fire(&mut self, id: u8, weapon: usize, alt: bool, dir: Vec3, audio: &mut Option<Audio>) {
         // (callers skip shotgun pellets after the first)
         if let Some(r) = self.remotes.iter_mut().find(|r| r.id == id) {
             r.anim.fire();
+            // Inverse of `sim::combat::angle_vectors` (pitch positive looking down).
+            (r.yaw, r.pitch) = (dir.y.atan2(dir.x).to_degrees(), -dir.z.clamp(-1.0, 1.0).asin().to_degrees());
+            r.aim_until = self.time + AIM_HOLD;
         }
         let (Some(at), Some(w)) = (self.remote_origin(id), self.weapons.get(weapon)) else { return };
         let mode = w.def.mode(alt);

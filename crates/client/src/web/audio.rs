@@ -8,7 +8,7 @@
 use formats::{pak::Pak, wav::Wav};
 use glam::Vec3;
 use std::collections::{HashMap, HashSet};
-use web_sys::{AudioBuffer, AudioContext, DistanceModelType, GainNode, PannerNode, PanningModelType};
+use web_sys::{AudioBuffer, AudioBufferSourceNode, AudioContext, DistanceModelType, GainNode, PannerNode, PanningModelType};
 
 const VOICES_3D: usize = 24;
 const VOICES_2D: usize = 8;
@@ -132,8 +132,9 @@ impl Audio {
     }
 
     /// Play `path` (below `sound/`). `at = None` plays it as the listener's own (2D) sound.
-    pub fn play(&mut self, path: &str, at: Option<Vec3>, volume: f32) {
-        let Some(buf) = self.buffer(path) else { return };
+    /// Returns the source, for sounds that must stop early (`stop()` on it).
+    pub fn play(&mut self, path: &str, at: Option<Vec3>, volume: f32) -> Option<AudioBufferSourceNode> {
+        let buf = self.buffer(path)?;
         let now = self.ctx.current_time();
         let pool = if at.is_some() { &mut self.voices_3d } else { &mut self.voices_2d };
         // A free voice, else steal the one closest to finishing.
@@ -145,11 +146,11 @@ impl Audio {
             #[allow(deprecated)]
             p.set_position(x as f64, y as f64, z as f64);
         }
-        let Ok(src) = self.ctx.create_buffer_source() else { return };
+        let src = self.ctx.create_buffer_source().ok()?;
         src.set_buffer(Some(&buf));
-        if src.connect_with_audio_node(&v.gain).is_ok() {
-            let _ = src.start();
-        }
+        src.connect_with_audio_node(&v.gain).ok()?;
+        src.start().ok()?;
+        Some(src)
     }
 
     pub fn cached(&self) -> usize {

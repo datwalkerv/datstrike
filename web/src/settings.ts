@@ -16,6 +16,8 @@ export interface Settings {
   brightness: number;
   renderer: "auto" | "webgl2";
   showFps: boolean;
+  /** HUD sprite tint (#rrggbb), CS 1.6 yellow by default. */
+  hudColor: string;
   /** Crosshair: colour (#rrggbb), arm length, thickness, minimum gap (CSS px), widen with spread, centre dot. */
   xhColor: string;
   xhSize: number;
@@ -44,6 +46,7 @@ export const defaults = (): Settings => ({
   brightness: 2,
   renderer: "auto",
   showFps: true,
+  hudColor: "#ffa000",
   xhColor: "#32fa32",
   xhSize: 7,
   xhThick: 1,
@@ -69,6 +72,7 @@ export function load(): Settings {
   // Actions added since the binds were saved (E for use) get their default key if it is free.
   for (const [code, a] of Object.entries(DEFAULT_BINDS)) if (Object.keys(binds).length && !Object.values(binds).includes(a) && !(code in binds)) binds[code] = a;
   const bool = (v: unknown, d: boolean) => (typeof v === "boolean" ? v : d);
+  const hex = (v: unknown, d: string) => (typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v) ? v : d);
   return {
     name: typeof s.name === "string" && s.name.trim() ? s.name.slice(0, 24) : d.name,
     sensitivity: clamp(s.sensitivity, 0.1, 20, d.sensitivity),
@@ -78,7 +82,8 @@ export function load(): Settings {
     brightness: clamp(s.brightness, 1, 3, d.brightness),
     renderer: s.renderer === "webgl2" ? "webgl2" : "auto",
     showFps: bool(s.showFps, d.showFps),
-    xhColor: typeof s.xhColor === "string" && /^#[0-9a-f]{6}$/i.test(s.xhColor) ? s.xhColor : d.xhColor,
+    hudColor: hex(s.hudColor, d.hudColor),
+    xhColor: hex(s.xhColor, d.xhColor),
     xhSize: clamp(s.xhSize, 1, 30, d.xhSize),
     xhThick: clamp(s.xhThick, 1, 6, d.xhThick),
     xhGap: clamp(s.xhGap, 0, 20, d.xhGap),

@@ -343,6 +343,31 @@ mod tests {
         assert!(twist.abs() <= MAX_TWIST + 0.01, "torso twisted {twist}°");
     }
 
+    /// Strafing (legs 90° off the view) and backpedalling, every skin's gun points along the view.
+    #[test]
+    fn every_model_aims_where_it_looks_while_moving() {
+        for f in crate::player::PLAYER_MODELS {
+            let Some(pl) = load(&format!("models/players/{}/{f}", f.trim_end_matches(".mdl"))) else { return };
+            assert!(spine_bone(&pl).is_some(), "{f}: no spine, the torso can't twist");
+            let (chest, hand) = (spine_bone(&pl).unwrap() + 3, pl.bones.iter().position(|b| b.name == "Bip01 R Hand").unwrap());
+            let aim = |velocity: Vec3, yaw: f32| {
+                let (mut a, mut scratch, mut bones) = (PlayerAnim::default(), AnimScratch::default(), Vec::new());
+                for _ in 0..60 {
+                    a.update(&pl, &AnimInput { yaw, ..input(velocity) }, 1.0 / 30.0, &mut scratch, &mut bones);
+                }
+                let d = (bones[hand].w_axis - bones[chest].w_axis).truncate();
+                d.y.atan2(d.x).to_degrees()
+            };
+            for yaw in [0.0, 37.0, 200.0] {
+                let still = aim(Vec3::ZERO, yaw);
+                for v in [Vec3::new(0.0, 250.0, 0.0), Vec3::new(0.0, -250.0, 0.0), Vec3::new(-250.0, 0.0, 0.0), Vec3::new(180.0, 180.0, 0.0)] {
+                    let off = angle_diff(aim(v, yaw), still);
+                    assert!(off.abs() < 10.0, "{f} yaw {yaw} moving {v}: gun {off}° off the view");
+                }
+            }
+        }
+    }
+
     fn input(velocity: Vec3) -> AnimInput<'static> {
         AnimInput { origin: Vec3::ZERO, yaw: 0.0, pitch: 0.0, velocity, ducked: false, on_ground: true, reloading: false, anim_ext: "ak47" }
     }

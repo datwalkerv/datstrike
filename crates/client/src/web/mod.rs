@@ -33,6 +33,8 @@ const PHASE_NAMES: [&str; PHASES] = ["net", "move", "events", "animate", "vis", 
 /// Other living players as (origin, ducked), as currently drawn: what you see is what you bump into.
 /// Seconds of death view before spectating a teammate.
 const SPECTATE_DELAY: f32 = 2.0;
+/// How long the damage of our last shot shows beside the crosshair.
+const DEALT_SECONDS: f32 = 1.5;
 
 /// CS's centre text and radio for a round result.
 fn round_end_text(winner: u8, reason: u8) -> (&'static str, Option<&'static str>) {
@@ -124,6 +126,10 @@ pub struct Engine {
     headshots: u32,
     /// Seconds left on the hit-confirmation marker.
     hit_marker: f32,
+    /// Damage our last shot dealt (all pellets, one tick) and seconds left showing it.
+    dealt: (f32, f32),
+    /// Playing beeps and defuse sounds of the planted bomb, stopped once it's gone.
+    bomb_sounds: Vec<web_sys::AudioBufferSourceNode>,
     blind: Blind,
     /// Seconds since the plant, as of the last frame (beeps and blinks run off it).
     bomb_elapsed: Option<f32>,
@@ -231,6 +237,8 @@ impl Engine {
             kills: 0,
             headshots: 0,
             hit_marker: 0.0,
+            dealt: (0.0, 0.0),
+            bomb_sounds: Vec::new(),
             blind: Blind::default(),
             bomb_elapsed: None,
             defusing: None,
@@ -324,6 +332,7 @@ impl Engine {
         self.scene.animate(dt, &mut self.audio);
         lap(&mut self.phase_max, 3);
         self.hit_marker = (self.hit_marker - dt).max(0.0);
+        self.dealt.1 = (self.dealt.1 - dt).max(0.0);
         self.blind.advance(dt);
         self.nvg &= self.player.alive() && self.player.actor.nvg;
         // Recoil punch moves the rendered view (and, in the simulation, the shots).
@@ -625,7 +634,7 @@ impl Engine {
     ///  hit marker 0..1, seconds to respawn, alt mode, horizontal speed, on ground, ducked,
     ///  zoom FOV (90: unzoomed), the weapon has a sniper scope, armor, helmet, defuse kit,
     ///  flashbang white 0..1, plant/defuse progress 0..1 (-1: none), C4 icon (0 none, 1 carried, 2 in a bomb site),
-    ///  night vision on, tactical shield raised (no crosshair)]
+    ///  night vision on, tactical shield raised (no crosshair), damage dealt by the last shot, its fade 1..0]
     pub fn hud(&self) -> Vec<f32> {
         let p = &self.player;
         let l = &p.actor.loadout;
@@ -664,6 +673,8 @@ impl Engine {
             },
             self.nvg as u32 as f32,
             l.shield_up as u32 as f32,
+            self.dealt.0,
+            self.dealt.1 / DEALT_SECONDS,
         ]
     }
 
@@ -778,7 +789,7 @@ impl Engine {
                 let from = self.bomb_elapsed.unwrap_or(now);
                 for wave in c4_beeps(from, now, C4_TIMER) {
                     if let (Some(a), Some(s)) = (&mut self.audio, b.beeps.get(wave)) {
-                        a.play(s, Some(at), 1.0);
+                        self.bomb_sounds.extend(a.play(s, Some(at), 1.0));
                     }
                 }
                 for _ in 0..c4_blinks(from, now) {
@@ -786,7 +797,10 @@ impl Engine {
                 }
                 self.bomb_elapsed = Some(now);
             }
-            _ => self.bomb_elapsed = None,
+            _ => {
+                self.bomb_elapsed = None;
+                stop_all(&mut self.bomb_sounds);
+            }
         }
         self.center.extend(net.take_notices());
         for (format, team, name, text) in net.take_chat() {
@@ -798,13 +812,14 @@ impl Engine {
         }
         let me = net.id();
         let mut shots = Vec::new();
+        let mut dealt = 0.0;
         for e in net.take_events() {
             let n = self.step_rng % 3 + 1;
             self.step_rng = self.step_rng.wrapping_add(1);
             match e {
                 GameEvent::Shot { player, weapon, alt, pellet, origin, dir } if Some(player) != me => {
                     if !pellet {
-                        self.scene.remote_fire(player, weapon as usize, alt, &mut self.audio);
+                        self.scene.remote_fire(player, weapon as usize, alt, dir, &mut self.audio);
                     }
                     shots.push((player, weapon as usize, alt, origin, dir));
                 }
@@ -816,10 +831,13 @@ impl Engine {
                         a.play(&format!("weapons/ric_metal-{}.wav", n % 2 + 1), at.or(Some(self.cam.origin)), 1.0);
                     }
                 }
-                GameEvent::Hit { attacker, victim, group: g, .. } => {
+                GameEvent::Hit { attacker, victim, group: g, damage } => {
                     let snd = if g as i32 == group::HEAD { format!("player/headshot{n}.wav") } else { format!("player/bhit_flesh-{n}.wav") };
                     if Some(attacker) == me {
                         self.hit_marker = 0.2;
+                        if Some(victim) != me {
+                            dealt += damage;
+                        }
                     }
                     let at = if Some(victim) == me { None } else { self.scene.remote_origin(victim) };
                     if let Some(a) = &mut self.audio {
@@ -921,8 +939,11 @@ impl Engine {
                     if Some(player) == me {
                         self.defusing = (seconds > 0.0).then(|| (now_seconds(), seconds));
                     }
+                    if seconds <= 0.0 {
+                        stop_all(&mut self.bomb_sounds); // defuse cancelled
+                    }
                     if let (Some(a), Some(b), Some((at, _)), true) = (&mut self.audio, &bomb_def, net.round.bomb, seconds > 0.0) {
-                        a.play(&b.disarm, Some(at), 1.0);
+                        self.bomb_sounds.extend(a.play(&b.disarm, Some(at), 1.0));
                     }
                 }
                 GameEvent::BombDefused { player } => {
@@ -973,6 +994,9 @@ impl Engine {
                 ),
             }
         }
+        if dealt > 0.0 {
+            self.dealt = (dealt, DEALT_SECONDS);
+        }
         for (player, weapon, alt, origin, dir) in shots {
             let muzzle = self.scene.remote_muzzle(player);
             self.shot_effects(weapon, alt, origin, dir, muzzle, false, Some(player));
@@ -1005,6 +1029,7 @@ impl Engine {
             if let Some((id, g)) = hit.target {
                 let dmg = hit_damage(c, hit.distance, g);
                 self.hit_marker = 0.2;
+                self.dealt = (dmg, DEALT_SECONDS);
                 if self.scene.damage(id, g, dmg, &mut self.audio) {
                     self.kills += 1;
                     self.headshots += (g == group::HEAD) as u32;
@@ -1124,6 +1149,14 @@ fn effect_atlas(common: &[u8]) -> Result<Atlas, String> {
 }
 
 /// Real time (monotonic) in seconds.
+/// Stop sounds early (finished ones ignore it).
+fn stop_all(sounds: &mut Vec<web_sys::AudioBufferSourceNode>) {
+    for s in sounds.drain(..) {
+        #[allow(deprecated)]
+        let _ = s.stop();
+    }
+}
+
 fn now_seconds() -> f64 {
     web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now() / 1000.0)
 }
