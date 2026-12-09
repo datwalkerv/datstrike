@@ -110,6 +110,8 @@ const JUMP_SPEED: f32 = 268.328_16;
 const BUNNYHOP_MAX_SPEED_FACTOR: f32 = 1.2;
 /// The bunny hop addon's re-jump speed (the plugin's 265).
 const AUTO_BHOP_SPEED: f32 = 265.0;
+/// Bunny hop room: a jump pressed this long (s) before landing is a hop, not an air jump.
+const BHOP_PRESS_EARLY: f32 = 0.15;
 const PARACHUTE_GRAVITY: f32 = 0.1337;
 /// The canopy other players see (amx_parachute's model).
 pub const PARACHUTE_MODEL: &str = "parachute.mdl";
@@ -207,7 +209,7 @@ pub fn run_cmd(world: &dyn Collide, defs: &[WeaponDef], a: &mut Actor, cmd: &Pla
     let addon = a.addons.flags & addons::JUMP_PARACHUTE != 0;
     let jump_press = mv.buttons & pmove::buttons::JUMP != 0 && before.old_buttons & pmove::buttons::JUMP == 0;
     if addon {
-        air_jump(a, &vars, jump_press, seq);
+        air_jump(world, a, &vars, jump_press, seq);
         // Parachute client_cmdStart: E pressed while airborne opens it.
         a.addons.parachute |= cmd.buttons & buttons::USE != 0 && !before.on_ground && !a.addons.use_from_ground;
         if a.addons.low_gravity {
@@ -258,15 +260,23 @@ pub fn run_cmd(world: &dyn Collide, defs: &[WeaponDef], a: &mut Actor, cmd: &Pla
 
 /// Enhanced MultiJump's Jump hook, on a fresh press in the air (the plugin also fires while the
 /// key is held). datstrike's pmove has no `fuser2` jump slowdown, so the plugin's fuser2 term is 0.
-fn air_jump(a: &mut Actor, vars: &MoveVars, pressed: bool, seq: u32) {
+fn air_jump(world: &dyn Collide, a: &mut Actor, vars: &MoveVars, pressed: bool, seq: u32) {
     if !pressed || a.state.on_ground || seq < a.addons.air_jump_at || a.addons.air_jumps == 0 {
         return;
     }
+    let bhop = a.addons.flags & addons::BUNNYHOP != 0;
+    // Bunny hop room: a press while falling onto the ground is the next hop (held, it re-jumps on
+    // landing), not an air jump spent at the last moment.
+    let s = &a.state;
+    if bhop && s.velocity.z <= 0.0 && world.trace(s.origin, s.origin - glam::Vec3::Z * (BHOP_PRESS_EARLY * -s.velocity.z + 2.0), s.hull()).fraction < 1.0 {
+        return;
+    }
     let v = &mut a.state.velocity;
-    // amx_airjumplikebhop: horizontal speed as in a bunnyhop (upspeed -4 u/s).
+    // amx_airjumplikebhop: horizontal speed as in a bunnyhop (upspeed -4 u/s). Not in the bunny hop
+    // room: there the air jump keeps the hop's speed.
     let speed = (v.x * v.x + v.y * v.y + 16.0).sqrt();
     let max = BUNNYHOP_MAX_SPEED_FACTOR * vars.max_speed;
-    if max > 0.0 && speed > max {
+    if !bhop && max > 0.0 && speed > max {
         let f = max / speed * 0.8;
         v.x *= f;
         v.y *= f;
@@ -431,6 +441,32 @@ mod tests {
                     air += (!og && a.state.velocity.z - vz > 100.0) as u32;
                 }
                 assert_eq!(air, 2, "two air jumps, the third press does nothing");
+                // An air jump keeps the hop's speed; a press just before landing is the next hop.
+                let fast = 600.0;
+                a.state.velocity = Vec3::new(fast, 0.0, 200.0);
+                a.state.on_ground = false;
+                a.addons.air_jumps = 2;
+                a.addons.air_jump_at = 0;
+                drive(&w, &defs, &mut a, &mut seq, 1, |_| buttons::JUMP);
+                assert!(a.state.velocity.truncate().length() > fast * 0.95, "air jump kept speed: {:?}", a.state.velocity);
+                drive(&w, &defs, &mut a, &mut seq, 1, |_| 0);
+                while a.state.origin.z - 36.0 > 20.0 || a.state.velocity.z > 0.0 {
+                    drive(&w, &defs, &mut a, &mut seq, 1, |_| 0);
+                }
+                let left = a.addons.air_jumps;
+                let mut hopped = false;
+                for _ in 0..40 {
+                    let og = a.state.on_ground;
+                    drive(&w, &defs, &mut a, &mut seq, 1, |_| buttons::JUMP);
+                    hopped |= og && !a.state.on_ground;
+                    if hopped {
+                        break;
+                    }
+                    if !a.state.on_ground {
+                        assert_eq!(a.addons.air_jumps, left, "no air jump spent right above the ground");
+                    }
+                }
+                assert!(hopped, "the held press hopped on landing");
                 assert!(speed > run * 0.98, "no landing friction: {speed} of {run}");
             } else {
                 assert_eq!(jumps, 1, "addon off: holding jump jumps once");
