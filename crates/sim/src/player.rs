@@ -197,7 +197,7 @@ pub fn run_cmd(world: &dyn Collide, defs: &[WeaponDef], a: &mut Actor, cmd: &Pla
     if cmd.weapon as usize != a.loadout.current {
         a.loadout.select(defs, cmd.weapon as usize, t, events);
     }
-    let mut vars = MoveVars { max_speed: a.loadout.max_speed(defs), ..MoveVars::default() };
+    let mut vars = MoveVars { max_speed: a.loadout.max_speed(defs), air_keep_speed: a.addons.flags & addons::BUNNYHOP != 0, ..MoveVars::default() };
     let before = a.state;
     // Frozen: no walking or jumping (crouching is allowed, as in CS freeze time).
     let (forward, side, move_buttons) = if a.frozen { (0.0, 0.0, pmove::buttons::DUCK) } else { (cmd.forward, cmd.side, pmove::buttons::JUMP | pmove::buttons::DUCK | pmove::buttons::WALK) };
@@ -467,6 +467,21 @@ mod tests {
                     }
                 }
                 assert!(hopped, "the held press hopped on landing");
+                // Turning hard while holding W (pushing against the flight) keeps the speed here;
+                // without the addon it brakes, as in CS.
+                for keep in [true, false] {
+                    a.addons.flags = if keep { addons::BUNNYHOP } else { 0 };
+                    a.state.velocity = Vec3::new(500.0, 0.0, 250.0);
+                    a.state.origin.z = 200.0;
+                    a.state.on_ground = false;
+                    for i in 0..20 {
+                        seq += 1;
+                        let c = PlayerCmd { forward: 1.0, yaw: 120.0 + i as f32 * 3.0, weapon: a.loadout.current as u8, ..Default::default() };
+                        run_cmd(&w, &defs, &mut a, &c, seq, &mut Vec::new());
+                    }
+                    let v = a.state.velocity.truncate().length();
+                    assert_eq!(v >= 499.0, keep, "turning: {v} of 500 (bhop room {keep})");
+                }
                 assert!(speed > run * 0.98, "no landing friction: {speed} of {run}");
             } else {
                 assert_eq!(jumps, 1, "addon off: holding jump jumps once");

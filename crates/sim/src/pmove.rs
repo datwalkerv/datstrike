@@ -34,6 +34,8 @@ pub struct MoveVars {
     pub jump_height: f32,
     pub duck_speed_factor: f32,
     pub walk_speed_factor: f32,
+    /// Bunny hop room: steering in the air turns the velocity without losing speed.
+    pub air_keep_speed: bool,
 }
 
 impl Default for MoveVars {
@@ -51,6 +53,7 @@ impl Default for MoveVars {
             jump_height: 45.0,
             duck_speed_factor: 0.333,
             walk_speed_factor: 0.52,
+            air_keep_speed: false,
         }
     }
 }
@@ -134,7 +137,7 @@ pub fn pmove(world: &dyn Collide, vars: &MoveVars, p: &mut PlayerState, cmd: &Us
         walk_move(world, vars, p, dt);
     } else {
         p.velocity.z -= vars.gravity * 0.5 * dt;
-        air_accelerate(p, wish_dir, wish_speed, vars.air_accelerate, dt);
+        air_accelerate(p, wish_dir, wish_speed, vars.air_accelerate, dt, vars.air_keep_speed);
         fly_move(world, p, dt);
         p.velocity.z -= vars.gravity * 0.5 * dt;
     }
@@ -207,12 +210,18 @@ fn accelerate(p: &mut PlayerState, wish_dir: Vec3, wish_speed: f32, accel: f32, 
 }
 
 /// Air control is capped at 30 u/s of added speed along the wish direction (enables strafing).
-fn air_accelerate(p: &mut PlayerState, wish_dir: Vec3, wish_speed: f32, accel: f32, dt: f32) {
+fn air_accelerate(p: &mut PlayerState, wish_dir: Vec3, wish_speed: f32, accel: f32, dt: f32, keep_speed: bool) {
     let add = wish_speed.min(30.0) - p.velocity.dot(wish_dir);
     if add <= 0.0 {
         return;
     }
+    let before = p.velocity.truncate().length();
     p.velocity += wish_dir * (accel * wish_speed * dt).min(add);
+    let after = p.velocity.truncate().length();
+    if keep_speed && after < before && after > 0.0 {
+        let k = before / after;
+        (p.velocity.x, p.velocity.y) = (p.velocity.x * k, p.velocity.y * k);
+    }
 }
 
 /// Ground move with step-up: try sliding at the current height and after stepping up
