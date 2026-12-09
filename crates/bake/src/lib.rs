@@ -29,7 +29,7 @@ pub fn sound_path(p: &str) -> Option<String> {
 
 /// Sounds the client plays by numbered name (`player/pl_step{n}.wav`, see `crates/client`): every
 /// sound whose path starts with one of these prefixes is shipped.
-pub const SOUND_PREFIXES: [&str; 7] = ["player/pl_step", "player/pl_fallpain", "player/die", "player/headshot", "player/bhit_flesh-", "radio/", "items/"];
+pub const SOUND_PREFIXES: [&str; 8] = ["player/pl_step", "player/pl_fallpain", "player/die", "player/headshot", "player/bhit_flesh-", "radio/", "items/", "misc/pb"];
 
 /// The files the game uses, picked from `files` (sorted; first wins on duplicate names):
 /// the player models, every weapon's view, player and world model, the sounds matching [`SOUND_PREFIXES`],
@@ -59,6 +59,10 @@ pub fn used_files(files: &[SourceFile], weapons: &[WeaponDef]) -> Result<Vec<Sou
         model_names.extend(w.world_model.as_ref().map(|m| m.to_lowercase())); // dropped guns
         model_names.extend(w.bomb.as_ref().map(|b| b.planted_model.to_lowercase())); // the planted C4
         model_names.extend(w.shield.iter().flat_map(|s| [s.view_model.to_lowercase(), s.player_model.to_lowercase()])); // held with the shield
+        if let Some(pb) = &w.paintball {
+            model_names.extend([&pb.view_model, &pb.player_model].into_iter().chain(&pb.view_model_ct).chain(&pb.world_model).map(|m| m.to_lowercase()));
+            sounds.extend(pb.fire.iter().map(|p| p.to_lowercase()));
+        }
         for s in [w.sounds.clone(), w.mode(true).sounds.clone()] {
             sounds.extend(s.fire.iter().chain(&s.hit).chain(&s.hit_wall).chain(&s.empty).map(|p| p.replace('\\', "/").to_lowercase()));
         }

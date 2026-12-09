@@ -326,6 +326,8 @@ impl Engine {
         }
         self.movement_sounds();
         self.weapon_events();
+        // Paintball room: the paintball skins, our team's colour on the view model.
+        self.scene.set_paintball(self.paintball().then(|| (self.net_team() == team::CT) as usize));
         let l = &self.player.actor.loadout;
         self.scene.sync_weapon(l.current, l.weapons.get(l.current).is_some_and(|w| w.alt), (l.shield, l.shield_up));
         lap(&mut self.phase_max, 2);
@@ -522,6 +524,11 @@ impl Engine {
         if let Some(net) = &mut self.net {
             net.drop_weapon();
         }
+    }
+
+    /// The room plays Paintball Mod (its addon bits arrive with our player).
+    fn paintball(&self) -> bool {
+        self.player.actor.addons.flags & sim::player::addons::PAINTBALL != 0
     }
 
     /// Our team: 0 T, 1 CT, 2 spectator (also offline and before connecting).
@@ -1061,15 +1068,30 @@ impl Engine {
         let hit = hitscan(&self.collision, self.scene.targets().chain(self.scene.remote_targets(shooter)), origin, dir, range);
         // Sky is a non-solid leaf in hull 0, so the trace stops in the void behind it: no hole or puff there.
         let sky = |p: Vec3| self.collision.contents(p) == formats::bsp::contents::SKY;
+        // Paintball room: a red (T) or blue (CT) ball flies the line and splats on the wall.
+        let team = match shooter {
+            Some(id) => self.remote_snaps.iter().find(|s| s.id == id).map_or(team::T, |s| s.team),
+            None => self.net_team(),
+        };
+        let paint = (self.paintball() && def.paintball.is_some()).then_some((team == team::CT) as usize);
         if hit.world && !sky(hit.point - dir) && !sky(hit.point + dir) {
             let normal = self.collision.trace(origin, origin + dir * range, Hull::Point).normal;
-            self.effects.impact(&self.atlas, hit.point, normal);
+            match paint {
+                Some(c) => {
+                    self.effects.splat(&self.atlas, hit.point, normal, c);
+                    if let Some(a) = &mut self.audio {
+                        let n = (hit.point.x.abs() as u32 + hit.point.y.abs() as u32) % 4 + 1;
+                        a.play(&format!("misc/pb{n}.wav"), Some(hit.point), 1.0);
+                    }
+                }
+                None => self.effects.impact(&self.atlas, hit.point, normal),
+            }
         }
         // The bullet itself flies from the eye (holes above), but the tracer is drawn from the gun's
         // muzzle, as the flash is; `traceroffset` along the bullet only when no muzzle is known.
         let start = muzzle.unwrap_or(origin + dir * TRACER_OFFSET);
         if hit.distance > TRACER_OFFSET {
-            self.effects.tracer(start, hit.point);
+            self.effects.tracer(start, hit.point, paint);
         }
         self.effects.flash(&self.atlas, start, if view { 12.0 } else { 22.0 }, view);
     }
@@ -1145,9 +1167,9 @@ fn effect_atlas(common: &[u8]) -> Result<Atlas, String> {
     let sprites = EFFECT_SPRITES.iter().map(|s| get(format!("spr/{s}"))).collect::<Result<Vec<_>, _>>()?;
     let decals = DECALS.iter().map(|d| get(format!("dcl/{d}"))).collect::<Result<Vec<_>, _>>()?;
     let scorches = SCORCH_DECALS.iter().map(|d| get(format!("dcl/{d}"))).collect::<Result<Vec<_>, _>>()?;
-    let [f1, f2, f3, puff, fexplo, eexplo, zerog, smoke, glow, b1, b2, b3, b4] = sprites[..] else { unreachable!("EFFECT_SPRITES has 13") };
+    let [f1, f2, f3, puff, fexplo, eexplo, zerog, smoke, glow, b1, b2, b3, b4, paint] = sprites[..] else { unreachable!("EFFECT_SPRITES has 14") };
     // The dark smoke puffs ride along as explosions[BLACK_SMOKE..] (same additive one-shot sprites).
-    Atlas::build(&[f1, f2, f3], puff, &[fexplo, eexplo, zerog, b1, b2, b3, b4], smoke, glow, &decals, &scorches)
+    Atlas::build(&[f1, f2, f3], puff, &[fexplo, eexplo, zerog, b1, b2, b3, b4], smoke, glow, paint, &decals, &scorches)
 }
 
 /// Real time (monotonic) in seconds.

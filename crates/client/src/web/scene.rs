@@ -15,7 +15,7 @@ use formats::{bsp::Bsp, mdl::Mdl, pak::Pak};
 use glam::{Mat4, Vec3};
 use sim::combat::{group, Target, WeaponEvent, MAX_HEALTH};
 use sim::protocol::{ItemSnap, PlayerSnap, SHIELD_ITEM};
-use sim::weapons::{anim_ext, Secondary, WeaponDef, WeaponDefs, SHIELD_WORLD_MODEL};
+use sim::weapons::{anim_ext, Secondary, Sequences, WeaponDef, WeaponDefs, SHIELD_WORLD_MODEL};
 use std::collections::HashMap;
 
 pub use sim::player::PLAYER_MODELS;
@@ -46,6 +46,23 @@ struct Weapon {
     planted: Option<usize>,
     /// Held with the tactical shield.
     shield: Option<ShieldVariant>,
+    /// Fire sounds replacing both modes' (the paintball look).
+    fire: Option<Vec<String>>,
+    /// The normal look, and the paintball looks for T and CT (`Scene::set_paintball` copies one in).
+    looks: Option<[Look; 3]>,
+}
+
+/// Everything a paintball skin swaps on a weapon.
+#[derive(Clone)]
+struct Look {
+    view: usize,
+    held: usize,
+    held_flash: Option<usize>,
+    world: Option<usize>,
+    seqs: ViewSequences,
+    alt_seqs: Option<ViewSequences>,
+    attach: Option<(usize, usize)>,
+    fire: Option<Vec<String>>,
 }
 
 /// A weapon's `models/shield/` view and held models; `seqs_up` idles with the shield raised.
@@ -63,6 +80,21 @@ struct ShieldVariant {
 type Shield = (bool, bool);
 
 impl Weapon {
+    fn wear(&mut self, l: &Look) {
+        (self.view, self.held, self.held_flash, self.world, self.attach) = (l.view, l.held, l.held_flash, l.world, l.attach);
+        (self.seqs, self.alt_seqs, self.fire) = (l.seqs.clone(), l.alt_seqs.clone(), l.fire.clone());
+    }
+
+    /// The fire sounds of mode `alt` (none for melee: `melee_sound`).
+    fn fire_sounds(&self, alt: bool) -> Vec<String> {
+        let mode = self.def.mode(alt);
+        match &self.fire {
+            _ if mode.combat.clip.is_none() => vec![],
+            Some(f) => f.clone(),
+            None => mode.sounds.fire.clone(),
+        }
+    }
+
     fn seqs(&self, alt: bool, (shield, up): Shield) -> &ViewSequences {
         match (&self.shield, &self.alt_seqs) {
             (Some(s), _) if shield => if up { &s.seqs_up } else { &s.seqs },
@@ -92,7 +124,7 @@ struct Puppet {
     model: usize,
     weapon: usize,
     anim: PlayerAnim,
-    /// Bone merge for `merge_weapon`'s held model; rebuilt when the weapon changes.
+    /// Bone merge for the held model `merge_weapon` (model index, shield); rebuilt when it changes.
     merge: BoneMerge,
     merge_weapon: (usize, bool),
     /// Networked players: the tactical shield, carried and raised.
@@ -124,6 +156,8 @@ struct Puppet {
 const AIM_HOLD: f32 = 0.15;
 
 pub struct Scene {
+    /// The paintball look is on, for this team (see `set_paintball`).
+    paintball: Option<usize>,
     /// The night-vision light radius at the eye (0: off), as in `common.wgsl`.
     pub nvg: f32,
     /// Our tactical shield (picks the view model and its sequences).
@@ -192,20 +226,37 @@ impl Scene {
         }
         let mut weapons = Vec::new();
         for def in defs.weapons {
-            let view = load_model(gpu, pass, &pak, &def.view_model, &mut index, &mut models)?;
-            let held = load_model(gpu, pass, &pak, &def.player_model, &mut index, &mut models)?;
-            let mdl = &models[view].mdl;
-            let seqs = ViewSequences::resolve(&def.sequences, &def, mdl)?;
-            let alt_seqs = if def.secondary.is_some() { Some(ViewSequences::resolve(def.mode(true).sequences, &def, mdl)?) } else { None };
-            let attach = match &def.secondary {
-                Some(Secondary::Silencer { attach, detach, .. }) => {
-                    let find = |n: &str| find_sequence(mdl, n).ok_or_else(|| format!("{}: sequence {n:?} not in {}", def.id, def.view_model));
-                    Some((find(attach)?, find(detach)?))
-                }
-                _ => None,
+            // One look: the view model with `seqs` (None: the def's own names), the held and world models.
+            let mut look = |view_model: &str, seqs: Option<&Sequences>, player_model: &str, world_model: Option<&String>, fire: Option<Vec<String>>| -> Result<Look, String> {
+                let view = load_model(gpu, pass, &pak, view_model, &mut index, &mut models)?;
+                let held = load_model(gpu, pass, &pak, player_model, &mut index, &mut models)?;
+                let mdl = &models[view].mdl;
+                let seqs_ = ViewSequences::resolve(seqs.unwrap_or(&def.sequences), &def, mdl)?;
+                // A custom set replaces the secondary mode's too (the pb MP5 has no secondary).
+                let alt_seqs = if def.secondary.is_some() { Some(ViewSequences::resolve(seqs.unwrap_or(def.mode(true).sequences), &def, mdl)?) } else { None };
+                let attach = match &def.secondary {
+                    Some(Secondary::Silencer { attach, detach, .. }) => {
+                        let find = |n: &str| find_sequence(mdl, n).ok_or_else(|| format!("{}: sequence {n:?} not in {view_model}", def.id));
+                        Some((find(attach)?, find(detach)?))
+                    }
+                    _ => None,
+                };
+                let held_flash = models[held].mdl.bones.iter().position(|b| b.name.eq_ignore_ascii_case("flash"));
+                let world = world_model.map(|m| load_model(gpu, pass, &pak, m, &mut index, &mut models)).transpose()?;
+                Ok(Look { view, held, held_flash, world, seqs: seqs_, alt_seqs, attach, fire })
             };
-            let held_flash = models[held].mdl.bones.iter().position(|b| b.name.eq_ignore_ascii_case("flash"));
-            let world = def.world_model.as_ref().map(|m| load_model(gpu, pass, &pak, m, &mut index, &mut models)).transpose()?;
+            let normal = look(&def.view_model, None, &def.player_model, def.world_model.as_ref(), None)?;
+            let looks = match &def.paintball {
+                None => None,
+                Some(pb) => {
+                    let fire = (!pb.fire.is_empty()).then(|| pb.fire.clone());
+                    let world = pb.world_model.as_ref().or(def.world_model.as_ref());
+                    let t = look(&pb.view_model, pb.sequences.as_ref(), &pb.player_model, world, fire.clone())?;
+                    let ct = look(pb.view_model_ct.as_ref().unwrap_or(&pb.view_model), pb.sequences.as_ref(), &pb.player_model, world, fire)?;
+                    Some([normal.clone(), t, ct])
+                }
+            };
+            let Look { view, held, held_flash, world, seqs, alt_seqs, attach, .. } = normal;
             let planted = def.bomb.as_ref().map(|b| load_model(gpu, pass, &pak, &b.planted_model, &mut index, &mut models)).transpose()?;
             let shield = match &def.shield {
                 None => None,
@@ -220,12 +271,13 @@ impl Scene {
                     Some(ShieldVariant { view, held, held_flash, seqs, seqs_up, up: find(&sm.up)?, down: find(&sm.down)? })
                 }
             };
-            weapons.push(Weapon { def, view, held, seqs, alt_seqs, attach, held_flash, world, planted, shield });
+            weapons.push(Weapon { def, view, held, seqs, alt_seqs, attach, held_flash, world, planted, shield, fire: None, looks });
         }
         let shield_item = load_model(gpu, pass, &pak, SHIELD_WORLD_MODEL, &mut index, &mut models)?;
         let parachute = load_model(gpu, pass, &pak, sim::player::PARACHUTE_MODEL, &mut index, &mut models)?;
         let view_anim = ViewAnim::new(&weapons[0].seqs);
         Ok(Scene {
+            paintball: None,
             nvg: 0.0,
             shield: (false, false),
             shield_item,
@@ -268,6 +320,21 @@ impl Scene {
     /// Show the simulation's current weapon (plays the draw animation when it changes, also when
     /// the change came from the server rather than a local event).
     /// Getting or losing the shield draws the weapon again, with the other view model.
+    /// Paintball room look (`Some(team)`: 0 T, 1 CT; the view model comes in the team's colour), or
+    /// the normal one. The weapon in hand is redrawn when it changes.
+    pub fn set_paintball(&mut self, team: Option<usize>) {
+        if team == self.paintball {
+            return;
+        }
+        self.paintball = team;
+        for w in &mut self.weapons {
+            if let Some(looks) = w.looks.clone() {
+                w.wear(&looks[team.map_or(0, |t| 1 + t.min(1))]);
+            }
+        }
+        self.view_anim.play(self.weapons[self.current].seqs(self.silenced, self.shield), Action::Draw);
+    }
+
     pub fn sync_weapon(&mut self, current: usize, silenced: bool, shield: Shield) {
         let drawn = shield.0 != self.shield.0;
         self.shield = shield;
@@ -290,7 +357,7 @@ impl Scene {
             weapon,
             anim: PlayerAnim::default(),
             merge,
-            merge_weapon: (weapon, false),
+            merge_weapon: (self.weapons[weapon].held(false), false),
             chute: None,
             chute_merge: BoneMerge::new(&self.models[self.parachute].mdl, &self.models[model].mdl),
             shield: (false, false),
@@ -360,8 +427,7 @@ impl Scene {
             r.aim_until = self.time + AIM_HOLD;
         }
         let (Some(at), Some(w)) = (self.remote_origin(id), self.weapons.get(weapon)) else { return };
-        let mode = w.def.mode(alt);
-        let fire = if mode.combat.clip.is_none() { vec![] } else { mode.sounds.fire.clone() }; // melee: melee_sound
+        let fire = w.fire_sounds(alt);
         if let (Some(snd), Some(a)) = (self.pick(&fire), audio.as_mut()) {
             a.play(snd, Some(at), 1.0);
         }
@@ -404,8 +470,7 @@ impl Scene {
             WeaponEvent::Fire { pellet, .. } if pellet > 0 => {}
             WeaponEvent::Fire { weapon, alt, left, last, .. } => {
                 self.view_anim.play_shot(self.weapons[weapon].seqs(alt, self.shield), left, last);
-                let mode = self.weapons[weapon].def.mode(alt);
-                let fire = if mode.combat.clip.is_none() { vec![] } else { mode.sounds.fire.clone() }; // melee: melee_sound
+                let fire = self.weapons[weapon].fire_sounds(alt);
                 if let Some(snd) = self.pick(&fire) {
                     play(snd, 1.0);
                 }
@@ -631,9 +696,9 @@ impl Scene {
             }
             let w = &self.weapons[sp.weapon];
             let wm = &self.models[w.held(sp.shield.0)];
-            if sp.merge_weapon != (sp.weapon, sp.shield.0) {
+            if sp.merge_weapon != (w.held(sp.shield.0), sp.shield.0) {
                 sp.merge = BoneMerge::new(&wm.mdl, &pm.mdl);
-                sp.merge_weapon = (sp.weapon, sp.shield.0);
+                sp.merge_weapon = (w.held(sp.shield.0), sp.shield.0);
             }
             if let Some((seq, t)) = sp.chute {
                 // MOVETYPE_FOLLOW: the harness bones merge onto the player's spine (the pack sits on

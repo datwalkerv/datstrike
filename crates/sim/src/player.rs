@@ -80,7 +80,9 @@ pub mod addons {
     pub const BUNNYHOP: u8 = 4;
     /// Horizontal speed shown at the bottom of the screen (client HUD only).
     pub const SPEEDOMETER: u8 = 8;
-    pub const ALL: u8 = JUMP_PARACHUTE | RESET_SCORE | BUNNYHOP | SPEEDOMETER;
+    /// AMXX Paintball Mod: paintball skins, every gun hit kills, a fixed loadout, no buying, no C4.
+    pub const PAINTBALL: u8 = 16;
+    pub const ALL: u8 = JUMP_PARACHUTE | RESET_SCORE | BUNNYHOP | SPEEDOMETER | PAINTBALL;
 }
 
 /// Addon state of one player.

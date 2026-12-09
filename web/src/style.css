@@ -129,8 +129,6 @@ table.rooms tr.full { color: var(--muted); cursor: not-allowed; }
 #center { position: absolute; top: 22%; width: 100%; text-align: center; font: bold 22px "Trebuchet MS", sans-serif; color: rgb(255 180 0); text-shadow: 0 1px 3px #000; pointer-events: none; }
 /* Damage dealt by the last shot, right of the crosshair; coloured with the HUD colour (--hud). */
 #dealt { position: absolute; left: 58%; top: 50%; transform: translateY(-50%); font: bold 20px Tahoma, Verdana, sans-serif; color: var(--hud, rgb(255 160 0)); text-shadow: 0 1px 2px #000; opacity: 0; }
-/* Horizontal speed (units/s), bottom centre above the round timer. */
-#speed { position: absolute; bottom: 4.5rem; width: 100%; text-align: center; font: bold 16px ui-monospace, Menlo, monospace; color: var(--hud, rgb(255 160 0)); text-shadow: 0 1px 2px #000; }
 #dead { position: absolute; top: 30%; width: 100%; text-align: center; font-size: 16px; color: rgb(255 160 0); text-shadow: 0 1px 2px #000; }
 
 /* Death notices (deathmsg.cpp): top right, names in team colours around the weapon icon. */

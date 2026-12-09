@@ -28,6 +28,13 @@ const TRACER_LENGTH: f32 = 48.0;
 const TRACER_WIDTH: f32 = 0.8;
 pub const TRACER_OFFSET: f32 = 30.0;
 const TRACER_COLOR: [f32; 4] = [0.8, 0.8, 0.4, 0.5];
+/// A paintball in flight (Paintball Mod: `pbgun_velocity 2000`, a 2-unit ball, red for T, blue for CT).
+const PAINT_SPEED: f32 = 2000.0;
+const PAINT_LENGTH: f32 = 6.0;
+const PAINT_WIDTH: f32 = 3.0;
+const PAINT_COLORS: [[f32; 4]; 2] = [[1.0, 0.1, 0.1, 1.0], [0.15, 0.35, 1.0, 1.0]];
+/// `paintball.spr` holds 18 splat frames per colour; the first two colours are red and blue.
+const PAINT_FRAMES: usize = 18;
 const EXPLOSION_FPS: f32 = 30.0;
 // cs16-client EV_CreateSmoke: puffs at scale 5, opaque for 15 s, then fading 18/255 a second,
 // gone at 30 s.
@@ -66,6 +73,8 @@ pub struct Atlas {
     pub explosions: Vec<Range<usize>>,
     pub smoke: Range<usize>,
     pub glow: Range<usize>,
+    /// Paint splats, red (T) and blue (CT).
+    pub paint: [Range<usize>; 2],
     /// A small white image for tracers.
     pub white: usize,
 }
@@ -74,8 +83,8 @@ const ATLAS_WIDTH: u32 = 1024;
 
 impl Atlas {
     /// `flashes`: muzzle flash sprites; `puff`: the wall puff sprite; `explosions`/`smoke`: the
-    /// grenade sprites; `decals`/`scorches`: `{shot`/`{scorch` miptex lumps.
-    pub fn build(flashes: &[&[u8]], puff: &[u8], explosions: &[&[u8]], smoke: &[u8], glow: &[u8], decals: &[&[u8]], scorches: &[&[u8]]) -> Result<Atlas, String> {
+    /// grenade sprites; `decals`/`scorches`: `{shot`/`{scorch` miptex lumps; `paint`: `paintball.spr`.
+    pub fn build(flashes: &[&[u8]], puff: &[u8], explosions: &[&[u8]], smoke: &[u8], glow: &[u8], paint: &[u8], decals: &[&[u8]], scorches: &[&[u8]]) -> Result<Atlas, String> {
         let mut pics: Vec<(u32, u32, Vec<u8>)> = Vec::new();
         let decal = |lumps: &[&[u8]], pics: &mut Vec<(u32, u32, Vec<u8>)>| -> Result<Range<usize>, String> {
             let start = pics.len();
@@ -105,6 +114,11 @@ impl Atlas {
         let explosions = explosions.iter().map(|f| sprite(f, &mut pics)).collect::<Result<Vec<_>, _>>()?;
         let smoke = sprite(smoke, &mut pics)?;
         let glow = sprite(glow, &mut pics)?;
+        // Only the red and blue splats are used (the sprite has 127 frames).
+        let mut all = sprite(paint, &mut pics)?;
+        pics.truncate(all.start + all.len().min(2 * PAINT_FRAMES));
+        all.end = pics.len();
+        let paint = [all.start..all.end.min(all.start + PAINT_FRAMES), (all.start + PAINT_FRAMES).min(all.end)..all.end];
         let white = pics.len();
         pics.push((4, 4, vec![255; 64]));
 
@@ -131,7 +145,7 @@ impl Atlas {
             let (aw, ah) = (ATLAS_WIDTH as f32, height as f32);
             images.push(Image { uv: [x as f32 / aw, y as f32 / ah, (x + w) as f32 / aw, (y + h) as f32 / ah], size: [*w as f32, *h as f32] });
         }
-        Ok(Atlas { width: ATLAS_WIDTH, height, rgba, images, decals, scorch, flashes, puff, explosions, smoke, glow, white })
+        Ok(Atlas { width: ATLAS_WIDTH, height, rgba, images, decals, scorch, flashes, puff, explosions, smoke, glow, paint, white })
     }
 }
 
@@ -181,6 +195,18 @@ struct Tracer {
     dir: Vec3,
     length: f32,
     age: f32,
+    /// A paintball of this colour (0 red, 1 blue) instead of a bullet tracer.
+    paint: Option<usize>,
+}
+
+impl Tracer {
+    /// Speed, streak length, width and colour.
+    fn look(&self) -> (f32, f32, f32, [f32; 4]) {
+        match self.paint {
+            None => (TRACER_SPEED, TRACER_LENGTH, TRACER_WIDTH, TRACER_COLOR),
+            Some(c) => (PAINT_SPEED, PAINT_LENGTH, PAINT_WIDTH, PAINT_COLORS[c.min(1)]),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -322,12 +348,18 @@ impl Effects {
     }
 
     /// A tracer from `from` to `to`.
-    pub fn tracer(&mut self, from: Vec3, to: Vec3) {
+    /// `paint`: a paintball of that colour (0 red, 1 blue) flying the line instead of a tracer.
+    pub fn tracer(&mut self, from: Vec3, to: Vec3, paint: Option<usize>) {
         let d = to - from;
         let length = d.length();
         if length > 1.0 {
-            self.tracers.push(Tracer { from, dir: d / length, length, age: 0.0 });
+            self.tracers.push(Tracer { from, dir: d / length, length, age: 0.0, paint });
         }
+    }
+
+    /// A paintball burst on the wall (Paintball Mod `paint_splat`): a splat of its colour, no hole or puff.
+    pub fn splat(&mut self, atlas: &Atlas, point: Vec3, normal: Vec3, paint: usize) {
+        self.decal(atlas, atlas.paint[paint.min(1)].clone(), point, normal.normalize_or(Vec3::Z));
     }
 
     /// Age everything by `dt` and drop what has finished (decals stay until replaced).
@@ -355,7 +387,10 @@ impl Effects {
             t.age += dt;
         }
         // Gone once the tail has passed the end.
-        self.tracers.retain(|t| t.age * TRACER_SPEED - TRACER_LENGTH < t.length);
+        self.tracers.retain(|t| {
+            let (speed, len, ..) = t.look();
+            t.age * speed - len < t.length
+        });
     }
 
     pub fn decal_count(&self) -> usize {
@@ -408,16 +443,17 @@ impl Effects {
             quad(out, e.pos, right * img.size[0] * e.scale * 0.5, up * img.size[1] * e.scale * 0.5, frame, [b, b, b, 1.0], 0.0);
         }
         for t in &self.tracers {
-            let head = (t.age * TRACER_SPEED).min(t.length);
-            let tail = (t.age * TRACER_SPEED - TRACER_LENGTH).max(0.0);
+            let (speed, len, width, color) = t.look();
+            let head = (t.age * speed).min(t.length);
+            let tail = (t.age * speed - len).max(0.0);
             if head <= tail {
                 continue;
             }
             let (a, b) = (t.from + t.dir * tail, t.from + t.dir * head);
             let mid = (a + b) * 0.5;
             // Face the camera: widen across the view direction.
-            let side = t.dir.cross(eye - mid).normalize_or(up) * TRACER_WIDTH * 0.5;
-            quad(out, mid, side, (b - a) * 0.5, atlas.white, TRACER_COLOR, 0.0);
+            let side = t.dir.cross(eye - mid).normalize_or(up) * width * 0.5;
+            quad(out, mid, side, (b - a) * 0.5, atlas.white, color, 0.0);
         }
         let flash = |out: &mut Vec<EffectVertex>, f: &Flash| {
             let (s, c) = f.roll.sin_cos();
@@ -520,6 +556,7 @@ mod tests {
             explosions: vec![8..9, 9..10, 8..9, 9..10, 9..10, 9..10, 9..10],
             smoke: 10..11,
             glow: 11..12,
+            paint: [0..1, 1..2],
         }
     }
 
@@ -559,7 +596,7 @@ mod tests {
         e.impact(&a, Vec3::ZERO, Vec3::Z);
         e.flash(&a, Vec3::ZERO, 10.0, false);
         e.flash(&a, Vec3::ZERO, 4.0, true);
-        e.tracer(Vec3::ZERO, Vec3::new(1000.0, 0.0, 0.0));
+        e.tracer(Vec3::ZERO, Vec3::new(1000.0, 0.0, 0.0), None);
         let mut out = Vec::new();
         e.advance(0.01);
         let b = e.build(&a, Vec3::new(0.0, -100.0, 0.0), Vec3::X, Vec3::Z, None, &mut out);
@@ -658,7 +695,7 @@ mod tests {
     fn tracer_head_stops_at_the_impact() {
         let a = atlas();
         let mut e = Effects::default();
-        e.tracer(Vec3::ZERO, Vec3::new(300.0, 0.0, 0.0));
+        e.tracer(Vec3::ZERO, Vec3::new(300.0, 0.0, 0.0), None);
         e.advance(0.045); // head would be at 270 units
         let mut out = Vec::new();
         e.build(&a, Vec3::new(0.0, -100.0, 0.0), Vec3::X, Vec3::Z, None, &mut out);
@@ -683,10 +720,11 @@ mod tests {
         // Every sprite the game packs (EFFECT_SPRITES), so the height check is the real one.
         let all: Vec<Vec<u8>> = sim::weapons::EFFECT_SPRITES.iter().map(|n| read(&format!("sprites/{n}")).unwrap_or_else(|| panic!("{n}"))).collect();
         let r: Vec<&[u8]> = all.iter().map(|v| v.as_slice()).collect();
-        let full = Atlas::build(&r[0..3], r[3], &[r[4], r[5], r[6], r[9], r[10], r[11], r[12]], r[7], r[8], &[shot], &[scorch]).unwrap();
+        let full = Atlas::build(&r[0..3], r[3], &[r[4], r[5], r[6], r[9], r[10], r[11], r[12]], r[7], r[8], r[13], &[shot], &[scorch]).unwrap();
+        assert_eq!((full.paint[0].len(), full.paint[1].len()), (PAINT_FRAMES, PAINT_FRAMES), "red and blue splats");
         assert!(full.height <= 2048, "all effects fit WebGL2's minimum texture size: {}", full.height);
         assert_eq!(full.explosions[BLACK_SMOKE].len(), 30, "black_smoke1 frames");
-        let a = Atlas::build(&[&f1], &puff, &[&fexplo, &eexplo], &smoke, &puff, &[shot], &[scorch]).unwrap();
+        let a = Atlas::build(&[&f1], &puff, &[&fexplo, &eexplo], &smoke, &puff, &puff, &[shot], &[scorch]).unwrap();
         assert_eq!((a.explosions[0].len(), a.explosions[1].len(), a.smoke.len()), (30, 25, 2));
         assert!(a.height <= 2048, "fits WebGL2's minimum texture size: {}", a.height);
         assert_eq!((a.decals.len(), a.scorch.len()), (1, 1));

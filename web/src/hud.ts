@@ -110,6 +110,8 @@ export interface HudState {
   timer: number | null;
   /** Rounds won [T, CT]; null hides it (offline). */
   score: readonly [number, number] | null;
+  /** Horizontal speed (units/s) for the speed counter addon; null hides it. */
+  speed: number | null;
   armor: number;
   helmet: boolean;
   /** Status icons: in a buy zone with buy time left; carrying a defuse kit. */
@@ -201,6 +203,7 @@ export class Hud {
       return;
     }
     if (s.money !== null) this.money(W, y - FONT_H * 2, s.money, dt);
+    if (s.speed !== null) this.speed(W / 2, y - FONT_H - 4, s.speed);
 
     // Health (health.cpp): brightens on change, fades at 20/s; red and full bright when low.
     const health = Math.max(0, Math.ceil(s.health));
@@ -297,6 +300,17 @@ export class Hud {
     x = cx + DIGIT_W / 4;
     for (const d of b) {
       this.digit(sheet, x, y, Number(d));
+      x += DIGIT_W;
+    }
+  }
+
+  /** Speed counter, centred above the round clock, in the score's style. */
+  private speed(cx: number, y: number, speed: number) {
+    const digits = String(Math.max(0, Math.round(speed)));
+    this.ctx.globalAlpha = MIN_ALPHA / 255 + 0.25;
+    let x = cx - (digits.length * DIGIT_W) / 2;
+    for (const d of digits) {
+      this.digit(this.sheets.yellow, x, y, Number(d));
       x += DIGIT_W;
     }
   }

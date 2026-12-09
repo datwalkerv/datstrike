@@ -36,7 +36,6 @@ const hud = {
   feed: $<HTMLOListElement>("feed"),
   scoreboard: $<HTMLDivElement>("scoreboard"),
   dealt: $<HTMLDivElement>("dealt"),
-  speed: $<HTMLDivElement>("speed"),
 };
 type WeaponJson = { id: string; buy?: { price: number; team?: "t" | "ct"; menu: string } };
 const weaponDefs = (JSON.parse(weaponsJson) as { weapons: WeaponJson[] }).weapons;
@@ -610,7 +609,7 @@ function drawHud(view: Hud, h: Float32Array | number[], weapon: string, now: num
   const phase = round?.[0] ?? PHASE_WARMUP;
   const timed = phase === PHASE_FREEZE || phase === PHASE_LIVE;
   view.draw(
-    { health, alive: alive > 0, clip, reserve, weapon, money: round ? round[4] : null, timer: timed ? round![1] : null, score: round ? [round[2], round[3]] : null, armor, helmet: helmet > 0, buyzone: !!round?.[6], defuser: defuser > 0, c4 },
+    { health, alive: alive > 0, clip, reserve, weapon, money: round ? round[4] : null, timer: timed ? round![1] : null, score: round ? [round[2], round[3]] : null, speed: speedometer > 0 ? speed : null, armor, helmet: helmet > 0, buyzone: !!round?.[6], defuser: defuser > 0, c4 },
     now,
   );
   hud.dead.hidden = alive > 0;
@@ -635,8 +634,6 @@ function drawHud(view: Hud, h: Float32Array | number[], weapon: string, now: num
   hud.hit.style.opacity = String(hit);
   hud.dealt.style.opacity = String(dealtFade);
   if (dealtFade > 0) setText(hud.dealt, String(Math.round(dealt)));
-  hud.speed.hidden = !(alive > 0 && speedometer > 0);
-  if (!hud.speed.hidden) setText(hud.speed, `${Math.round(speed)} u/s`);
 }
 
 /** Match the backing store to the CSS size (capped at 2x DPR). Returns true if it changed. */

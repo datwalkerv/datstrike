@@ -186,4 +186,27 @@ mod tests {
             }
         }
     }
+
+    /// The paintball skins (assets/models/paintball) resolve like the scene does: their own
+    /// sequence set if given, else the weapon's names, for both modes and both team colours.
+    #[test]
+    fn every_paintball_sequence_exists() {
+        let defs = WeaponDefs::from_json(include_str!("../../../data/weapons.json")).unwrap();
+        for def in &defs.weapons {
+            let Some(pb) = &def.paintball else { continue };
+            for model in std::iter::once(&pb.view_model).chain(&pb.view_model_ct) {
+                let p = format!("{}/../../assets/models/paintball/{model}", env!("CARGO_MANIFEST_DIR"));
+                let Ok(d) = std::fs::read(&p) else {
+                    eprintln!("SKIP: {p}");
+                    continue;
+                };
+                let mdl = Mdl::parse(&d).unwrap();
+                ViewSequences::resolve(pb.sequences.as_ref().unwrap_or(&def.sequences), def, &mdl).unwrap_or_else(|e| panic!("{model}: {e}"));
+                ViewSequences::resolve(pb.sequences.as_ref().unwrap_or(def.mode(true).sequences), def, &mdl).unwrap_or_else(|e| panic!("{model}: {e}"));
+                if let Some(sim::weapons::Secondary::Silencer { attach, detach, .. }) = &def.secondary {
+                    assert!(find_sequence(&mdl, attach).is_some() && find_sequence(&mdl, detach).is_some(), "{model}");
+                }
+            }
+        }
+    }
 }

@@ -469,9 +469,14 @@ impl Game {
         self.a.buyzones.iter().any(|&(t, min, max)| (t == team::AUTO || t == p.team) && (o + half).cmpge(min).all() && (o - half).cmple(max).all())
     }
 
+    /// The room plays Paintball Mod.
+    fn paintball(&self) -> bool {
+        self.addons & addons::PAINTBALL != 0
+    }
+
     /// CS `CanPlayerBuy`: alive, in the zone (both silent otherwise) and within the buy time.
     fn can_buy(&self, p: &Player) -> bool {
-        p.actor.alive && p.team != team::SPEC && self.in_buyzone(p) && self.rules.buy_time(self.tick)
+        !self.paintball() && p.actor.alive && p.team != team::SPEC && self.in_buyzone(p) && self.rules.buy_time(self.tick)
     }
 
     /// Handle a buy (CS `BuyWeaponByWeaponID`, `BuyItem`, `BuyAmmo`); returns the centre message
@@ -479,7 +484,7 @@ impl Game {
     fn buy(&mut self, id: u8, item: u8) -> Option<String> {
         const POOR: &str = "You have insufficient funds!";
         let p = self.players.get(&id)?;
-        if !p.actor.alive || p.team == team::SPEC || !self.in_buyzone(p) {
+        if self.paintball() || !p.actor.alive || p.team == team::SPEC || !self.in_buyzone(p) {
             return None;
         }
         if !self.rules.buy_time(self.tick) {
@@ -928,6 +933,8 @@ impl Game {
             return; // no friendly fire: teammates block bullets but take no damage
         }
         let ducked = v.actor.state.ducked;
+        // Paintball Mod: a paintball gun hit kills (its pbgun_damage 100, raised past legs and armor).
+        let dmg = if self.addons & addons::PAINTBALL != 0 && self.a.defs[weapon].paintball.is_some() { PAINTBALL_DAMAGE } else { dmg };
         let dmg = v.actor.armored(dmg, armor_ratio, g);
         let killed = v.actor.damage(dmg);
         self.events.push(GameEvent::Hit { attacker: shooter, victim, group: g as i8, damage: dmg });
@@ -1198,11 +1205,12 @@ impl Game {
         actor.frozen = self.rules.phase == phase::FREEZE;
         actor.addons.flags = self.addons;
         let p = self.players.get_mut(&id).expect("present");
-        if keep_loadout {
+        // Paintball Mod strips and re-equips everyone at every spawn.
+        if keep_loadout && self.addons & addons::PAINTBALL == 0 {
             let old = &p.actor;
             (actor.loadout, actor.armor, actor.helmet, actor.defuser, actor.nvg) = (old.loadout.clone(), old.armor, old.helmet, old.defuser, old.nvg);
         } else {
-            spawn_loadout(&mut actor.loadout, &self.a.defs, team, time_of(p.last_seq));
+            spawn_loadout(&mut actor.loadout, &self.a.defs, team, time_of(p.last_seq), self.addons & addons::PAINTBALL != 0);
         }
         p.actor = actor;
         p.model = team * SKINS + p.skin;
@@ -1253,7 +1261,9 @@ impl Game {
                         p.actor.loadout.remove(&defs.defs, c4);
                     }
                 }
-                self.give_c4();
+                if !self.paintball() {
+                    self.give_c4();
+                }
                 self.events.push(GameEvent::RoundStart);
             }
             Action::Live => {
@@ -1378,16 +1388,27 @@ impl Game {
     }
 }
 
+/// Paintball Mod's damage for a paintball gun hit: kills through armor, in the legs, at any range.
+const PAINTBALL_DAMAGE: f32 = 1000.0;
+
 /// CS `GiveDefaultItems`: the knife and the team pistol (Glock for T, USP for CT) with two spare
 /// magazines, pistol in hand. `t`: the player's clock (weapon timers run on its command sequence).
-fn spawn_loadout(l: &mut sim::combat::Loadout, defs: &[sim::weapons::WeaponDef], team: u8, t: f64) {
+/// `paintball` (Paintball Mod `player_weapons`): also the MP5, in hand, full reserve for both guns,
+/// and an HE, a flashbang and a smoke grenade.
+fn spawn_loadout(l: &mut sim::combat::Loadout, defs: &[sim::weapons::WeaponDef], team: u8, t: f64, paintball: bool) {
     let find = |id: &str| defs.iter().position(|d| d.id == id);
     l.strip();
     let knife = find("knife");
-    for i in knife.into_iter().chain(find(if team == team::T { "glock18" } else { "usp" })) {
+    let extra: &[&str] = if paintball { &["mp5navy", "hegrenade", "flashbang", "smokegrenade"] } else { &[] };
+    for i in knife.into_iter().chain(find(if team == team::T { "glock18" } else { "usp" })).chain(extra.iter().filter_map(|id| find(id))) {
         l.give(defs, i);
-        if let (Some(a), Some(clip)) = (defs[i].ammo_index, defs[i].combat.clip) {
-            l.ammo[a] = (clip * 2).min(defs[i].ammo_max);
+        if let Some(a) = defs[i].ammo_index {
+            l.ammo[a] = match (defs[i].grenade.is_some(), defs[i].combat.clip) {
+                (true, _) => 1,
+                (false, Some(_)) if paintball => defs[i].ammo_max,
+                (false, Some(clip)) => (clip * 2).min(defs[i].ammo_max),
+                (false, None) => l.ammo[a],
+            };
         }
     }
     let best = l.best(defs).unwrap_or(0);
@@ -1854,6 +1875,43 @@ pub(crate) mod tests {
         g.chats.clear();
         let long = said(&mut g, t, false, &"é".repeat(100));
         assert_eq!(long[0].2.len(), 108, "cut to CS's 108 bytes (54 two-byte chars)");
+    }
+
+    #[test]
+    fn paintball_gives_a_fixed_loadout_kills_in_one_hit_and_sells_nothing() {
+        let Some(a) = assets() else { return };
+        let mut g = Game::new(Rc::new(a));
+        g.addons = addons::PAINTBALL;
+        let (t, ct) = (enter(&mut g, "t"), enter(&mut g, "ct"));
+        while g.rules.phase != phase::LIVE {
+            g.tick();
+        }
+        let defs = g.a.defs.clone();
+        let find = |id: &str| defs.iter().position(|d| d.id == id).unwrap();
+        let l = &g.players[&t].actor.loadout;
+        for id in ["knife", "glock18", "mp5navy", "hegrenade", "flashbang", "smokegrenade"] {
+            assert!(l.owns(find(id)), "T has {id}");
+        }
+        assert!(!l.owns(find("c4")), "no bomb in paintball");
+        let mp5 = find("mp5navy");
+        assert_eq!(l.current, mp5, "the MP5 in hand");
+        assert_eq!(l.ammo[defs[mp5].ammo_index.unwrap()], defs[mp5].ammo_max);
+        assert!(g.players[&ct].actor.loadout.owns(find("usp")));
+        // Buying is refused, even in the zone at the start of the round.
+        let kevlar = defs.iter().position(|d| d.buy.is_some()).unwrap() as u8;
+        let money = g.players[&t].money;
+        g.buy(t, kevlar);
+        assert_eq!(g.players[&t].money, money);
+        assert!(!g.can_buy(&g.players[&t]));
+        // One MP5 paintball kills an armored CT.
+        let v = &mut g.players.get_mut(&ct).unwrap().actor;
+        (v.armor, v.helmet) = (100.0, true);
+        let cmd = |id: u8, _, fire: bool| PlayerCmd { weapon: mp5 as u8, ..aim_east(id, 0, t, fire) };
+        play(&mut g, 64, |id, s| cmd(id, s, false), &[t, ct], 0.0); // deploy
+        let ev = play(&mut g, 64, |id, s| cmd(id, s, true), &[t, ct], 0.0);
+        let hits: Vec<_> = ev.iter().filter(|e| matches!(e, GameEvent::Hit { victim, .. } if *victim == ct)).collect();
+        assert_eq!(hits.len(), 1, "the first hit kills: {ev:?}");
+        assert!(!g.players[&ct].actor.alive);
     }
 
     #[test]

@@ -60,6 +60,28 @@ pub struct WeaponDef {
     /// `models/shield/` view and player models.
     #[serde(default)]
     pub shield: Option<ShieldModels>,
+    /// Its look in a paintball room (AMXX Paintball Mod swaps the models of the real weapons).
+    #[serde(default)]
+    pub paintball: Option<PaintballModels>,
+}
+
+/// A weapon's paintball skin: models, and sequences/fire sounds where they differ.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaintballModels {
+    pub view_model: String,
+    /// The counter-terrorists' view model, if not `view_model` (the gun comes in team colours).
+    #[serde(default)]
+    pub view_model_ct: Option<String>,
+    pub player_model: String,
+    #[serde(default)]
+    pub world_model: Option<String>,
+    /// `None`: the weapon's own (and its secondary mode's) sequence names.
+    #[serde(default)]
+    pub sequences: Option<Sequences>,
+    /// Replaces the fire sounds of both modes when given.
+    #[serde(default)]
+    pub fire: Vec<String>,
 }
 
 /// A weapon's tactical shield variant (ReGameDLL `Deploy` with `HasShield()`).
@@ -458,9 +480,11 @@ pub struct Sounds {
 /// Effect sprites shipped in the common pak as `spr/<name>`: three muzzle flashes, the wall puff,
 /// the explosion sprites (CS `Fireball3`, `Fireball2`, `Fireball`), the smoke puff, the C4's LED glow
 /// and the smoke grenade's dark puffs (cs16-client `SMOKE_BLACK`).
-pub const EFFECT_SPRITES: [&str; 13] = [
+pub const EFFECT_SPRITES: [&str; 14] = [
     "muzzleflash1.spr", "muzzleflash2.spr", "muzzleflash3.spr", "wall_puff1.spr", "fexplo.spr", "eexplo.spr", "zerogxplode.spr", "gas_puff_01.spr", "ledglow.spr",
     "black_smoke1.spr", "black_smoke2.spr", "black_smoke3.spr", "black_smoke4.spr",
+    // Paintball Mod's splats: 18 frames per paint colour (red, blue, ...).
+    "paintball.spr",
 ];
 /// Bullet hole decals from `decals.wad`, shipped as `dcl/<name>` (raw miptex).
 pub const DECALS: [&str; 5] = ["{shot1", "{shot2", "{shot3", "{shot4", "{shot5"];

@@ -22,7 +22,7 @@ pub const CODE_LEN: usize = 5;
 /// never takes it), name, addons.
 pub const PINNED: [(&str, &str, u8); 2] = [
     ("JUTALOM", "[datstrike] Jutalom a nap végén", addons::JUMP_PARACHUTE | addons::RESET_SCORE),
-    ("BHOP", "[datstrike] bhop", addons::ALL),
+    ("BHOP", "[datstrike] bhop", addons::JUMP_PARACHUTE | addons::RESET_SCORE | addons::BUNNYHOP | addons::SPEEDOMETER | addons::PAINTBALL),
 ];
 
 struct Room {
@@ -267,7 +267,7 @@ mod tests {
         for bad in [RoomSettings { max_players: 1, ..s.clone() }, RoomSettings { max_players: 17, ..s.clone() }, RoomSettings { start_money: 799, ..s.clone() }, RoomSettings { start_money: 16001, ..s.clone() }] {
             assert!(r.join(&create("x", bad)).is_err());
         }
-        assert_eq!(r.join(&create("x", RoomSettings { addons: 16, ..s.clone() })).unwrap_err(), "unknown addon");
+        assert_eq!(r.join(&create("x", RoomSettings { addons: 32, ..s.clone() })).unwrap_err(), "unknown addon");
         assert_eq!(r.join(&create("x", RoomSettings { map: "de_aztec".into(), ..s.clone() })).unwrap_err(), "no map de_aztec");
         assert_eq!(r.counts().0, n, "rejected creates make no room");
         let (with, id, _) = r.join(&create("x", RoomSettings { addons: addons::ALL, ..s })).unwrap();
@@ -285,7 +285,7 @@ mod tests {
         let mut r = Rooms::new(a, "de_dust2", 5);
         let ServerMsg::Rooms { rooms, .. } = r.list() else { panic!() };
         let got: Vec<_> = rooms.iter().map(|i| (i.code.as_str(), i.name.as_str(), i.addons, i.max)).collect();
-        assert_eq!(got, [("JUTALOM", "[datstrike] Jutalom a nap végén", addons::JUMP_PARACHUTE | addons::RESET_SCORE, 16), ("BHOP", "[datstrike] bhop", addons::ALL, 16)]);
+        assert_eq!(got, [("JUTALOM", "[datstrike] Jutalom a nap végén", addons::JUMP_PARACHUTE | addons::RESET_SCORE, 16), ("BHOP", "[datstrike] bhop", PINNED[1].2, 16)]);
         for (code, _, _) in PINNED {
             let (code, id, _) = r.join(&hello_room("a", code)).unwrap();
             r.leave(&code, id);
