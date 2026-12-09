@@ -110,6 +110,10 @@ const JUMP_SPEED: f32 = 268.328_16;
 const BUNNYHOP_MAX_SPEED_FACTOR: f32 = 1.2;
 /// The bunny hop addon's re-jump speed (the plugin's 265).
 const AUTO_BHOP_SPEED: f32 = 265.0;
+/// Bunny hop room's `sv_airaccelerate` (CS default 10): sharper air turns and strafes.
+const BHOP_AIR_ACCELERATE: f32 = 100.0;
+/// Bunny hop room's air wish speed cap (GoldSrc 30): air strafes turn about twice as sharp.
+const BHOP_AIR_SPEED_CAP: f32 = 60.0;
 /// Bunny hop room: a jump pressed this long (s) before landing is a hop, not an air jump.
 const BHOP_PRESS_EARLY: f32 = 0.15;
 const PARACHUTE_GRAVITY: f32 = 0.1337;
@@ -197,7 +201,10 @@ pub fn run_cmd(world: &dyn Collide, defs: &[WeaponDef], a: &mut Actor, cmd: &Pla
     if cmd.weapon as usize != a.loadout.current {
         a.loadout.select(defs, cmd.weapon as usize, t, events);
     }
-    let mut vars = MoveVars { max_speed: a.loadout.max_speed(defs), air_keep_speed: a.addons.flags & addons::BUNNYHOP != 0, ..MoveVars::default() };
+    let mut vars = MoveVars { max_speed: a.loadout.max_speed(defs), ..MoveVars::default() };
+    if a.addons.flags & addons::BUNNYHOP != 0 {
+        (vars.air_accelerate, vars.air_speed_cap) = (BHOP_AIR_ACCELERATE, BHOP_AIR_SPEED_CAP);
+    }
     let before = a.state;
     // Frozen: no walking or jumping (crouching is allowed, as in CS freeze time).
     let (forward, side, move_buttons) = if a.frozen { (0.0, 0.0, pmove::buttons::DUCK) } else { (cmd.forward, cmd.side, pmove::buttons::JUMP | pmove::buttons::DUCK | pmove::buttons::WALK) };
@@ -467,25 +474,24 @@ mod tests {
                     }
                 }
                 assert!(hopped, "the held press hopped on landing");
-                // Turning around while holding W: here the flight follows the view within half a
-                // second at full speed; without the addon it brakes, as in CS.
-                for keep in [true, false] {
-                    a.addons.flags = if keep { addons::BUNNYHOP } else { 0 };
-                    a.state.velocity = Vec3::new(500.0, 0.0, 250.0);
+                // Strafing in the air (A, view ahead) turns the flight sharper here than in CS.
+                let mut turned = [0.0f32; 2];
+                for (k, on) in [false, true].into_iter().enumerate() {
+                    a.addons.flags = if on { addons::BUNNYHOP } else { 0 };
+                    a.state.velocity = Vec3::new(400.0, 0.0, 250.0);
                     a.state.origin.z = 300.0;
                     a.state.on_ground = false;
-                    for _ in 0..(0.4 / crate::pmove::TICK_DT) as u32 {
+                    for _ in 0..(0.3 / crate::pmove::TICK_DT) as u32 {
                         seq += 1;
-                        let c = PlayerCmd { forward: 1.0, yaw: 180.0, weapon: a.loadout.current as u8, ..Default::default() };
+                        let v = a.state.velocity;
+                        let c = PlayerCmd { side: -1.0, yaw: v.y.atan2(v.x).to_degrees(), weapon: a.loadout.current as u8, ..Default::default() };
                         run_cmd(&w, &defs, &mut a, &c, seq, &mut Vec::new());
                     }
-                    let v = a.state.velocity.truncate();
-                    if keep {
-                        assert!(v.length() >= 499.0 && v.x < -495.0, "turned round at full speed: {v:?}");
-                    } else {
-                        assert!(v.length() < 400.0, "braked: {v:?}");
-                    }
+                    let v = a.state.velocity;
+                    turned[k] = v.y.atan2(v.x).to_degrees();
+                    assert!(v.truncate().length() >= 400.0, "strafing never loses speed: {v:?}");
                 }
+                assert!(turned[1] > turned[0] * 1.5, "turned {turned:?} degrees (CS, bhop room)");
                 assert!(speed > run * 0.98, "no landing friction: {speed} of {run}");
             } else {
                 assert_eq!(jumps, 1, "addon off: holding jump jumps once");
