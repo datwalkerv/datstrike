@@ -34,10 +34,10 @@ pub struct MoveVars {
     pub jump_height: f32,
     pub duck_speed_factor: f32,
     pub walk_speed_factor: f32,
-    /// Air steering: wish speed cap and acceleration that set the flight's *direction*; its speed
-    /// always follows GoldSrc's (cap 30, `air_accelerate`). The defaults are GoldSrc's: no change.
+    /// Air steering: wish speed cap in the air (GoldSrc's 30, with `air_accelerate`)...
     pub air_turn_cap: f32,
-    pub air_turn_accelerate: f32,
+    /// ...and the share of the speed they gain or lose that is kept (1: all, as in GoldSrc).
+    pub air_gain: f32,
 }
 
 impl Default for MoveVars {
@@ -56,7 +56,7 @@ impl Default for MoveVars {
             duck_speed_factor: 0.333,
             walk_speed_factor: 0.52,
             air_turn_cap: 30.0,
-            air_turn_accelerate: 10.0,
+            air_gain: 1.0,
         }
     }
 }
@@ -140,10 +140,9 @@ pub fn pmove(world: &dyn Collide, vars: &MoveVars, p: &mut PlayerState, cmd: &Us
         walk_move(world, vars, p, dt);
     } else {
         p.velocity.z -= vars.gravity * 0.5 * dt;
-        let cs = air_accelerate(p.velocity, wish_dir, wish_speed, 30.0, vars.air_accelerate, dt);
-        let turn = air_accelerate(p.velocity, wish_dir, wish_speed, vars.air_turn_cap, vars.air_turn_accelerate, dt);
-        let (speed, dir) = (cs.truncate().length(), turn.truncate().normalize_or_zero());
-        p.velocity = if dir == glam::Vec2::ZERO { cs } else { (dir * speed).extend(cs.z) };
+        let turn = air_accelerate(p.velocity, wish_dir, wish_speed, vars.air_turn_cap, vars.air_accelerate, dt);
+        let (from, to) = (p.velocity.truncate().length(), turn.truncate().length());
+        p.velocity = (turn.truncate().normalize_or_zero() * (from + (to - from) * vars.air_gain)).extend(turn.z);
         fly_move(world, p, dt);
         p.velocity.z -= vars.gravity * 0.5 * dt;
     }

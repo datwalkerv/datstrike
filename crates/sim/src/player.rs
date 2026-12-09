@@ -112,9 +112,11 @@ const BUNNYHOP_MAX_SPEED_FACTOR: f32 = 1.2;
 const AUTO_BHOP_SPEED: f32 = 265.0;
 /// Bunny hop room's air steering acceleration (CS `sv_airaccelerate` 10): sharper air turns.
 const BHOP_AIR_ACCELERATE: f32 = 100.0;
-/// Bunny hop room's air steering cap (GoldSrc 30): air strafes turn about twice as sharp, while
-/// the speed they gain stays CS's.
+/// Bunny hop room's air steering cap (GoldSrc 30): air strafes turn about twice as sharp.
 const BHOP_AIR_SPEED_CAP: f32 = 60.0;
+/// Bunny hop room: the share of that sharper steering's speed change kept (all of it is far too
+/// fast; CS's own gain alone is too little at these turn rates).
+const BHOP_AIR_GAIN: f32 = 0.4;
 /// Bunny hop room: a jump pressed this long (s) before landing is a hop, not an air jump.
 const BHOP_PRESS_EARLY: f32 = 0.15;
 const PARACHUTE_GRAVITY: f32 = 0.1337;
@@ -204,7 +206,7 @@ pub fn run_cmd(world: &dyn Collide, defs: &[WeaponDef], a: &mut Actor, cmd: &Pla
     }
     let mut vars = MoveVars { max_speed: a.loadout.max_speed(defs), ..MoveVars::default() };
     if a.addons.flags & addons::BUNNYHOP != 0 {
-        (vars.air_turn_accelerate, vars.air_turn_cap) = (BHOP_AIR_ACCELERATE, BHOP_AIR_SPEED_CAP);
+        (vars.air_accelerate, vars.air_turn_cap, vars.air_gain) = (BHOP_AIR_ACCELERATE, BHOP_AIR_SPEED_CAP, BHOP_AIR_GAIN);
     }
     let before = a.state;
     // Frozen: no walking or jumping (crouching is allowed, as in CS freeze time).
@@ -494,7 +496,8 @@ mod tests {
                     assert!(v.truncate().length() >= 400.0, "strafing never loses speed: {v:?}");
                 }
                 assert!(turned[1] > turned[0] * 1.5, "turned {turned:?} degrees (CS, bhop room)");
-                assert!((gained[1] - gained[0]).abs() < 1.0, "same speed as CS: {gained:?}");
+                // Gains speed faster than CS when strafed well, but not runaway (all of it is ~4x).
+                assert!(gained[1] > gained[0] + 5.0 && gained[1] - 400.0 < (gained[0] - 400.0) * 2.5, "speed gained: {gained:?}");
                 assert!(speed > run * 0.98, "no landing friction: {speed} of {run}");
             } else {
                 assert_eq!(jumps, 1, "addon off: holding jump jumps once");
