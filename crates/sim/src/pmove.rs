@@ -34,8 +34,10 @@ pub struct MoveVars {
     pub jump_height: f32,
     pub duck_speed_factor: f32,
     pub walk_speed_factor: f32,
-    /// GoldSrc's air wish speed cap (30): how hard the keys can turn the flight.
-    pub air_speed_cap: f32,
+    /// Air steering: wish speed cap and acceleration that set the flight's *direction*; its speed
+    /// always follows GoldSrc's (cap 30, `air_accelerate`). The defaults are GoldSrc's: no change.
+    pub air_turn_cap: f32,
+    pub air_turn_accelerate: f32,
 }
 
 impl Default for MoveVars {
@@ -53,7 +55,8 @@ impl Default for MoveVars {
             jump_height: 45.0,
             duck_speed_factor: 0.333,
             walk_speed_factor: 0.52,
-            air_speed_cap: 30.0,
+            air_turn_cap: 30.0,
+            air_turn_accelerate: 10.0,
         }
     }
 }
@@ -137,7 +140,10 @@ pub fn pmove(world: &dyn Collide, vars: &MoveVars, p: &mut PlayerState, cmd: &Us
         walk_move(world, vars, p, dt);
     } else {
         p.velocity.z -= vars.gravity * 0.5 * dt;
-        air_accelerate(p, wish_dir, wish_speed, vars.air_speed_cap, vars.air_accelerate, dt);
+        let cs = air_accelerate(p.velocity, wish_dir, wish_speed, 30.0, vars.air_accelerate, dt);
+        let turn = air_accelerate(p.velocity, wish_dir, wish_speed, vars.air_turn_cap, vars.air_turn_accelerate, dt);
+        let (speed, dir) = (cs.truncate().length(), turn.truncate().normalize_or_zero());
+        p.velocity = if dir == glam::Vec2::ZERO { cs } else { (dir * speed).extend(cs.z) };
         fly_move(world, p, dt);
         p.velocity.z -= vars.gravity * 0.5 * dt;
     }
@@ -210,12 +216,12 @@ fn accelerate(p: &mut PlayerState, wish_dir: Vec3, wish_speed: f32, accel: f32, 
 }
 
 /// Air control is capped at 30 u/s of added speed along the wish direction (enables strafing).
-fn air_accelerate(p: &mut PlayerState, wish_dir: Vec3, wish_speed: f32, cap: f32, accel: f32, dt: f32) {
-    let add = wish_speed.min(cap) - p.velocity.dot(wish_dir);
+fn air_accelerate(v: Vec3, wish_dir: Vec3, wish_speed: f32, cap: f32, accel: f32, dt: f32) -> Vec3 {
+    let add = wish_speed.min(cap) - v.dot(wish_dir);
     if add <= 0.0 {
-        return;
+        return v;
     }
-    p.velocity += wish_dir * (accel * wish_speed * dt).min(add);
+    v + wish_dir * (accel * wish_speed * dt).min(add)
 }
 
 /// Ground move with step-up: try sliding at the current height and after stepping up
