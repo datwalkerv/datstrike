@@ -267,7 +267,7 @@ mod tests {
         for bad in [RoomSettings { max_players: 1, ..s.clone() }, RoomSettings { max_players: 17, ..s.clone() }, RoomSettings { start_money: 799, ..s.clone() }, RoomSettings { start_money: 16001, ..s.clone() }] {
             assert!(r.join(&create("x", bad)).is_err());
         }
-        assert_eq!(r.join(&create("x", RoomSettings { addons: 8, ..s.clone() })).unwrap_err(), "unknown addon");
+        assert_eq!(r.join(&create("x", RoomSettings { addons: 16, ..s.clone() })).unwrap_err(), "unknown addon");
         assert_eq!(r.join(&create("x", RoomSettings { map: "de_aztec".into(), ..s.clone() })).unwrap_err(), "no map de_aztec");
         assert_eq!(r.counts().0, n, "rejected creates make no room");
         let (with, id, _) = r.join(&create("x", RoomSettings { addons: addons::ALL, ..s })).unwrap();

@@ -108,6 +108,8 @@ export interface HudState {
   money: number | null;
   /** Round clock in seconds; null hides it (warmup, bomb planted, round over). */
   timer: number | null;
+  /** Rounds won [T, CT]; null hides it (offline). */
+  score: readonly [number, number] | null;
   armor: number;
   helmet: boolean;
   /** Status icons: in a buy zone with buy time left; carrying a defuse kit. */
@@ -193,6 +195,7 @@ export class Hud {
     const y = H - FONT_H - FONT_H / 2;
     // The round clock shows for the dead too (they watch the round).
     if (s.timer !== null) this.timer(W / 2, y, s.timer);
+    if (s.score) this.score(W / 2, FONT_H / 2, s.score);
     if (!s.alive) {
       ctx.globalAlpha = 1;
       return;
@@ -268,11 +271,34 @@ export class Hud {
     x += STOPWATCH[2] + DIGIT_W / 2;
     this.digit(sheet, x, y, m % 10);
     x += DIGIT_W;
-    this.ctx.fillStyle = `rgb(${this.tint.join(" ")})`;
-    for (const dy of [0.3, 0.65]) this.ctx.fillRect(x + 2, y + FONT_H * dy, 3, 3);
+    this.colon(x, y);
     x += DIGIT_W / 2;
     this.digit(sheet, x, y, Math.floor(sec / 10));
     this.digit(sheet, x + DIGIT_W, y, sec % 10);
+  }
+
+  /** The timer's colon: two dots in the HUD colour. */
+  private colon(x: number, y: number) {
+    this.ctx.fillStyle = `rgb(${this.tint.join(" ")})`;
+    for (const dy of [0.3, 0.65]) this.ctx.fillRect(x + 2, y + FONT_H * dy, 3, 3);
+  }
+
+  /** Rounds won, top centre: T's on the left of the colon, CT's on the right, in the timer's style. */
+  private score(cx: number, y: number, [t, ct]: readonly [number, number]) {
+    const sheet = this.sheets.yellow;
+    const [a, b] = [String(Math.max(0, Math.floor(t))), String(Math.max(0, Math.floor(ct)))];
+    this.ctx.globalAlpha = MIN_ALPHA / 255 + 0.25;
+    let x = cx - DIGIT_W / 4 - a.length * DIGIT_W;
+    for (const d of a) {
+      this.digit(sheet, x, y, Number(d));
+      x += DIGIT_W;
+    }
+    this.colon(cx - 3.5, y); // its dots (at x + 2, 3 wide) centred on cx
+    x = cx + DIGIT_W / 4;
+    for (const d of b) {
+      this.digit(sheet, x, y, Number(d));
+      x += DIGIT_W;
+    }
   }
 
   /** Money (CS 1.6, right, above the ammo): flashes green when it grows and red when spent,

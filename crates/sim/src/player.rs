@@ -78,7 +78,9 @@ pub mod addons {
     pub const RESET_SCORE: u8 = 2;
     /// Auto bunny hop while jump is held (after "CSB Bunny Hop": re-jump on landing, no friction, no speed cap).
     pub const BUNNYHOP: u8 = 4;
-    pub const ALL: u8 = JUMP_PARACHUTE | RESET_SCORE | BUNNYHOP;
+    /// Horizontal speed shown at the bottom of the screen (client HUD only).
+    pub const SPEEDOMETER: u8 = 8;
+    pub const ALL: u8 = JUMP_PARACHUTE | RESET_SCORE | BUNNYHOP | SPEEDOMETER;
 }
 
 /// Addon state of one player.
@@ -86,7 +88,7 @@ pub mod addons {
 pub struct AddonState {
     /// `addons` bits on for this player's room.
     pub flags: u8,
-    /// Air jumps left (MultiJump `airjumps`; `amx_maxjumps 1`).
+    /// Air jumps left (MultiJump `airjumps`; `amx_maxjumps 1`, 2 with the bunny hop addon).
     pub air_jumps: u8,
     /// Earliest command seq for an air jump (`next_jump_time`).
     pub air_jump_at: u32,
@@ -224,7 +226,8 @@ pub fn run_cmd(world: &dyn Collide, defs: &[WeaponDef], a: &mut Actor, cmd: &Pla
         parachute(a, use_held);
         a.addons.use_from_ground = use_held && (a.addons.use_from_ground || a.state.on_ground);
         if a.state.on_ground {
-            a.addons.air_jumps = 1;
+            // The bhop room gets a triple jump (`amx_maxjumps 2`).
+            a.addons.air_jumps = if a.addons.flags & addons::BUNNYHOP != 0 { 2 } else { 1 };
         }
     }
     if !before.on_ground && a.state.on_ground {
@@ -415,6 +418,17 @@ mod tests {
             }
             if on {
                 assert!(jumps >= 3, "{jumps} hops in 3 s");
+                // With double jump too: two air jumps per airtime (0.2 s apart), not one.
+                a.addons.flags |= addons::JUMP_PARACHUTE;
+                drive(&w, &defs, &mut a, &mut seq, 64, |_| 0); // land
+                let mut air = 0;
+                for i in 0..80u32 {
+                    let vz = a.state.velocity.z;
+                    let og = a.state.on_ground;
+                    drive(&w, &defs, &mut a, &mut seq, 1, |_| if [0, 16, 32, 48].contains(&i) { buttons::JUMP } else { 0 });
+                    air += (!og && a.state.velocity.z - vz > 100.0) as u32;
+                }
+                assert_eq!(air, 2, "two air jumps, the third press does nothing");
                 assert!(speed > run * 0.98, "no landing friction: {speed} of {run}");
             } else {
                 assert_eq!(jumps, 1, "addon off: holding jump jumps once");

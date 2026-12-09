@@ -36,7 +36,7 @@ const hud = {
   feed: $<HTMLOListElement>("feed"),
   scoreboard: $<HTMLDivElement>("scoreboard"),
   dealt: $<HTMLDivElement>("dealt"),
-  score: $<HTMLDivElement>("score"),
+  speed: $<HTMLDivElement>("speed"),
 };
 type WeaponJson = { id: string; buy?: { price: number; team?: "t" | "ct"; menu: string } };
 const weaponDefs = (JSON.parse(weaponsJson) as { weapons: WeaponJson[] }).weapons;
@@ -230,6 +230,8 @@ interface RoomList { maps: string[]; rooms: RoomInfo[] }
 interface RoomSettings { name: string; public: boolean; maxPlayers: number; startMoney: number; map: string; addons: number }
 /** sim::player::addons bits. */
 const ADDON_JUMP_PARACHUTE = 1;
+const ADDON_BUNNYHOP = 4;
+const ADDON_SPEEDOMETER = 8;
 const PHASE_NAMES = ["Warmup", "Freeze time", "Live", "Bomb planted", "Round over", "Match over"];
 
 /** Ask `server` for its maps and public rooms: a short-lived connection (`ListRooms`). */
@@ -309,13 +311,14 @@ $<HTMLFormElement>("create-form").onsubmit = (e) => {
   const server = chosenServer();
   if (!server) return;
   const num = (id: string) => Number($<HTMLInputElement>(id).value);
+  const on = (id: string) => $<HTMLInputElement>(id).checked;
   startGame(server, "", {
     name: $<HTMLInputElement>("create-name").value.trim(),
     public: $<HTMLInputElement>("create-public").checked,
     maxPlayers: num("create-max"),
     startMoney: num("create-money"),
     map: createMap.value,
-    addons: $<HTMLInputElement>("create-addon-jump").checked ? ADDON_JUMP_PARACHUTE : 0,
+    addons: (on("create-addon-jump") ? ADDON_JUMP_PARACHUTE : 0) | (on("create-addon-bhop") ? ADDON_BUNNYHOP : 0) | (on("create-addon-speed") ? ADDON_SPEEDOMETER : 0),
   });
 };
 $("create-cancel").onclick = closeCreate;
@@ -595,7 +598,7 @@ function csCrosshair(weapon: string, clip: number, alt: number, speed: number, o
 /** Update the HUD from `Engine::hud()`: see crates/client/src/web/mod.rs for the layout. */
 /** `round`: `Engine::round_state()` when online, else null (offline practice has no rounds). */
 function drawHud(view: Hud, h: Float32Array | number[], weapon: string, now: number, spectating: boolean, round: Float32Array | null, watching: string) {
-  const [health, alive, clip, reserve, , , , , hit, respawnIn, alt, speed, onGround, ducked, zoomFov, sniper, armor, helmet, defuser, flash, progress, c4, nvg, shieldUp, dealt, dealtFade] = h;
+  const [health, alive, clip, reserve, , , , , hit, respawnIn, alt, speed, onGround, ducked, zoomFov, sniper, armor, helmet, defuser, flash, progress, c4, nvg, shieldUp, dealt, dealtFade, speedometer] = h;
   hud.flash.style.opacity = String(flash);
   hud.nvg.hidden = !(nvg > 0);
   // CS BarTime: planting or defusing.
@@ -607,7 +610,7 @@ function drawHud(view: Hud, h: Float32Array | number[], weapon: string, now: num
   const phase = round?.[0] ?? PHASE_WARMUP;
   const timed = phase === PHASE_FREEZE || phase === PHASE_LIVE;
   view.draw(
-    { health, alive: alive > 0, clip, reserve, weapon, money: round ? round[4] : null, timer: timed ? round![1] : null, armor, helmet: helmet > 0, buyzone: !!round?.[6], defuser: defuser > 0, c4 },
+    { health, alive: alive > 0, clip, reserve, weapon, money: round ? round[4] : null, timer: timed ? round![1] : null, score: round ? [round[2], round[3]] : null, armor, helmet: helmet > 0, buyzone: !!round?.[6], defuser: defuser > 0, c4 },
     now,
   );
   hud.dead.hidden = alive > 0;
@@ -632,11 +635,8 @@ function drawHud(view: Hud, h: Float32Array | number[], weapon: string, now: num
   hud.hit.style.opacity = String(hit);
   hud.dealt.style.opacity = String(dealtFade);
   if (dealtFade > 0) setText(hud.dealt, String(Math.round(dealt)));
-  hud.score.hidden = !round;
-  if (round) {
-    setText(hud.score.firstElementChild as HTMLElement, `T ${round[2]}`);
-    setText(hud.score.lastElementChild as HTMLElement, `${round[3]} CT`);
-  }
+  hud.speed.hidden = !(alive > 0 && speedometer > 0);
+  if (!hud.speed.hidden) setText(hud.speed, `${Math.round(speed)} u/s`);
 }
 
 /** Match the backing store to the CSS size (capped at 2x DPR). Returns true if it changed. */

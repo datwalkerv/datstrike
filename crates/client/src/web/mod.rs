@@ -634,7 +634,8 @@ impl Engine {
     ///  hit marker 0..1, seconds to respawn, alt mode, horizontal speed, on ground, ducked,
     ///  zoom FOV (90: unzoomed), the weapon has a sniper scope, armor, helmet, defuse kit,
     ///  flashbang white 0..1, plant/defuse progress 0..1 (-1: none), C4 icon (0 none, 1 carried, 2 in a bomb site),
-    ///  night vision on, tactical shield raised (no crosshair), damage dealt by the last shot, its fade 1..0]
+    ///  night vision on, tactical shield raised (no crosshair), damage dealt by the last shot, its fade 1..0,
+    ///  speed counter addon on]
     pub fn hud(&self) -> Vec<f32> {
         let p = &self.player;
         let l = &p.actor.loadout;
@@ -675,6 +676,7 @@ impl Engine {
             l.shield_up as u32 as f32,
             self.dealt.0,
             self.dealt.1 / DEALT_SECONDS,
+            (p.actor.addons.flags & sim::player::addons::SPEEDOMETER != 0) as u32 as f32,
         ]
     }
 
