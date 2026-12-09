@@ -137,7 +137,11 @@ pub fn pmove(world: &dyn Collide, vars: &MoveVars, p: &mut PlayerState, cmd: &Us
         walk_move(world, vars, p, dt);
     } else {
         p.velocity.z -= vars.gravity * 0.5 * dt;
-        air_accelerate(p, wish_dir, wish_speed, vars.air_accelerate, dt, vars.air_keep_speed);
+        let before = p.velocity.truncate().length();
+        air_accelerate(p, wish_dir, wish_speed, vars.air_accelerate, dt);
+        if vars.air_keep_speed {
+            air_steer(p, wish_dir, before, dt);
+        }
         fly_move(world, p, dt);
         p.velocity.z -= vars.gravity * 0.5 * dt;
     }
@@ -210,19 +214,31 @@ fn accelerate(p: &mut PlayerState, wish_dir: Vec3, wish_speed: f32, accel: f32, 
 }
 
 /// Air control is capped at 30 u/s of added speed along the wish direction (enables strafing).
-fn air_accelerate(p: &mut PlayerState, wish_dir: Vec3, wish_speed: f32, accel: f32, dt: f32, keep_speed: bool) {
+fn air_accelerate(p: &mut PlayerState, wish_dir: Vec3, wish_speed: f32, accel: f32, dt: f32) {
     let add = wish_speed.min(30.0) - p.velocity.dot(wish_dir);
     if add <= 0.0 {
         return;
     }
-    let before = p.velocity.truncate().length();
     p.velocity += wish_dir * (accel * wish_speed * dt).min(add);
-    let after = p.velocity.truncate().length();
-    if keep_speed && after < before && after > 0.0 {
-        let k = before / after;
-        (p.velocity.x, p.velocity.y) = (p.velocity.x * k, p.velocity.y * k);
-    }
 }
+
+/// `air_keep_speed`: the flight turns toward the keys' direction at `AIR_STEER_RATE`, never
+/// slower than `before` (the horizontal speed before this tick's air acceleration).
+fn air_steer(p: &mut PlayerState, wish_dir: Vec3, before: f32, dt: f32) {
+    let h = p.velocity.truncate();
+    let speed = h.length().max(before);
+    if wish_dir == Vec3::ZERO || speed == 0.0 {
+        return;
+    }
+    let (from, to) = (h.y.atan2(h.x), wish_dir.y.atan2(wish_dir.x));
+    let diff = (to - from + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+    let max = AIR_STEER_RATE.to_radians() * dt;
+    let a = from + diff.clamp(-max, max);
+    (p.velocity.x, p.velocity.y) = (a.cos() * speed, a.sin() * speed);
+}
+
+/// Bunny hop room: how fast (degrees/s) the flight turns toward the movement keys.
+const AIR_STEER_RATE: f32 = 540.0;
 
 /// Ground move with step-up: try sliding at the current height and after stepping up
 /// `step_size`, keep whichever got further horizontally.

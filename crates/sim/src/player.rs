@@ -467,20 +467,24 @@ mod tests {
                     }
                 }
                 assert!(hopped, "the held press hopped on landing");
-                // Turning hard while holding W (pushing against the flight) keeps the speed here;
-                // without the addon it brakes, as in CS.
+                // Turning around while holding W: here the flight follows the view within half a
+                // second at full speed; without the addon it brakes, as in CS.
                 for keep in [true, false] {
                     a.addons.flags = if keep { addons::BUNNYHOP } else { 0 };
                     a.state.velocity = Vec3::new(500.0, 0.0, 250.0);
-                    a.state.origin.z = 200.0;
+                    a.state.origin.z = 300.0;
                     a.state.on_ground = false;
-                    for i in 0..20 {
+                    for _ in 0..(0.4 / crate::pmove::TICK_DT) as u32 {
                         seq += 1;
-                        let c = PlayerCmd { forward: 1.0, yaw: 120.0 + i as f32 * 3.0, weapon: a.loadout.current as u8, ..Default::default() };
+                        let c = PlayerCmd { forward: 1.0, yaw: 180.0, weapon: a.loadout.current as u8, ..Default::default() };
                         run_cmd(&w, &defs, &mut a, &c, seq, &mut Vec::new());
                     }
-                    let v = a.state.velocity.truncate().length();
-                    assert_eq!(v >= 499.0, keep, "turning: {v} of 500 (bhop room {keep})");
+                    let v = a.state.velocity.truncate();
+                    if keep {
+                        assert!(v.length() >= 499.0 && v.x < -495.0, "turned round at full speed: {v:?}");
+                    } else {
+                        assert!(v.length() < 400.0, "braked: {v:?}");
+                    }
                 }
                 assert!(speed > run * 0.98, "no landing friction: {speed} of {run}");
             } else {
