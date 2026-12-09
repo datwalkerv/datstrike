@@ -76,7 +76,9 @@ pub mod addons {
     pub const JUMP_PARACHUTE: u8 = 1;
     /// `/rs` or `/resetscore` in chat zeroes the sender's kills and deaths (AMXX "Reset Score").
     pub const RESET_SCORE: u8 = 2;
-    pub const ALL: u8 = JUMP_PARACHUTE | RESET_SCORE;
+    /// Auto bunny hop while jump is held (after "CSB Bunny Hop": re-jump on landing, no friction, no speed cap).
+    pub const BUNNYHOP: u8 = 4;
+    pub const ALL: u8 = JUMP_PARACHUTE | RESET_SCORE | BUNNYHOP;
 }
 
 /// Addon state of one player.
@@ -102,6 +104,8 @@ const AIR_JUMP_WAIT: u32 = (0.2 / TICK_DT as f64 + 0.5) as u32;
 /// √(2 · 800 · 45): CS's jump speed.
 const JUMP_SPEED: f32 = 268.328_16;
 const BUNNYHOP_MAX_SPEED_FACTOR: f32 = 1.2;
+/// The bunny hop addon's re-jump speed (the plugin's 265).
+const AUTO_BHOP_SPEED: f32 = 265.0;
 const PARACHUTE_GRAVITY: f32 = 0.1337;
 /// The canopy other players see (amx_parachute's model).
 pub const PARACHUTE_MODEL: &str = "parachute.mdl";
@@ -205,6 +209,11 @@ pub fn run_cmd(world: &dyn Collide, defs: &[WeaponDef], a: &mut Actor, cmd: &Pla
         if a.addons.low_gravity {
             vars.gravity *= PARACHUTE_GRAVITY;
         }
+    }
+    // Bunny hop addon: jump held on the ground jumps again at once. Above 180 u/s up, pmove's
+    // categorize leaves the ground first, so no landing friction (the plugin clears FL_ONGROUND).
+    if a.addons.flags & addons::BUNNYHOP != 0 && before.on_ground && mv.buttons & pmove::buttons::JUMP != 0 {
+        a.state.velocity.z = AUTO_BHOP_SPEED;
     }
     pmove(world, &vars, &mut a.state, &mv, TICK_DT);
     if addon {
@@ -377,12 +386,49 @@ mod tests {
     }
 
     #[test]
+    fn bunnyhop_rejumps_on_landing_while_jump_is_held() {
+        let defs = WeaponDefs::from_json(include_str!("../../../data/weapons.json")).unwrap().weapons;
+        let w = BoxWorld::default().with([-4096.0, -4096.0, -64.0], [4096.0, 4096.0, 0.0]);
+        for on in [false, true] {
+            let mut a = Actor::spawn(&w, Vec3::new(-3000.0, 0.0, 40.0), &defs);
+            a.addons.flags = if on { addons::BUNNYHOP } else { 0 };
+            let mut seq = 0;
+            // Run up to full speed first: without strafing, the air adds none.
+            for _ in 0..64 {
+                seq += 1;
+                let c = PlayerCmd { forward: 1.0, weapon: a.loadout.current as u8, ..Default::default() };
+                run_cmd(&w, &defs, &mut a, &c, seq, &mut Vec::new());
+            }
+            let run = a.state.velocity.truncate().length();
+            let (mut jumps, mut grounded, mut speed) = (0, 0, 0.0f32);
+            for _ in 0..192 {
+                seq += 1;
+                let c = PlayerCmd { forward: 1.0, buttons: buttons::JUMP, weapon: a.loadout.current as u8, ..Default::default() };
+                let was = a.state.on_ground;
+                run_cmd(&w, &defs, &mut a, &c, seq, &mut Vec::new());
+                jumps += (was && !a.state.on_ground) as u32;
+                grounded = if a.state.on_ground { grounded + 1 } else { 0 };
+                if on {
+                    assert!(grounded < 2, "never two ticks on the ground");
+                }
+                speed = a.state.velocity.truncate().length();
+            }
+            if on {
+                assert!(jumps >= 3, "{jumps} hops in 3 s");
+                assert!(speed > run * 0.98, "no landing friction: {speed} of {run}");
+            } else {
+                assert_eq!(jumps, 1, "addon off: holding jump jumps once");
+            }
+        }
+    }
+
+    #[test]
     fn double_jump_and_parachute_follow_the_plugins() {
         let defs = WeaponDefs::from_json(include_str!("../../../data/weapons.json")).unwrap().weapons;
         let w = BoxWorld::default().with([-4096.0, -4096.0, -64.0], [4096.0, 4096.0, 0.0]);
         let spawn = |on: bool| {
             let mut a = Actor::spawn(&w, Vec3::new(0.0, 0.0, 40.0), &defs);
-            a.addons.flags = if on { addons::ALL } else { 0 };
+            a.addons.flags = if on { addons::JUMP_PARACHUTE } else { 0 };
             a
         };
         let jump = |i: u32| if i == 0 { buttons::JUMP } else { 0 };
@@ -460,7 +506,7 @@ mod tests {
         // Walking off a step with E held from the ground: no canopy.
         let stairs = BoxWorld::default().with([-4096.0, -4096.0, -64.0], [4096.0, 4096.0, 0.0]).with([-4096.0, -4096.0, 0.0], [0.0, 4096.0, 16.0]);
         let mut a = Actor::spawn(&stairs, Vec3::new(-100.0, 0.0, 60.0), &defs);
-        a.addons.flags = addons::ALL;
+        a.addons.flags = addons::JUMP_PARACHUTE;
         let mut seq = 0;
         drive(&stairs, &defs, &mut a, &mut seq, 32, |_| 0); // settle on the step
         let mut opened = false;

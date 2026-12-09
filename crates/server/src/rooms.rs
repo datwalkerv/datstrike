@@ -1,7 +1,7 @@
 //! Rooms: independent games on one server, found by a short code. An empty Hello room creates a
 //! room with the Hello's settings; a code joins it. Public rooms are listed (`ListRooms`). Rooms
-//! share the loaded map and models; empty rooms expire, except the pinned room (with every addon),
-//! which always exists.
+//! share the loaded map and models; empty rooms expire, except the pinned addon rooms, which
+//! always exist.
 
 use crate::game::{clean_name, Assets, Game};
 use crate::rules::{MAX_MONEY, START_MONEY};
@@ -18,9 +18,12 @@ pub const EMPTY_ROOM_TICKS: u32 = 60 * TICK_RATE;
 /// No 0/O or 1/I: codes are read aloud and typed.
 const CODE_CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 pub const CODE_LEN: usize = 5;
-/// The always-open addon room (7 characters, so a generated code never takes it).
-pub const PINNED_CODE: &str = "JUTALOM";
-pub const PINNED_NAME: &str = "[datstrike] Jutalom a nap végén";
+/// The always-open addon rooms, listed in this order: code (not 5 characters, so a generated code
+/// never takes it), name, addons.
+pub const PINNED: [(&str, &str, u8); 2] = [
+    ("JUTALOM", "[datstrike] Jutalom a nap végén", addons::JUMP_PARACHUTE | addons::RESET_SCORE),
+    ("BHOP", "[datstrike] bhop", addons::ALL),
+];
 
 struct Room {
     game: Game,
@@ -42,10 +45,12 @@ impl Rooms {
     /// `seed` varies the codes between server runs (any nonzero value).
     pub fn new(assets: Assets, map: &str, seed: u64) -> Rooms {
         let mut r = Rooms { assets: Rc::new(assets), map: map.into(), rooms: BTreeMap::new(), rng: seed | 1 };
-        let settings = RoomSettings { name: PINNED_NAME.into(), map: r.map.clone(), addons: addons::ALL, ..RoomSettings::default() };
-        let mut game = Game::new(r.assets.clone());
-        game.addons = settings.addons;
-        r.rooms.insert(PINNED_CODE.into(), Room { game, empty_ticks: 0, settings, pinned: true });
+        for (code, name, addons) in PINNED {
+            let settings = RoomSettings { name: name.into(), map: r.map.clone(), addons, ..RoomSettings::default() };
+            let mut game = Game::new(r.assets.clone());
+            game.addons = settings.addons;
+            r.rooms.insert(code.into(), Room { game, empty_ticks: 0, settings, pinned: true });
+        }
         r
     }
 
@@ -143,7 +148,7 @@ impl Rooms {
     /// Answer to `ListRooms`: the public rooms, the pinned one first.
     pub fn list(&self) -> ServerMsg {
         let mut public: Vec<_> = self.rooms.iter().filter(|(_, r)| r.settings.public).collect();
-        public.sort_by_key(|(_, r)| !r.pinned);
+        public.sort_by_key(|(code, _)| PINNED.iter().position(|p| p.0 == code.as_str()).unwrap_or(PINNED.len()));
         let rooms = public
             .into_iter()
             .map(|(code, r)| RoomInfo { code: code.clone(), name: r.settings.name.clone(), map: r.settings.map.clone(), players: r.game.player_count() as u8, max: r.settings.max_players, phase: r.game.phase(), addons: r.settings.addons })
@@ -189,7 +194,7 @@ mod tests {
         assert_eq!(code_b, code);
         let (other, _, _) = r.join(&hello_room("c", "")).unwrap();
         assert_ne!(other, code);
-        assert_eq!(r.counts(), (3, 3), "two rooms and the pinned one");
+        assert_eq!(r.counts(), (2 + PINNED.len(), 3), "two rooms and the pinned ones");
         for id in [a_id, b_id] {
             r.message(&code, id, ClientMsg::JoinTeam { team: sim::protocol::team::AUTO, skin: 0 });
         }
@@ -220,8 +225,8 @@ mod tests {
             _ => unreachable!(),
         };
         assert!(r.join(&bad).is_err());
-        assert_eq!(r.counts().0, 2);
-        for i in 2..MAX_ROOMS {
+        assert_eq!(r.counts().0, 1 + PINNED.len());
+        for i in 1 + PINNED.len()..MAX_ROOMS {
             r.join(&hello_room(&format!("o{i}"), "")).unwrap();
         }
         assert!(r.join(&hello_room("over", "")).unwrap_err().contains("server is full"));
@@ -244,8 +249,8 @@ mod tests {
         let (unnamed, _, _) = r.join(&create("bob", RoomSettings { name: " ".into(), ..s.clone() })).unwrap();
         let ServerMsg::Rooms { maps, rooms } = r.list() else { panic!() };
         assert_eq!(maps, ["de_dust2"]);
-        assert_eq!(rooms.len(), 3, "the pinned room and two public ones; the private room isn't listed");
-        assert_eq!(rooms[0].code, PINNED_CODE, "the pinned room comes first");
+        assert_eq!(rooms.len(), 4, "the pinned rooms and two public ones; the private room isn't listed");
+        assert_eq!((rooms[0].code.as_str(), rooms[1].code.as_str()), (PINNED[0].0, PINNED[1].0), "the pinned rooms come first");
         let info = rooms.iter().find(|i| i.code == code).unwrap();
         assert_eq!((info.name.as_str(), info.map.as_str(), info.players, info.max, info.phase), ("Test", "de_dust2", 1, 2, sim::protocol::phase::WARMUP));
         assert_eq!(rooms.iter().find(|i| i.code == unnamed).unwrap().name, "bob's room");
@@ -262,7 +267,7 @@ mod tests {
         for bad in [RoomSettings { max_players: 1, ..s.clone() }, RoomSettings { max_players: 17, ..s.clone() }, RoomSettings { start_money: 799, ..s.clone() }, RoomSettings { start_money: 16001, ..s.clone() }] {
             assert!(r.join(&create("x", bad)).is_err());
         }
-        assert_eq!(r.join(&create("x", RoomSettings { addons: 4, ..s.clone() })).unwrap_err(), "unknown addon");
+        assert_eq!(r.join(&create("x", RoomSettings { addons: 8, ..s.clone() })).unwrap_err(), "unknown addon");
         assert_eq!(r.join(&create("x", RoomSettings { map: "de_aztec".into(), ..s.clone() })).unwrap_err(), "no map de_aztec");
         assert_eq!(r.counts().0, n, "rejected creates make no room");
         let (with, id, _) = r.join(&create("x", RoomSettings { addons: addons::ALL, ..s })).unwrap();
@@ -275,15 +280,20 @@ mod tests {
     }
 
     #[test]
-    fn the_pinned_room_always_exists_with_every_addon() {
+    fn the_pinned_rooms_always_exist_with_their_addons() {
         let Some(a) = assets() else { return };
         let mut r = Rooms::new(a, "de_dust2", 5);
         let ServerMsg::Rooms { rooms, .. } = r.list() else { panic!() };
-        assert_eq!((rooms[0].code.as_str(), rooms[0].name.as_str(), rooms[0].addons, rooms[0].max), (PINNED_CODE, PINNED_NAME, addons::ALL, 16));
-        let (code, id, _) = r.join(&hello_room("a", PINNED_CODE)).unwrap();
-        r.leave(&code, id);
+        let got: Vec<_> = rooms.iter().map(|i| (i.code.as_str(), i.name.as_str(), i.addons, i.max)).collect();
+        assert_eq!(got, [("JUTALOM", "[datstrike] Jutalom a nap végén", addons::JUMP_PARACHUTE | addons::RESET_SCORE, 16), ("BHOP", "[datstrike] bhop", addons::ALL, 16)]);
+        for (code, _, _) in PINNED {
+            let (code, id, _) = r.join(&hello_room("a", code)).unwrap();
+            r.leave(&code, id);
+        }
         ticks(&mut r, EMPTY_ROOM_TICKS * 2);
-        assert!(r.join(&hello_room("b", PINNED_CODE)).is_ok(), "never expires");
+        for (code, _, _) in PINNED {
+            assert!(r.join(&hello_room("b", code)).is_ok(), "{code} never expires");
+        }
     }
 
     #[test]
@@ -296,7 +306,7 @@ mod tests {
         let (_, back, _) = r.join(&hello_room("back", &code)).expect("rejoin within the grace period");
         r.leave(&code, back);
         ticks(&mut r, EMPTY_ROOM_TICKS);
-        assert_eq!(r.counts(), (1, 0), "only the pinned room is left");
+        assert_eq!(r.counts(), (PINNED.len(), 0), "only the pinned rooms are left");
         assert!(r.join(&hello_room("c", &code)).is_err());
     }
 }
