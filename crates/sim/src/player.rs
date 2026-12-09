@@ -230,8 +230,8 @@ pub fn run_cmd(world: &dyn Collide, defs: &[WeaponDef], a: &mut Actor, cmd: &Pla
         parachute(a, use_held);
         a.addons.use_from_ground = use_held && (a.addons.use_from_ground || a.state.on_ground);
         if a.state.on_ground {
-            // The bhop room gets a triple jump (`amx_maxjumps 2`).
-            a.addons.air_jumps = if a.addons.flags & addons::BUNNYHOP != 0 { 2 } else { 1 };
+            // The bhop room gets three air jumps (`amx_maxjumps 3`).
+            a.addons.air_jumps = if a.addons.flags & addons::BUNNYHOP != 0 { 3 } else { 1 };
         }
     }
     if !before.on_ground && a.state.on_ground {
@@ -430,22 +430,22 @@ mod tests {
             }
             if on {
                 assert!(jumps >= 3, "{jumps} hops in 3 s");
-                // With double jump too: two air jumps per airtime (0.2 s apart), not one.
+                // With double jump too: three air jumps per airtime (0.2 s apart), not one.
                 a.addons.flags |= addons::JUMP_PARACHUTE;
                 drive(&w, &defs, &mut a, &mut seq, 64, |_| 0); // land
                 let mut air = 0;
-                for i in 0..80u32 {
+                for i in 0..96u32 {
                     let vz = a.state.velocity.z;
                     let og = a.state.on_ground;
-                    drive(&w, &defs, &mut a, &mut seq, 1, |_| if [0, 16, 32, 48].contains(&i) { buttons::JUMP } else { 0 });
+                    drive(&w, &defs, &mut a, &mut seq, 1, |_| if [0, 16, 32, 48, 64].contains(&i) { buttons::JUMP } else { 0 });
                     air += (!og && a.state.velocity.z - vz > 100.0) as u32;
                 }
-                assert_eq!(air, 2, "two air jumps, the third press does nothing");
+                assert_eq!(air, 3, "three air jumps, the fourth press does nothing");
                 // An air jump keeps the hop's speed; a press just before landing is the next hop.
                 let fast = 600.0;
                 a.state.velocity = Vec3::new(fast, 0.0, 200.0);
                 a.state.on_ground = false;
-                a.addons.air_jumps = 2;
+                a.addons.air_jumps = 3;
                 a.addons.air_jump_at = 0;
                 drive(&w, &defs, &mut a, &mut seq, 1, |_| buttons::JUMP);
                 assert!(a.state.velocity.truncate().length() > fast * 0.95, "air jump kept speed: {:?}", a.state.velocity);
