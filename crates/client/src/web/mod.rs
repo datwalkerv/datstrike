@@ -1093,7 +1093,10 @@ impl Engine {
         if hit.distance > TRACER_OFFSET {
             self.effects.tracer(start, hit.point, paint);
         }
-        self.effects.flash(&self.atlas, start, if view { 12.0 } else { 22.0 }, view);
+        // A paintball gun shows no muzzle flash, only the ball.
+        if paint.is_none() {
+            self.effects.flash(&self.atlas, start, if view { 12.0 } else { 22.0 }, view);
+        }
     }
 
     fn render(&mut self) {

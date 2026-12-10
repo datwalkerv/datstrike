@@ -59,11 +59,13 @@ pub struct ViewAnim {
     /// Last integer frame whose events have fired (-1 before the first frame).
     fired_through: i32,
     shot_counter: usize,
+    /// Playback rate of the current sequence (a reload stretched to the gun's reload time).
+    pub speed: f32,
 }
 
 impl ViewAnim {
     pub fn new(seqs: &ViewSequences) -> ViewAnim {
-        ViewAnim { seq: seqs.draw, action: Action::Draw, time: 0.0, fired_through: -1, shot_counter: 0 }
+        ViewAnim { seq: seqs.draw, action: Action::Draw, time: 0.0, fired_through: -1, shot_counter: 0, speed: 1.0 }
     }
 
     pub fn play(&mut self, seqs: &ViewSequences, action: Action) {
@@ -80,6 +82,7 @@ impl ViewAnim {
         self.action = action;
         self.time = 0.0;
         self.fired_through = -1;
+        self.speed = 1.0;
     }
 
     /// A shot: from the left gun (Elites' `shoot_alt`), or the magazine's last (`shoot_empty`).
@@ -100,6 +103,7 @@ impl ViewAnim {
         self.action = action;
         self.time = 0.0;
         self.fired_through = -1;
+        self.speed = 1.0;
     }
 
     /// Play a sequence that is not part of a mode's set (returns to the active set's idle).
@@ -108,12 +112,13 @@ impl ViewAnim {
         self.action = Action::Special;
         self.time = 0.0;
         self.fired_through = -1;
+        self.speed = 1.0;
     }
 
     /// Advance; pushes sound paths of events crossed into `sounds`. Returns to idle when a
     /// one-shot sequence ends.
     pub fn update(&mut self, mdl: &Mdl, seqs: &ViewSequences, dt: f32, sounds: &mut Vec<String>) {
-        self.time += dt;
+        self.time += dt * self.speed;
         let s = &mdl.sequences[self.seq];
         let frame = (self.time * s.fps) as i32;
         for e in &s.events {

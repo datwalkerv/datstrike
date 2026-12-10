@@ -4,7 +4,7 @@
 use super::audio::Audio;
 use super::model_pass::{Lighting, ModelId, ModelPass};
 use super::gpu::Gpu;
-use crate::anim::{build_matrices, find_sequence, sample, BonePose};
+use crate::anim::{build_matrices, find_sequence, sample, sequence_duration, BonePose};
 use crate::camera::Camera;
 use crate::lightpoint::light_at;
 use crate::model::ModelMesh;
@@ -484,7 +484,16 @@ impl Scene {
                 let seqs = self.weapons[weapon].seqs(self.silenced, self.shield);
                 match seqs.start_reload {
                     Some(s) => self.view_anim.play_seq_as(s, Action::Reload),
-                    None => self.view_anim.play(seqs, Action::Reload),
+                    None => {
+                        self.view_anim.play(seqs, Action::Reload);
+                        // Some skins' clips (the paintball MP5's) are shorter than the reload: stretch to it.
+                        let w = &self.weapons[weapon];
+                        let d = sequence_duration(&self.models[w.view(self.shield.0)].mdl, self.view_anim.seq);
+                        let r = w.def.mode(self.silenced).combat.reload_time;
+                        if d > 0.0 && r > 0.0 {
+                            self.view_anim.speed = d / r;
+                        }
+                    }
                 }
             }
             WeaponEvent::Insert { weapon } => self.view_anim.play(self.weapons[weapon].seqs(false, self.shield), Action::Reload),
