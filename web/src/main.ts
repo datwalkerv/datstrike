@@ -11,7 +11,10 @@ import type { ServerEntry } from "../api/servers";
 import weaponsJson from "../../data/weapons.json?raw";
 import buyMenuJson from "../../data/buymenu.json?raw";
 
-const MAP = "de_dust2"; // the pak URLs come from virtual:game-data
+import { defaultMap } from "virtual:game-data";
+
+/** The map the engine has built (the default loads behind the menu; a room may need another). */
+let currentMap = defaultMap;
 const params = new URLSearchParams(location.search);
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -274,8 +277,8 @@ async function refreshRooms() {
       if (r.players >= r.max) tr.className = "full";
       else {
         tr.tabIndex = 0;
-        tr.onclick = () => startGame(server, r.code);
-        tr.onkeydown = (e) => e.key === "Enter" && startGame(server, r.code);
+        tr.onclick = () => startGame(server, r.code, undefined, r.map);
+        tr.onkeydown = (e) => e.key === "Enter" && startGame(server, r.code, undefined, r.map);
       }
       return tr;
     }),
@@ -512,10 +515,21 @@ function drawScoreboard(json: string, score: ArrayLike<number> = [0, 0]) {
   );
 }
 
-/** Join `url`. The page owns the socket; the engine encodes/decodes the protocol. */
-function connect(engine: Engine, url: string, name: string, room: string, create: RoomSettings | undefined, onStatus: (s: string) => void): WebSocket {
+/** Build `map`'s world, unless it is already built or the site doesn't ship it. */
+async function useMap(engine: Engine, map: string | undefined) {
+  if (!map || map === currentMap || !assets.MAPS.includes(map)) return;
+  loading(`Loading ${map}…`, 0);
+  engine.load_map(await assets.loadMap(map, (f) => loading(`Loading ${map}…`, f)));
+  currentMap = map;
+}
+
+/** Join `url`. The page owns the socket; the engine encodes/decodes the protocol. `answered`
+ * settles at the server's first message, or when the socket closes. */
+function connect(engine: Engine, url: string, name: string, room: string, create: RoomSettings | undefined, onStatus: (s: string) => void): { ws: WebSocket; answered: Promise<void> } {
   const ws = new WebSocket(url);
   ws.binaryType = "arraybuffer";
+  let answer = () => {};
+  const answered = new Promise<void>((resolve) => (answer = resolve));
   let opened = false;
   ws.onopen = () => {
     opened = true;
@@ -525,6 +539,7 @@ function connect(engine: Engine, url: string, name: string, room: string, create
     for (const m of engine.net_take()) ws.send(m);
   };
   ws.onmessage = (e) => {
+    answer();
     try {
       engine.net_receive(new Uint8Array(e.data as ArrayBuffer));
     } catch (err) {
@@ -533,11 +548,12 @@ function connect(engine: Engine, url: string, name: string, room: string, create
     }
   };
   ws.onclose = () => {
+    answer();
     const s = engine.net_status();
     if (!opened) onStatus(`Cannot reach ${url}.` + (import.meta.env.DEV ? " Is the server running? (cargo run -p server --release)" : " The server may be down; try again later."));
     else onStatus(s.startsWith("rejected") ? `Server ${s}` : `Disconnected from ${url}`);
   };
-  return ws;
+  return { ws, answered };
 }
 
 /** Write text only when it changed (avoids needless DOM work every frame). */
@@ -647,8 +663,9 @@ function fitCanvas(): boolean {
   return true;
 }
 
-/** Join `room` on `server` (`room` empty: create one with `create`). `server` null: offline (dev only, `?play`). */
-async function startGame(server: string | null, room = "", create?: RoomSettings) {
+/** Join `room` on `server` (`room` empty: create one with `create`), on `map` if known (the room
+ * list says it). `server` null: offline (dev only, `?play`). */
+async function startGame(server: string | null, room = "", create?: RoomSettings, map?: string) {
   joinWindow.hidden = createWindow.hidden = true;
   backTo = "main";
   show("loading");
@@ -686,10 +703,30 @@ async function startGame(server: string | null, room = "", create?: RoomSettings
   applySettings();
   if (server) {
     localStorage.setItem("datstrike.name", settings.name);
-    game.ws = connect(engine, server, settings.name, room, create, (msg) => {
-      if (input.locked) document.exitPointerLock();
-      fail(msg);
-    });
+    const join = () => {
+      let retired = false;
+      const c = connect(engine, server, settings.name, room, create, (msg) => {
+        if (retired) return;
+        if (input.locked) document.exitPointerLock();
+        fail(msg);
+      });
+      return { ...c, retire: () => (retired = true) };
+    };
+    try {
+      await useMap(engine, map ?? create?.map);
+      let c = join();
+      await c.answered;
+      // Joined by code: the server names the room's map if it isn't ours; build it and join again.
+      const want = engine.net_reject_map();
+      if (want && want !== currentMap && assets.MAPS.includes(want)) {
+        c.retire();
+        await useMap(engine, want);
+        c = join();
+      }
+      game.ws = c.ws;
+    } catch (e) {
+      return fail(`Could not load the map: ${e instanceof Error ? e.message : e}`);
+    }
   }
   run(engine, server, hudView);
 }
@@ -702,7 +739,7 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
   let roomShown = false;
   let pvs = true;
   $("loading-title").textContent = "Ready";
-  loading(`${MAP} · ${engine.backend()}`, null);
+  loading(`${currentMap} · ${engine.backend()}`, null);
   play.hidden = false;
   play.focus();
   const start = () => {
@@ -915,7 +952,7 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
     if (!roomShown && server && engine.net_room()) {
       roomShown = true;
       showInvite(server, engine.net_room());
-      if (current === "loading") loading(`${MAP} · ${engine.backend()} · room ${engine.net_room()}`, null);
+      if (current === "loading") loading(`${currentMap} · ${engine.backend()} · room ${engine.net_room()}`, null);
     }
     if (now >= nextOverlay) {
       nextOverlay = now + 250;

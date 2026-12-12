@@ -2,8 +2,11 @@
 /// <reference types="vite/client" />
 
 declare module "virtual:game-data" {
-  export const mapUrl: string;
   export const commonUrl: string;
+  /** Baked map pak URLs by map name. */
+  export const mapUrls: Record<string, string>;
+  /** The map loaded behind the menu. */
+  export const defaultMap: string;
 }
 
 declare module "*.wav" {

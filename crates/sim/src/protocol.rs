@@ -8,7 +8,7 @@ use crate::pmove::PlayerState;
 use formats::reader::Reader;
 use glam::{Vec2, Vec3};
 
-pub const VERSION: u16 = 13;
+pub const VERSION: u16 = 14;
 /// Largest message a client may send (the server drops the connection above this).
 pub const MAX_CLIENT_MESSAGE: usize = 4096;
 pub const MAX_NAME: usize = 24;
@@ -121,7 +121,7 @@ pub struct RoomInfo {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ItemSnap {
     pub id: u16,
-    /// Weapon definition index (drawn with its `world_model`), or `SHIELD_ITEM`.
+    /// Weapon definition index (drawn with its `world_model`), `SHIELD_ITEM`, `KEVLAR_ITEM` or `SUIT_ITEM`.
     pub weapon: u8,
     pub origin: Vec3,
     pub yaw: f32,
@@ -129,9 +129,12 @@ pub struct ItemSnap {
 
 /// `ItemSnap::weapon` of a dropped tactical shield (`weapons::SHIELD_WORLD_MODEL`).
 pub const SHIELD_ITEM: u8 = 255;
+/// `ItemSnap::weapon` of the map's floor armor (`weapons::KEVLAR_WORLD_MODEL`, `SUIT_WORLD_MODEL`).
+pub const KEVLAR_ITEM: u8 = 253;
+pub const SUIT_ITEM: u8 = 254;
 
-/// At most this many dropped weapons exist at once (the oldest goes first).
-pub const MAX_ITEMS: usize = 64;
+/// At most this many items are sent: the map's floor items (fy_snow has 58) plus dropped weapons.
+pub const MAX_ITEMS: usize = 128;
 
 /// `ClientMsg::Buy` items that are not weapons.
 pub mod buy {
@@ -301,7 +304,9 @@ pub struct ScoreEntry {
 pub enum ServerMsg {
     /// `room`: the code of the room joined (share it to invite friends).
     Welcome { id: u8, team: u8, tick: u32, room: String },
-    Reject { reason: String },
+    /// `map`: the room's map when the Hello's map is another one (the client loads it and
+    /// joins again), else empty.
+    Reject { reason: String, map: String },
     Snapshot(Snapshot),
     Pong { client_time: f64 },
     Scores(Vec<ScoreEntry>),
@@ -698,9 +703,10 @@ impl ServerMsg {
                 w.u32(*tick);
                 w.str(room);
             }
-            ServerMsg::Reject { reason } => {
+            ServerMsg::Reject { reason, map } => {
                 w.u8(2);
                 w.str(reason);
+                w.str(map);
             }
             ServerMsg::Snapshot(s) => {
                 w.u8(3);
@@ -882,7 +888,7 @@ impl ServerMsg {
         let mut r = R::new(b);
         let m = match r.u8()? {
             1 => ServerMsg::Welcome { id: r.u8()?, team: r.u8()?, tick: r.u32()?, room: r.room()? },
-            2 => ServerMsg::Reject { reason: r.str(255)? },
+            2 => ServerMsg::Reject { reason: r.str(255)?, map: r.str(64)? },
             3 => {
                 let tick = r.u32()?;
                 let ack_seq = r.u32()?;
@@ -1058,7 +1064,7 @@ mod tests {
         };
         let server = vec![
             ServerMsg::Welcome { id: 5, team: team::T, tick: 99, room: "K7QX2".into() },
-            ServerMsg::Reject { reason: "map mismatch".into() },
+            ServerMsg::Reject { reason: "map mismatch".into(), map: "fy_snow".into() },
             ServerMsg::Snapshot(snap),
             ServerMsg::Snapshot(Snapshot { tick: 1, ack_seq: 0, you: None, round: RoundInfo::default(), players: vec![], items: vec![], events: vec![] }),
             ServerMsg::Pong { client_time: 1.5 },

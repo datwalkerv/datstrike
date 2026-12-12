@@ -27,6 +27,7 @@
 - **🔗 Rooms**: Create a room with your own name, max players and start money. Public rooms show up in Join Room; private ones are joined by invite link or code. No sign-up.
 - **💬 Chat**: Y for everyone, U for your team, as in CS 1.6. Dead players talk among themselves.
 - **🪂 Addons**: The always-open "[datstrike] Jutalom a nap végén" room has double jump, a parachute (hold E while falling) and `/rs` in chat to reset your score. Any room can turn them on in Create Room.
+- **❄️ fy_snow**: The always-open "[datstrike] fy_snow" room plays fy_snow as CS 1.6 does: no buying, the guns, HE grenades and assault suits lying on the floor (back every round), no bomb, and a round that runs out of time is a draw.
 - **📡 Authoritative Server**: The server decides every hit, rewinding players to what you saw (lag compensation). Your own movement is predicted, so it reacts instantly.
 - **🖥️ The Original HUD**: Health, armor, ammo, money and the round timer drawn from the game's own sprites, with the kill feed, scoreboard and radio calls.
 - **⚙️ Your Settings**: Sensitivity, FOV, volume, brightness, crosshair and key bindings, saved in your browser.

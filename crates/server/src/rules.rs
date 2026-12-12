@@ -68,11 +68,14 @@ pub struct Rules {
     planted: bool,
     /// The round that just ended was "Game commencing": the next one starts a new match.
     commencing: bool,
+    /// The map has bomb sites. Without them (fy_, aim_ maps) a round that runs out of time is a
+    /// draw (CS `m_bMapHasBombTarget`).
+    pub bomb_map: bool,
 }
 
 impl Default for Rules {
     fn default() -> Self {
-        Rules { phase: phase::WARMUP, ends_at: 0, score: [0; 2], match_start: 0, buy_until: 0, losses: [0; 2], loser_bonus: LOSER_BONUS_DEFAULT, planted: false, commencing: false }
+        Rules { phase: phase::WARMUP, ends_at: 0, score: [0; 2], match_start: 0, buy_until: 0, losses: [0; 2], loser_bonus: LOSER_BONUS_DEFAULT, planted: false, commencing: false, bomb_map: true }
     }
 }
 
@@ -111,7 +114,7 @@ impl Rules {
         let both = players[0] > 0 && players[1] > 0;
         if !both {
             // CS waits for both teams; the match starts over once they are back.
-            *self = Rules::default();
+            *self = Rules { bomb_map: self.bomb_map, ..Rules::default() };
             return out;
         }
         let playing = !matches!(self.phase, phase::WARMUP | phase::MATCH_END) && !self.commencing;
@@ -143,7 +146,13 @@ impl Rules {
                 } else if t == 0 && !self.planted {
                     out.push(self.end_round(now, team::CT, end::ELIMINATED));
                 } else if now >= self.ends_at {
-                    out.push(if self.planted { self.end_round(now, team::T, end::BOMB_EXPLODED) } else { self.end_round(now, team::CT, end::TIME) });
+                    out.push(if self.planted {
+                        self.end_round(now, team::T, end::BOMB_EXPLODED)
+                    } else if self.bomb_map {
+                        self.end_round(now, team::CT, end::TIME)
+                    } else {
+                        self.end_round(now, DRAW, end::DRAW)
+                    });
                 }
             }
             phase::ROUND_END if now >= self.ends_at => out.push(self.start_round(now)),
@@ -159,7 +168,7 @@ impl Rules {
     fn start_round(&mut self, now: u32) -> Action {
         let new_match = std::mem::take(&mut self.commencing);
         if new_match {
-            *self = Rules { match_start: now, ..Rules::default() };
+            *self = Rules { match_start: now, bomb_map: self.bomb_map, ..Rules::default() };
         }
         self.phase = phase::FREEZE;
         self.ends_at = now + FREEZE_TICKS;
@@ -238,6 +247,16 @@ mod tests {
         assert_eq!(r.tick(*now, FULL, FULL), vec![Action::StartRound { new_match: true }]);
         assert_eq!(r.phase, phase::FREEZE);
         r
+    }
+
+    #[test]
+    fn time_runs_out_as_a_draw_without_bomb_sites() {
+        let mut now = 0;
+        let mut r = started(&mut now);
+        r.bomb_map = false;
+        assert_eq!(play_round(&mut r, &mut now, FULL, ROUND_TICKS), Action::EndRound { winner: DRAW, reason: end::DRAW, money: [0, 0] });
+        assert_eq!(r.score, [0, 0]);
+        assert!(!r.bomb_map, "a new round keeps the map's kind");
     }
 
     /// From freeze time, go live and end the round with the given alive counts after `after` ticks.

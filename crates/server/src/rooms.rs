@@ -18,11 +18,13 @@ pub const EMPTY_ROOM_TICKS: u32 = 60 * TICK_RATE;
 /// No 0/O or 1/I: codes are read aloud and typed.
 const CODE_CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 pub const CODE_LEN: usize = 5;
-/// The always-open addon rooms, listed in this order: code (not 5 characters, so a generated code
-/// never takes it), name, addons.
-pub const PINNED: [(&str, &str, u8); 2] = [
-    ("JUTALOM", "[datstrike] Jutalom a nap végén", addons::JUMP_PARACHUTE | addons::RESET_SCORE),
-    ("BHOP", "[datstrike] bhop", addons::JUMP_PARACHUTE | addons::RESET_SCORE | addons::BUNNYHOP | addons::SPEEDOMETER | addons::PAINTBALL),
+/// The always-open rooms, listed in this order: code (not 5 characters, so a generated code
+/// never takes it), name, addons, map (empty: the server's first map). A room whose map the
+/// server didn't load isn't opened.
+pub const PINNED: [(&str, &str, u8, &str); 3] = [
+    ("JUTALOM", "[datstrike] Jutalom a nap végén", addons::JUMP_PARACHUTE | addons::RESET_SCORE, ""),
+    ("BHOP", "[datstrike] bhop", addons::JUMP_PARACHUTE | addons::RESET_SCORE | addons::BUNNYHOP | addons::SPEEDOMETER | addons::PAINTBALL, ""),
+    ("SNOW", "[datstrike] fy_snow", 0, "fy_snow"),
 ];
 
 struct Room {
@@ -34,20 +36,26 @@ struct Room {
 }
 
 pub struct Rooms {
-    assets: Rc<Assets>,
-    /// The loaded map's name: the only map a room can use.
-    map: String,
+    /// The loaded maps, by name; a room plays one of them.
+    maps: BTreeMap<String, Rc<Assets>>,
+    /// The map of a room created without one.
+    default_map: String,
     rooms: BTreeMap<String, Room>,
     rng: u64,
 }
 
 impl Rooms {
     /// `seed` varies the codes between server runs (any nonzero value).
-    pub fn new(assets: Assets, map: &str, seed: u64) -> Rooms {
-        let mut r = Rooms { assets: Rc::new(assets), map: map.into(), rooms: BTreeMap::new(), rng: seed | 1 };
-        for (code, name, addons) in PINNED {
-            let settings = RoomSettings { name: name.into(), map: r.map.clone(), addons, ..RoomSettings::default() };
-            let mut game = Game::new(r.assets.clone());
+    /// `maps`: each loaded map's assets (`Assets::map` names it); the first is the default.
+    pub fn new(maps: Vec<Assets>, seed: u64) -> Rooms {
+        let default_map = maps.first().expect("at least one map").map.clone();
+        let maps = maps.into_iter().map(|a| (a.map.clone(), Rc::new(a))).collect();
+        let mut r = Rooms { maps, default_map, rooms: BTreeMap::new(), rng: seed | 1 };
+        for (code, name, addons, map) in PINNED {
+            let map = if map.is_empty() { r.default_map.clone() } else { map.to_string() };
+            let Some(assets) = r.maps.get(&map).cloned() else { continue };
+            let settings = RoomSettings { name: name.into(), map, addons, ..RoomSettings::default() };
+            let mut game = Game::new(assets);
             game.addons = settings.addons;
             r.rooms.insert(code.into(), Room { game, empty_ticks: 0, settings, pinned: true });
         }
@@ -65,12 +73,13 @@ impl Rooms {
         if s.addons & !addons::ALL != 0 {
             return Err("unknown addon".into());
         }
-        if !s.map.is_empty() && s.map != self.map {
-            return Err(format!("no map {}", s.map));
+        let map = if s.map.is_empty() { self.default_map.clone() } else { s.map.clone() };
+        if !self.maps.contains_key(&map) {
+            return Err(format!("no map {map}"));
         }
         let blank = s.name.chars().all(|c| c.is_control() || c.is_whitespace());
         let name = if blank { format!("{}'s room", clean_name(player)) } else { clean_name(&s.name) };
-        Ok(RoomSettings { name, map: self.map.clone(), ..s.clone() })
+        Ok(RoomSettings { name, map, ..s.clone() })
     }
 
     fn new_code(&mut self) -> String {
@@ -98,7 +107,7 @@ impl Rooms {
                 return Err("server is full, try again later".into());
             }
             let settings = self.settings(settings, name)?;
-            let mut game = Game::new(self.assets.clone());
+            let mut game = Game::new(self.maps[&settings.map].clone());
             game.start_money = settings.start_money as u32;
             game.addons = settings.addons;
             // Only a successful join creates the room: bad hellos can't fill the server.
@@ -118,6 +127,21 @@ impl Rooms {
             room.clone_from(&code);
         }
         Ok((code, id, welcome))
+    }
+
+    /// For a rejected Hello: the map of the room it asked for, when that's not the Hello's map
+    /// (the client loads it and joins again); else empty.
+    pub fn map_for(&self, hello: &ClientMsg) -> String {
+        let ClientMsg::Hello { room, map_hash, settings, .. } = hello else { return String::new() };
+        let map = match self.rooms.get(room) {
+            Some(r) => &r.settings.map,
+            None if room.is_empty() && !settings.map.is_empty() => &settings.map,
+            None => return String::new(),
+        };
+        match self.maps.get(map) {
+            Some(a) if a.map_hash != *map_hash => map.clone(),
+            _ => String::new(),
+        }
     }
 
     pub fn leave(&mut self, room: &str, id: u8) {
@@ -153,7 +177,7 @@ impl Rooms {
             .into_iter()
             .map(|(code, r)| RoomInfo { code: code.clone(), name: r.settings.name.clone(), map: r.settings.map.clone(), players: r.game.player_count() as u8, max: r.settings.max_players, phase: r.game.phase(), addons: r.settings.addons })
             .collect();
-        ServerMsg::Rooms { maps: vec![self.map.clone()], rooms }
+        ServerMsg::Rooms { maps: self.maps.keys().cloned().collect(), rooms }
     }
 
     /// (rooms, players)
@@ -167,6 +191,14 @@ mod tests {
     use super::*;
     use crate::game::tests::{assets, hello};
     use sim::protocol::GameEvent;
+
+    /// The test map as de_dust2, and a copy as fy_snow (another map hash, no bomb site).
+    fn two_maps(dust2: Assets) -> Vec<Assets> {
+        let mut snow = assets().expect("loaded once already");
+        (snow.map, snow.map_hash) = ("fy_snow".into(), 3);
+        snow.world = Box::new(sim::boxworld::BoxWorld::default().with([-4096.0, -4096.0, -64.0], [4096.0, 4096.0, 0.0]));
+        vec![dust2, snow]
+    }
 
     fn hello_room(name: &str, room: &str) -> ClientMsg {
         match hello(name) {
@@ -186,7 +218,7 @@ mod tests {
     #[test]
     fn create_join_and_isolation() {
         let Some(a) = assets() else { return };
-        let mut r = Rooms::new(a, "de_dust2", 42);
+        let mut r = Rooms::new(two_maps(a), 42);
         let (code, a_id, welcome) = r.join(&hello_room("a", "")).unwrap();
         assert_eq!(code.len(), CODE_LEN);
         assert!(matches!(welcome, ServerMsg::Welcome { ref room, .. } if *room == code));
@@ -212,7 +244,7 @@ mod tests {
     #[test]
     fn rejections() {
         let Some(a) = assets() else { return };
-        let mut r = Rooms::new(a, "de_dust2", 7);
+        let mut r = Rooms::new(two_maps(a), 7);
         assert_eq!(r.join(&hello_room("x", "ZZZZZ")).unwrap_err(), "no room ZZZZZ");
         let (code, _, _) = r.join(&hello_room("p0", "")).unwrap();
         for i in 1..ROOM_PLAYERS {
@@ -242,14 +274,14 @@ mod tests {
     #[test]
     fn settings_listing_and_limits() {
         let Some(a) = assets() else { return };
-        let mut r = Rooms::new(a, "de_dust2", 3);
+        let mut r = Rooms::new(two_maps(a), 3);
         let s = RoomSettings { name: "  Test ".into(), public: true, max_players: 2, start_money: 5000, map: "de_dust2".into(), addons: 0 };
         let (code, id, _) = r.join(&create("host", s.clone())).unwrap();
         r.join(&create("priv", RoomSettings { public: false, ..s.clone() })).unwrap();
         let (unnamed, _, _) = r.join(&create("bob", RoomSettings { name: " ".into(), ..s.clone() })).unwrap();
         let ServerMsg::Rooms { maps, rooms } = r.list() else { panic!() };
-        assert_eq!(maps, ["de_dust2"]);
-        assert_eq!(rooms.len(), 4, "the pinned rooms and two public ones; the private room isn't listed");
+        assert_eq!(maps, ["de_dust2", "fy_snow"]);
+        assert_eq!(rooms.len(), PINNED.len() + 2, "the pinned rooms and two public ones; the private room isn't listed");
         assert_eq!((rooms[0].code.as_str(), rooms[1].code.as_str()), (PINNED[0].0, PINNED[1].0), "the pinned rooms come first");
         let info = rooms.iter().find(|i| i.code == code).unwrap();
         assert_eq!((info.name.as_str(), info.map.as_str(), info.players, info.max, info.phase), ("Test", "de_dust2", 1, 2, sim::protocol::phase::WARMUP));
@@ -282,24 +314,37 @@ mod tests {
     #[test]
     fn the_pinned_rooms_always_exist_with_their_addons() {
         let Some(a) = assets() else { return };
-        let mut r = Rooms::new(a, "de_dust2", 5);
+        let mut r = Rooms::new(two_maps(a), 5);
         let ServerMsg::Rooms { rooms, .. } = r.list() else { panic!() };
         let got: Vec<_> = rooms.iter().map(|i| (i.code.as_str(), i.name.as_str(), i.addons, i.max)).collect();
-        assert_eq!(got, [("JUTALOM", "[datstrike] Jutalom a nap végén", addons::JUMP_PARACHUTE | addons::RESET_SCORE, 16), ("BHOP", "[datstrike] bhop", PINNED[1].2, 16)]);
-        for (code, _, _) in PINNED {
-            let (code, id, _) = r.join(&hello_room("a", code)).unwrap();
+        assert_eq!(got, [("JUTALOM", "[datstrike] Jutalom a nap végén", addons::JUMP_PARACHUTE | addons::RESET_SCORE, 16), ("BHOP", "[datstrike] bhop", PINNED[1].2, 16), ("SNOW", "[datstrike] fy_snow", 0, 16)]);
+        let snow_map: Vec<_> = rooms.iter().map(|i| i.map.as_str()).collect();
+        assert_eq!(snow_map, ["de_dust2", "de_dust2", "fy_snow"]);
+        // fy_snow: a dust2 hello is told the room's map, and a fy_snow hello gets in.
+        let snow = |name: &str| match hello_room(name, "SNOW") {
+            ClientMsg::Hello { version, weapons_hash, name, room, settings, .. } => ClientMsg::Hello { version, map_hash: 3, weapons_hash, name, room, settings },
+            _ => unreachable!(),
+        };
+        assert!(r.join(&hello_room("d", "SNOW")).is_err());
+        assert_eq!(r.map_for(&hello_room("d", "SNOW")), "fy_snow");
+        assert_eq!(r.map_for(&hello_room("d", "BHOP")), "", "the hello's own map");
+        for (code, _, _, _) in PINNED {
+            let (code, id, _) = r.join(&if code == "SNOW" { snow("a") } else { hello_room("a", code) }).unwrap();
             r.leave(&code, id);
         }
         ticks(&mut r, EMPTY_ROOM_TICKS * 2);
-        for (code, _, _) in PINNED {
-            assert!(r.join(&hello_room("b", code)).is_ok(), "{code} never expires");
+        for (code, _, _, _) in PINNED {
+            assert!(r.join(&if code == "SNOW" { snow("b") } else { hello_room("b", code) }).is_ok(), "{code} never expires");
         }
+        // Only dust2 loaded: no fy_snow room.
+        let Some(a) = assets() else { return };
+        assert_eq!(Rooms::new(vec![a], 1).counts().0, PINNED.len() - 1);
     }
 
     #[test]
     fn empty_rooms_expire() {
         let Some(a) = assets() else { return };
-        let mut r = Rooms::new(a, "de_dust2", 9);
+        let mut r = Rooms::new(two_maps(a), 9);
         let (code, id, _) = r.join(&hello_room("a", "")).unwrap();
         r.leave(&code, id);
         ticks(&mut r, EMPTY_ROOM_TICKS - 1);

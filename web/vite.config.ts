@@ -6,9 +6,10 @@ import { fileURLToPath } from "node:url";
 import { GET } from "./api/servers";
 
 const BAKED = fileURLToPath(new URL("../assets/baked", import.meta.url));
-const PAKS = { map: "de_dust2.pak", common: "common.pak" } as const;
+/** The maps the site ships; the first is loaded behind the menu, the others when a room needs them. */
+const MAPS = ["de_dust2", "fy_snow"] as const;
 
-// `virtual:game-data` exports the pak URLs. Dev: the plain paks from assets/baked via /dev-assets.
+// `virtual:game-data` exports the pak URLs (`commonUrl`, and `mapUrls` by map name). Dev: the plain paks from assets/baked via /dev-assets.
 // Build: zstd-compressed copies with content-hashed names (cached forever; see vercel.json).
 function gameData(): Plugin {
   const id = "\0virtual:game-data";
@@ -21,15 +22,16 @@ function gameData(): Plugin {
     resolveId: (s) => (s === "virtual:game-data" ? id : null),
     load(i) {
       if (i !== id) return null;
-      const lines = Object.entries(PAKS).map(([key, file]) => {
-        if (!build) return `export const ${key}Url = "/dev-assets/${file}";`;
+      const url = (file: string) => {
+        if (!build) return `"/dev-assets/${file}"`;
         const path = resolve(BAKED, file);
         if (!existsSync(path)) this.error(`${path} is missing: bake the assets first (docs/DEVELOPMENT.md "Commands")`);
         const source = zstdCompressSync(readFileSync(path), { params: { [constants.ZSTD_c_compressionLevel]: 19 } });
         const ref = this.emitFile({ type: "asset", name: `${file}.zst`, source });
-        return `export const ${key}Url = import.meta.ROLLUP_FILE_URL_${ref};`;
-      });
-      return lines.join("\n");
+        return `import.meta.ROLLUP_FILE_URL_${ref}`;
+      };
+      const maps = MAPS.map((m) => `${JSON.stringify(m)}: ${url(`${m}.pak`)}`).join(", ");
+      return `export const commonUrl = ${url("common.pak")};\nexport const mapUrls = { ${maps} };\nexport const defaultMap = ${JSON.stringify(MAPS[0])};`;
     },
   };
 }

@@ -14,8 +14,8 @@ use crate::vis::Frustum;
 use formats::{bsp::Bsp, mdl::Mdl, pak::Pak};
 use glam::{Mat4, Vec3};
 use sim::combat::{group, Target, WeaponEvent, MAX_HEALTH};
-use sim::protocol::{ItemSnap, PlayerSnap, SHIELD_ITEM};
-use sim::weapons::{anim_ext, Secondary, Sequences, WeaponDef, WeaponDefs, SHIELD_WORLD_MODEL};
+use sim::protocol::{ItemSnap, PlayerSnap, KEVLAR_ITEM, SHIELD_ITEM, SUIT_ITEM};
+use sim::weapons::{anim_ext, Secondary, Sequences, WeaponDef, WeaponDefs, KEVLAR_WORLD_MODEL, SHIELD_WORLD_MODEL, SUIT_WORLD_MODEL};
 use std::collections::HashMap;
 
 pub use sim::player::PLAYER_MODELS;
@@ -164,6 +164,8 @@ pub struct Scene {
     shield: Shield,
     /// The dropped shield's model.
     shield_item: usize,
+    /// The map's floor armor (`KEVLAR_ITEM`, `SUIT_ITEM`).
+    armor_items: [usize; 2],
     /// The parachute addon's canopy (`parachute.mdl`, from amx_parachute).
     parachute: usize,
     models: Vec<Loaded>,
@@ -274,6 +276,7 @@ impl Scene {
             weapons.push(Weapon { def, view, held, seqs, alt_seqs, attach, held_flash, world, planted, shield, fire: None, looks });
         }
         let shield_item = load_model(gpu, pass, &pak, SHIELD_WORLD_MODEL, &mut index, &mut models)?;
+        let armor_items = [load_model(gpu, pass, &pak, KEVLAR_WORLD_MODEL, &mut index, &mut models)?, load_model(gpu, pass, &pak, SUIT_WORLD_MODEL, &mut index, &mut models)?];
         let parachute = load_model(gpu, pass, &pak, sim::player::PARACHUTE_MODEL, &mut index, &mut models)?;
         let view_anim = ViewAnim::new(&weapons[0].seqs);
         Ok(Scene {
@@ -281,6 +284,7 @@ impl Scene {
             nvg: 0.0,
             shield: (false, false),
             shield_item,
+            armor_items,
             parachute,
             models,
             weapons,
@@ -723,7 +727,12 @@ impl Scene {
         // Dropped guns: their w_ model's first frame, lying where the server says, turned to the
         // dropper's yaw (CS weaponbox angles).
         for it in &self.items {
-            let w = if it.weapon == SHIELD_ITEM { Some(self.shield_item) } else { self.weapons.get(it.weapon as usize).and_then(|w| w.world) };
+            let w = match it.weapon {
+                SHIELD_ITEM => Some(self.shield_item),
+                KEVLAR_ITEM => Some(self.armor_items[0]),
+                SUIT_ITEM => Some(self.armor_items[1]),
+                i => self.weapons.get(i as usize).and_then(|w| w.world),
+            };
             let Some(w) = w else { continue };
             if !frustum.intersects_aabb(it.origin - Vec3::splat(32.0), it.origin + Vec3::splat(32.0)) {
                 continue;

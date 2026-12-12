@@ -9,7 +9,7 @@ use sim::playeranim::{death_sequence, AnimInput, AnimScratch, PlayerAnim, DEATH_
 use sim::pmove::{TICK_DT, TICK_RATE};
 use sim::solids::WithPlayers;
 use crate::rules::{Action, Rules, BUY_TICKS, KILL_REWARD, MAX_MONEY, START_MONEY};
-use sim::protocol::{buy, chat, end, item_sound, phase, team, ClientMsg, GameEvent, ItemSnap, PlayerSnap, MAX_ITEMS, SHIELD_ITEM, RoundInfo, ScoreEntry, ServerMsg, Snapshot, MAX_NAME, MAX_PLAYERS, SKINS, SNAPSHOT_EVERY, VERSION};
+use sim::protocol::{buy, chat, end, item_sound, phase, team, ClientMsg, GameEvent, ItemSnap, PlayerSnap, KEVLAR_ITEM, MAX_ITEMS, SHIELD_ITEM, SUIT_ITEM, RoundInfo, ScoreEntry, ServerMsg, Snapshot, MAX_NAME, MAX_PLAYERS, SKINS, SNAPSHOT_EVERY, VERSION};
 use sim::trace::{Collide, Hull};
 use sim::weapons::{anim_ext, slot, Ammo, GrenadeKind, WeaponDef, GRENADE_FUSE, SHIELD_PRICE};
 use std::collections::{BTreeMap, VecDeque};
@@ -38,6 +38,8 @@ struct Item {
     /// The weapon definition, unless this is a tactical shield (`shield`; `def` is then unused).
     def: usize,
     shield: bool,
+    /// Floor armor from the map (`armoury_entity`): 1 Kevlar, 2 Kevlar and helmet; `def` is then unused.
+    armor: u8,
     /// CS `SetCantBePickedUpByUser`: this player can't take it before this tick.
     ignore: Option<(u8, u32)>,
     clip: u32,
@@ -182,8 +184,22 @@ pub struct Assets {
     pub spawns: [Vec<Vec3>; 2],
     /// CS buy zones: (team or `team::AUTO` for both, mins, maxs).
     pub buyzones: Vec<(u8, Vec3, Vec3)>,
+    /// The map's name (`de_dust2`).
+    pub map: String,
+    /// What the map lays on the floor at every round start (CS `armoury_entity`).
+    pub armoury: Vec<Armoury>,
     pub map_hash: u64,
     pub weapons_hash: u64,
+}
+
+/// One CS `armoury_entity`: `count` of a weapon (or armor, `armor` 1 Kevlar / 2 assault suit,
+/// `def` then unused) lying at `origin`, back at every round start (CS `CArmoury::Restart`).
+pub struct Armoury {
+    pub def: usize,
+    pub armor: u8,
+    pub origin: Vec3,
+    pub yaw: f32,
+    pub count: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -275,7 +291,11 @@ fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
 impl Game {
     /// `a` is shared by every room on the server.
     pub fn new(a: Rc<Assets>) -> Game {
-        Game { a, players: BTreeMap::new(), tick: 0, events: Vec::new(), rng: 0x1234_5678, spawn_cursor: [0, 0], scratch: AnimScratch::default(), bones: Vec::new(), rules: Rules::default(), items: Vec::new(), grenades: Vec::new(), next_item: 0, bomb: None, c4_guy: 0, notices: Vec::new(), chats: Vec::new(), start_money: START_MONEY, addons: 0 }
+        let mut rules = Rules::default();
+        rules.bomb_map = a.world.has_bomb_zones();
+        let mut g = Game { a, players: BTreeMap::new(), tick: 0, events: Vec::new(), rng: 0x1234_5678, spawn_cursor: [0, 0], scratch: AnimScratch::default(), bones: Vec::new(), rules, items: Vec::new(), grenades: Vec::new(), next_item: 0, bomb: None, c4_guy: 0, notices: Vec::new(), chats: Vec::new(), start_money: START_MONEY, addons: 0 };
+        g.lay_armoury(); // there from the start, warmup included (CS spawns them with the map)
+        g
     }
 
     pub fn player_count(&self) -> usize {
@@ -645,10 +665,12 @@ impl Game {
             (self.a.world.trace(s.origin, s.origin + fwd * 10.0, Hull::Point).end, fwd * 400.0)
         };
         if self.items.len() >= MAX_ITEMS {
-            self.items.remove(0);
+            // The oldest dropped weapon goes; the map's floor items stay.
+            let Some(i) = self.items.iter().position(|it| it.expires != u32::MAX) else { return };
+            self.items.remove(i);
         }
         self.next_item = self.next_item.wrapping_add(1);
-        self.items.push(Item { id: self.next_item, def, shield: false, ignore: None, clip, alt, ammo, origin, velocity, yaw, on_ground: false, expires: self.tick + ITEM_STAY_TICKS });
+        self.items.push(Item { id: self.next_item, def, shield: false, armor: 0, ignore: None, clip, alt, ammo, origin, velocity, yaw, on_ground: false, expires: self.tick + ITEM_STAY_TICKS });
     }
 
     /// CS `DropShield`: thrown forward like a dropped gun (also on death), the weapon in hand
@@ -659,6 +681,19 @@ impl Game {
         self.spawn_item(id, 0, 0, false, 0, false);
         if let Some(it) = self.items.last_mut() {
             (it.shield, it.ignore) = (true, Some((id, self.tick + 2 * TICK_RATE)));
+        }
+    }
+
+    /// CS `CArmoury::Restart`: the map's floor weapons and armor are back, each with a full
+    /// magazine and no reserve (what `GiveNamedItem` hands out); a grenade is one grenade.
+    fn lay_armoury(&mut self) {
+        for e in &self.a.armoury {
+            for _ in 0..e.count {
+                let d = &self.a.defs[e.def];
+                let (clip, ammo) = if d.slot == slot::GRENADE { (0, 1) } else { (sim::combat::WeaponState::new(&d.combat).clip, 0) };
+                self.next_item = self.next_item.wrapping_add(1);
+                self.items.push(Item { id: self.next_item, def: e.def, shield: false, armor: e.armor, ignore: None, clip, alt: false, ammo, origin: e.origin, velocity: Vec3::ZERO, yaw: e.yaw, on_ground: true, expires: u32::MAX });
+            }
         }
     }
 
@@ -681,13 +716,18 @@ impl Game {
                     let l = &p.actor.loadout;
                     // The shield and the Elites don't go together; the shield takes the primary's place.
                     let elites = l.in_slot(&a.defs, slot::PISTOL).is_some_and(|w| a.defs[w].shield.is_none());
-                    let allowed = if it.shield {
+                    let allowed = if it.armor != 0 {
+                        // CS CArmoury::ArmouryTouch: only to someone it adds to.
+                        p.actor.armor < 100.0 || (it.armor == 2 && !p.actor.helmet)
+                    } else if it.shield {
                         // CS CWShield::Touch.
                         !l.shield && l.in_slot(&a.defs, slot::PRIMARY).is_none() && !elites && l.arming(0.0).is_none() && it.ignore.is_none_or(|(who, until)| who != id || tick >= until)
                     } else {
                         let d = &a.defs[it.def];
+                        // A grenade goes to whoever carries fewer than that grenade's limit.
+                        let free = if slot == slot::GRENADE { d.ammo_index.is_none_or(|ai| l.ammo[ai] < a.ammo[ai].max) } else { l.in_slot(&a.defs, slot).is_none() };
                         (d.bomb.is_none() || p.team == team::T)
-                            && l.in_slot(&a.defs, slot).is_none()
+                            && free
                             && !(l.shield && (slot == slot::PRIMARY || (slot == slot::PISTOL && d.shield.is_none())))
                     };
                     allowed && p.actor.alive && p.team != team::SPEC && (it.origin - o).abs().cmple(half).all()
@@ -699,6 +739,12 @@ impl Game {
             };
             let it = self.items.remove(i);
             let p = self.players.get_mut(&id).expect("found");
+            if it.armor != 0 {
+                p.actor.armor = 100.0;
+                p.actor.helmet |= it.armor == 2;
+                self.events.push(GameEvent::Item { player: id, sound: item_sound::ARMOR });
+                continue;
+            }
             let l = &mut p.actor.loadout;
             if it.shield {
                 l.set_shield(&a.defs, true, time_of(p.last_seq), &mut Vec::new());
@@ -726,8 +772,11 @@ impl Game {
         self.notices.extend(ids.into_iter().map(|id| (id, text.to_string())));
     }
 
-    /// CS `GiveC4`: the next living terrorist in turn gets the bomb.
+    /// CS `GiveC4`: the next living terrorist in turn gets the bomb (only on a map with bomb sites).
     fn give_c4(&mut self) {
+        if !self.a.world.has_bomb_zones() {
+            return;
+        }
         let Some(c4) = self.a.defs.iter().position(|d| d.bomb.is_some()) else { return };
         let ts: Vec<u8> = self.players.iter().filter(|(_, p)| p.team == team::T && p.actor.alive).map(|(&id, _)| id).collect();
         if ts.is_empty() {
@@ -1236,6 +1285,7 @@ impl Game {
             Action::StartRound { new_match } => {
                 self.spawn_cursor = [0, 0];
                 self.items.clear(); // CS CleanUpMap
+                self.lay_armoury();
                 self.grenades.clear();
                 self.bomb = None;
                 // Who keeps their loadout is decided first; then everyone leaves the map so
@@ -1371,7 +1421,7 @@ impl Game {
             let bomb = self.bomb.as_ref().map(|b| (b.origin, b.yaw));
             let round = RoundInfo { phase: self.rules.phase, time_left: self.rules.time_left(self.tick), score: self.rules.score, money: 0, can_buy: false, bomb };
             let thrown = self.grenades.iter().map(|g| ItemSnap { id: g.id, weapon: g.def as u8, origin: g.origin, yaw: g.yaw });
-            let items: Vec<ItemSnap> = self.items.iter().map(|it| ItemSnap { id: it.id, weapon: if it.shield { SHIELD_ITEM } else { it.def as u8 }, origin: it.origin, yaw: it.yaw }).chain(thrown).take(MAX_ITEMS).collect();
+            let items: Vec<ItemSnap> = self.items.iter().map(|it| ItemSnap { id: it.id, weapon: match it.armor { 1 => KEVLAR_ITEM, 2 => SUIT_ITEM, _ if it.shield => SHIELD_ITEM, _ => it.def as u8 }, origin: it.origin, yaw: it.yaw }).chain(thrown).take(MAX_ITEMS).collect();
             for (&id, p) in &self.players {
                 let players = all.iter().filter(|s| s.id != id).cloned().collect();
                 let round = RoundInfo { money: p.money.min(u16::MAX as u32) as u16, can_buy: self.can_buy(p), ..round };
@@ -1447,6 +1497,8 @@ pub(crate) mod tests {
             spawns: [vec![Vec3::new(0.0, 0.0, 37.0), Vec3::new(0.0, 100.0, 37.0)], vec![Vec3::new(500.0, 0.0, 37.0), Vec3::new(500.0, 100.0, 37.0)]],
             // Each team's spawns are its buy zone.
             buyzones: vec![(team::T, Vec3::new(-50.0, -50.0, 0.0), Vec3::new(50.0, 150.0, 100.0)), (team::CT, Vec3::new(450.0, -50.0, 0.0), Vec3::new(550.0, 150.0, 100.0))],
+            map: "de_dust2".into(),
+            armoury: Vec::new(),
             map_hash: 1,
             weapons_hash: 2,
         })
@@ -1912,6 +1964,36 @@ pub(crate) mod tests {
         let hits: Vec<_> = ev.iter().filter(|e| matches!(e, GameEvent::Hit { victim, .. } if *victim == ct)).collect();
         assert_eq!(hits.len(), 1, "the first hit kills: {ev:?}");
         assert!(!g.players[&ct].actor.alive);
+    }
+
+    #[test]
+    fn floor_items_come_back_every_round_and_go_to_who_can_take_them() {
+        let Some(mut a) = assets() else { return };
+        // fy_ map: no bomb site. Two AKs and an assault suit on the T spawn, an HE on the CT spawn.
+        a.world = Box::new(BoxWorld::default().with([-4096.0, -4096.0, -64.0], [4096.0, 4096.0, 0.0]));
+        let defs = a.defs.clone();
+        let find = |id: &str| defs.iter().position(|d| d.id == id).unwrap();
+        let (ak, he) = (find("ak47"), find("hegrenade"));
+        let at = |def, armor, x| Armoury { def, armor, origin: Vec3::new(x, 0.0, 1.0), yaw: 0.0, count: 1 };
+        a.armoury = vec![at(ak, 0, 0.0), at(0, 2, 0.0), at(he, 0, 500.0)];
+        a.armoury.push(at(ak, 0, 0.0));
+        let mut g = Game::new(Rc::new(a));
+        assert_eq!(g.items.len(), 4, "on the floor from the start");
+        let (t, ct) = (enter(&mut g, "t"), enter(&mut g, "ct"));
+        while g.rules.phase != phase::LIVE {
+            g.tick();
+        }
+        g.tick();
+        let p = &g.players[&t].actor;
+        assert!(p.loadout.owns(ak) && Some(p.loadout.weapons[ak].clip) == defs[ak].combat.clip && p.loadout.reserve(&defs, ak) == 0, "an AK with one magazine");
+        assert!(p.armor == 100.0 && p.helmet, "the assault suit");
+        assert!(!p.loadout.owns(find("c4")), "no bomb without bomb sites");
+        let l = &g.players[&ct].actor.loadout;
+        assert!(l.owns(he) && l.reserve(&defs, he) == 1, "the CT's HE");
+        assert_eq!(g.items.len(), 1, "the second AK stays: the T already has a primary");
+        g.apply(Action::StartRound { new_match: false });
+        assert_eq!(g.items.len(), 4, "all back at the round start");
+        assert!(g.items.iter().all(|it| it.on_ground && it.expires == u32::MAX));
     }
 
     #[test]

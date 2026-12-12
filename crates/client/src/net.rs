@@ -50,6 +50,8 @@ pub struct Net {
     chat: Vec<(u8, u8, String, String)>,
     /// Round state from the newest snapshot (phase, clock, score, our money).
     pub round: RoundInfo,
+    /// The room's map, when the server refused us for bringing another one.
+    pub reject_map: String,
 }
 
 impl Net {
@@ -76,6 +78,7 @@ impl Net {
             notices: Vec::new(),
             chat: Vec::new(),
             round: RoundInfo::default(),
+            reject_map: String::new(),
         }
     }
 
@@ -94,7 +97,10 @@ impl Net {
                 self.status = Status::Connected { id, team, room };
                 self.server_tick = tick as f64;
             }
-            ServerMsg::Reject { reason } => self.status = Status::Rejected(reason),
+            ServerMsg::Reject { reason, map } => {
+                self.status = Status::Rejected(reason);
+                self.reject_map = map;
+            }
             ServerMsg::Pong { client_time } => self.rtt_ms = ((self.clock - client_time) * 1000.0) as f32,
             ServerMsg::Scores(s) => self.scores = s,
             ServerMsg::Snapshot(s) => self.snapshot(s),
@@ -372,8 +378,9 @@ mod tests {
     fn rejection_is_reported() {
         let t = 0.0;
         let mut n = Net::new("me", "", RoomSettings::default(), b"map", "{}");
-        n.receive(&ServerMsg::Reject { reason: "map differs".into() }.encode(), t).unwrap();
+        n.receive(&ServerMsg::Reject { reason: "map differs".into(), map: "fy_snow".into() }.encode(), t).unwrap();
         assert_eq!(n.status, Status::Rejected("map differs".into()));
+        assert_eq!(n.reject_map, "fy_snow");
         assert!(n.receive(&[99], 0.0).is_err());
     }
 }

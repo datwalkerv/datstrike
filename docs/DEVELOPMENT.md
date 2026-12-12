@@ -21,8 +21,10 @@ The game data is proprietary and is **never committed to git** (see `.gitignore`
 
 ```
 assets/cs_dust.wad, assets/halflife.wad      map textures
-assets/gfx/env/des{up,dn,lf,rt,ft,bk}.tga    skybox
+assets/gfx/env/{des,snow}{up,dn,lf,rt,ft,bk}.tga   skyboxes (de_dust2, fy_snow; cstrike/gfx/env)
 assets/maps/dust2/de_dust2.{bsp,nav,res,txt}
+assets/maps/fy_snow/fy_snow.bsp              the fy_snow room's map (textures embedded, plus halflife.wad)
+assets/models/items/w_{kevlar,assault}.mdl   floor armor on fy_ maps (cstrike/models)
 assets/models/{players,weapons}/**.mdl         players: terror, leet, arctic, guerilla, urban, gsg9, sas, gign
 assets/sound/{player,weapons}/*.wav
 assets/decals.wad                            bullet holes ({shot1-5}), HE scorch marks ({scorch1,2})
@@ -49,11 +51,12 @@ cargo run -p bake -- inventory assets -o docs/ASSETS.md  # regenerate the asset 
 
 # Run the client locally
 cargo run -p bake -- pak assets assets/maps/dust2/de_dust2.bsp -o assets/baked/de_dust2.pak
+cargo run -p bake -- pak assets assets/maps/fy_snow/fy_snow.bsp -o assets/baked/fy_snow.pak
 scripts/build-wasm.sh            # release build into web/src/wasm (use --dev for a faster debug build)
 cd web && pnpm install && pnpm dev   # http://localhost:5173  (add ?renderer=webgl2 to force the fallback)
 
 # Multiplayer (needs assets/baked/common.pak too: cargo run -p bake -- common assets -o assets/baked/common.pak)
-cargo run -p server --release -- --assets assets/baked   # ws://[::]:27015 (IPv6 + IPv4); --map NAME, --bind ADDR, env PORT
+cargo run -p server --release -- --assets assets/baked   # ws://[::]:27015 (IPv6 + IPv4); --map NAME (repeatable; default de_dust2 + fy_snow), --bind ADDR, env PORT
 # then open http://localhost:5173: Create room in one tab, and in another open the invite link
 # (http://localhost:5173/?room=CODE) or type the code. ?play starts the offline sandbox (dev only).
 ```
@@ -203,6 +206,7 @@ The server and the site deploy separately. Assets never go to git: both deploys 
 ```sh
 # 1. Bake (once, and whenever the assets or bake rules change)
 cargo run -p bake --release -- pak assets assets/maps/dust2/de_dust2.bsp -o assets/baked/de_dust2.pak
+cargo run -p bake --release -- pak assets assets/maps/fy_snow/fy_snow.bsp -o assets/baked/fy_snow.pak
 cargo run -p bake --release -- common assets -o assets/baked/common.pak
 
 # 2. Game server on Fly.io (image = server binary + the two paks)

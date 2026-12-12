@@ -59,6 +59,10 @@ pub trait Collide {
     fn in_bomb_zone(&self, _origin: Vec3, _ducked: bool) -> bool {
         false
     }
+    /// The map has bomb sites (CS `m_bMapHasBombTarget`).
+    fn has_bomb_zones(&self) -> bool {
+        false
+    }
 }
 
 /// A player's box touches the box `(min, max)` (CS trigger touch, by bounding boxes).
@@ -251,6 +255,10 @@ impl BspWorld {
 impl Collide for BspWorld {
     fn in_bomb_zone(&self, origin: Vec3, ducked: bool) -> bool {
         self.bomb_zones.iter().any(|&z| touches(z, origin, ducked))
+    }
+
+    fn has_bomb_zones(&self) -> bool {
+        !self.bomb_zones.is_empty()
     }
 
     fn trace(&self, start: Vec3, end: Vec3, hull: Hull) -> Trace {

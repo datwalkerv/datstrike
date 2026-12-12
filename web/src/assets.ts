@@ -1,6 +1,6 @@
 // Game data: the baked map and common paks, shipped with the site (zstd-compressed, content-hashed,
 // cached by the browser forever) or served from assets/baked in dev. See vite.config.ts.
-import { mapUrl, commonUrl } from "virtual:game-data";
+import { mapUrls, commonUrl, defaultMap } from "virtual:game-data";
 
 export interface Paks { map: Uint8Array; common: Uint8Array }
 
@@ -36,6 +36,14 @@ export async function load(progress: (fraction: number) => void): Promise<Paks> 
     total[i] = t;
     if (total[0] && total[1]) progress((got[0] + got[1]) / (total[0] + total[1]));
   };
-  const [map, common] = await Promise.all([fetchBytes(mapUrl, report(0)), fetchBytes(commonUrl, report(1))]);
+  const [map, common] = await Promise.all([fetchBytes(mapUrls[defaultMap], report(0)), fetchBytes(commonUrl, report(1))]);
   return { map, common };
+}
+
+/** The maps the site ships. */
+export const MAPS = Object.keys(mapUrls);
+
+/** Download another map's pak (a room on that map); `progress` gets the fraction (0..1). */
+export function loadMap(name: string, progress: (fraction: number) => void): Promise<Uint8Array> {
+  return fetchBytes(mapUrls[name], (n, t) => t && progress(n / t));
 }

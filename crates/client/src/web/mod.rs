@@ -79,11 +79,47 @@ pub fn decode_rooms(bytes: &[u8]) -> String {
             let rooms: Vec<_> = rooms.iter().map(|r| serde_json::json!({ "code": r.code, "name": r.name, "map": r.map, "players": r.players, "max": r.max, "phase": r.phase, "addons": r.addons })).collect();
             serde_json::json!({ "maps": maps, "rooms": rooms })
         }
-        Ok(ServerMsg::Reject { reason }) => serde_json::json!({ "error": reason }),
+        Ok(ServerMsg::Reject { reason, .. }) => serde_json::json!({ "error": reason }),
         Ok(_) => serde_json::json!({ "error": "unexpected answer" }),
         Err(e) => serde_json::json!({ "error": e }),
     }
     .to_string()
+}
+
+/// One map's world: rendered, and kept for visibility, lighting and collision.
+struct MapWorld {
+    world: world_pass::WorldPass,
+    sky: Option<sky_pass::SkyPass>,
+    bsp: Bsp,
+    mesh: WorldMesh,
+    map_bsp: Vec<u8>,
+}
+
+impl MapWorld {
+    /// Build and upload a baked map pak (shipped paks are zstd-compressed; dev paks are plain).
+    fn load(gpu: &Gpu, pak: Vec<u8>) -> Result<MapWorld, String> {
+        let pak = crate::unpack::unpack(pak)?;
+        let pak = Pak::parse(&pak).map_err(|e| e.to_string())?;
+        let map_bsp = pak.require("map.bsp").map_err(|e| e.to_string())?.to_vec();
+        let bsp = Bsp::parse(&map_bsp).map_err(|e| e.to_string())?;
+        let mut mesh = WorldMesh::build(&bsp, Some(&pak))?;
+        let world = world_pass::WorldPass::new(gpu, &mesh);
+        let sky = sky_pass::SkyPass::new(gpu, &pak)?;
+        // Pixel data now lives on the GPU; keep only what visibility needs.
+        for t in &mut mesh.textures {
+            t.mips = Vec::new();
+        }
+        mesh.lightmap.rgba = Vec::new();
+        Ok(MapWorld { world, sky, bsp, mesh, map_bsp })
+    }
+}
+
+/// The first CT spawn (origin, yaw), where the offline player starts.
+fn spawn_point(bsp: &Bsp) -> (Vec3, f32) {
+    let spawn = bsp.entities.iter().find(|e| e.classname() == "info_player_start");
+    let origin = spawn.and_then(|e| e.origin()).map(Vec3::from).unwrap_or_default();
+    let yaw = spawn.and_then(|e| e.get("angles")).and_then(formats::bsp::parse_vec3).map_or(0.0, |a| a[1]);
+    (origin, yaw)
 }
 
 #[wasm_bindgen]
@@ -170,19 +206,12 @@ impl Engine {
             t = n;
         };
         // Shipped paks are zstd-compressed; dev paks are plain.
-        let pak = crate::unpack::unpack(pak).map_err(|e| JsError::new(&e))?;
         let common = crate::unpack::unpack(common).map_err(|e| JsError::new(&e))?;
         lap("unzstd");
-        let pak = Pak::parse(&pak).map_err(err)?;
-        let map_bsp = pak.require("map.bsp").map_err(err)?.to_vec();
-        let bsp = Bsp::parse(&map_bsp).map_err(err)?;
-        let mut mesh = WorldMesh::build(&bsp, Some(&pak)).map_err(|e| JsError::new(&e))?;
-        lap("world mesh");
         let gpu = Gpu::new(canvas, allow_webgpu).await.map_err(|e| JsError::new(&e))?;
         lap("gpu init");
-        let world = world_pass::WorldPass::new(&gpu, &mesh);
-        let sky = sky_pass::SkyPass::new(&gpu, &pak).map_err(|e| JsError::new(&e))?;
-        lap("world upload");
+        let MapWorld { world, sky, bsp, mesh, map_bsp } = MapWorld::load(&gpu, pak).map_err(|e| JsError::new(&e))?;
+        lap("world");
         let mut models = model_pass::ModelPass::new(&gpu);
         let scene = scene::Scene::load(&gpu, &mut models, &common, &weapons_json).map_err(|e| JsError::new(&e))?;
         lap("models");
@@ -192,19 +221,11 @@ impl Engine {
         let audio = audio::Audio::new(common)
             .map_err(|e| web_sys::console::warn_1(&format!("audio disabled: {e}").into()))
             .ok();
-        // Pixel data now lives on the GPU; keep only what visibility needs.
-        for t in &mut mesh.textures {
-            t.mips = Vec::new();
-        }
-        mesh.lightmap.rgba = Vec::new();
-
         lap("audio");
-        let spawn = bsp.entities.iter().find(|e| e.classname() == "info_player_start");
-        let origin = spawn.and_then(|e| e.origin()).map(Vec3::from).unwrap_or_default();
+        let (origin, yaw) = spawn_point(&bsp);
         let collision = BspWorld::new(&bsp);
         let defs = scene.defs();
         let player = LocalPlayer::spawn(&collision, origin, &defs);
-        let yaw = spawn.and_then(|e| e.get("angles")).and_then(formats::bsp::parse_vec3).map_or(0.0, |a| a[1]);
         let vis = VisState::new(&bsp, &mesh);
         Ok(Engine {
             gpu,
@@ -253,6 +274,21 @@ impl Engine {
             phase_max: [0.0; PHASES],
             gamma: 1.0,
         })
+    }
+
+    /// Replace the world with another baked map pak (plain or zstd-compressed), before joining a
+    /// room on that map: the local player starts over at its first CT spawn, offline.
+    pub fn load_map(&mut self, pak: Vec<u8>) -> Result<(), JsError> {
+        let MapWorld { world, sky, bsp, mesh, map_bsp } = MapWorld::load(&self.gpu, pak).map_err(|e| JsError::new(&e))?;
+        let (origin, yaw) = spawn_point(&bsp);
+        self.collision = BspWorld::new(&bsp);
+        self.player = LocalPlayer::spawn(&self.collision, origin, &self.defs);
+        self.vis = VisState::new(&bsp, &mesh);
+        self.cam = Camera { origin: self.player.state().eye(), pitch: 0.0, yaw, fov_x: self.cam.fov_x };
+        (self.world, self.sky, self.bsp, self.mesh, self.map_bsp) = (world, sky, bsp, mesh, map_bsp);
+        self.effects = Effects::default(); // decals and smoke belong to the old map
+        self.net = None;
+        Ok(())
     }
 
     /// Worst time per frame phase (ms) since the last call, as JSON; for the perf overlay.
@@ -581,6 +617,12 @@ impl Engine {
             Some(Status::Connected { .. }) => "connected".into(),
             Some(Status::Rejected(r)) => format!("rejected: {r}"),
         }
+    }
+
+    /// After a rejection: the room's map, when the server refused us for loading another one
+    /// (load it with `load_map` and join again); else empty.
+    pub fn net_reject_map(&self) -> String {
+        self.net.as_ref().map_or_else(String::new, |n| n.reject_map.clone())
     }
 
     /// Scoreboard as JSON: `[{"id","team","name","kills","deaths","ping","me","alive","bomb"}]`,
@@ -1186,8 +1228,4 @@ fn stop_all(sounds: &mut Vec<web_sys::AudioBufferSourceNode>) {
 
 fn now_seconds() -> f64 {
     web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now() / 1000.0)
-}
-
-fn err(e: formats::Error) -> JsError {
-    JsError::new(&e.to_string())
 }

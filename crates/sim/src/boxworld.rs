@@ -28,6 +28,10 @@ impl Collide for BoxWorld {
         self.bomb_zones.iter().any(|&z| crate::trace::touches(z, origin, ducked))
     }
 
+    fn has_bomb_zones(&self) -> bool {
+        !self.bomb_zones.is_empty()
+    }
+
     fn trace(&self, start: Vec3, end: Vec3, hull: Hull) -> Trace {
         let (hmin, hmax) = hull.extents();
         let d = end - start;

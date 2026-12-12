@@ -99,6 +99,9 @@ pub struct ShieldModels {
 
 /// The dropped tactical shield (CS `CWShield`).
 pub const SHIELD_WORLD_MODEL: &str = "w_shield.mdl";
+/// Kevlar and the assault suit lying on the floor (CS `armoury_entity` items 16, 17).
+pub const KEVLAR_WORLD_MODEL: &str = "w_kevlar.mdl";
+pub const SUIT_WORLD_MODEL: &str = "w_assault.mdl";
 /// CS `SHIELDGUN_PRICE`.
 pub const SHIELD_PRICE: u32 = 2200;
 /// CS `ShieldSecondaryFire`: the speed with the shield raised.

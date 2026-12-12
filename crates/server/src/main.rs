@@ -1,7 +1,8 @@
 //! DatStrike game server: WebSocket transport around the authoritative `Game`.
 //!
-//! Usage: `server [--assets DIR] [--map NAME] [--bind ADDR]` (env `PORT` overrides the port).
-//! `DIR` holds the baked `<map>.pak` and `common.pak` (the Docker image puts them in /srv/datstrike).
+//! Usage: `server [--assets DIR] [--map NAME]... [--bind ADDR]` (env `PORT` overrides the port).
+//! `--map` may repeat (default: de_dust2 and fy_snow; the first is a new room's default).
+//! `DIR` holds the baked `<map>.pak` files and `common.pak` (the Docker image puts them in /srv/datstrike).
 
 mod game;
 mod rooms;
@@ -9,7 +10,7 @@ mod rules;
 
 use formats::{bsp::Bsp, mdl::Mdl, pak::Pak};
 use futures_util::{SinkExt, StreamExt};
-use game::Assets;
+use game::{Armoury, Assets};
 use rooms::Rooms;
 use glam::Vec3;
 use sim::pmove::TICK_RATE;
@@ -50,6 +51,7 @@ fn load_assets(dir: &Path, map: &str) -> Result<Assets, String> {
     }
     let buyzones = buyzones(&bsp, &spawns);
     let defs = WeaponDefs::from_json(WEAPONS_JSON)?;
+    let armoury = armoury(&bsp, &defs.weapons)?;
     Ok(Assets {
         world: Box::new(BspWorld::new(&bsp)),
         defs: defs.weapons,
@@ -57,13 +59,39 @@ fn load_assets(dir: &Path, map: &str) -> Result<Assets, String> {
         models,
         spawns,
         buyzones,
+        map: map.into(),
+        armoury,
         map_hash: fnv64(bsp_bytes),
         weapons_hash: fnv64(WEAPONS_JSON.as_bytes()),
     })
 }
 
+/// CS `armoury_entity` `item` codes (`ARMOURY_MP5NAVY` = 0 ... `ARMOURY_SMOKEGRENADE` = 18): a
+/// weapon id, or "kevlar" / "assault" for armor.
+const ARMOURY_ITEMS: [&str; 19] = ["mp5navy", "tmp", "p90", "mac10", "ak47", "sg552", "m4a1", "aug", "scout", "g3sg1", "awp", "m3", "xm1014", "m249", "flashbang", "hegrenade", "kevlar", "assault", "smokegrenade"];
+
+/// The map's `armoury_entity` floor items (`item` default 0, `count` default 1, as CS reads them).
+fn armoury(bsp: &Bsp, defs: &[sim::weapons::WeaponDef]) -> Result<Vec<Armoury>, String> {
+    let mut out = Vec::new();
+    for e in bsp.entities.iter().filter(|e| e.classname() == "armoury_entity") {
+        let item = e.get("item").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+        let name = ARMOURY_ITEMS.get(item).ok_or(format!("armoury_entity: unknown item {item}"))?;
+        let (def, armor) = match *name {
+            "kevlar" => (0, 1),
+            "assault" => (0, 2),
+            id => (defs.iter().position(|d| d.id == id).ok_or(format!("armoury_entity: no weapon {id} in weapons.json"))?, 0),
+        };
+        let count = e.get("count").and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(1).max(1);
+        let yaw = e.get("angles").and_then(formats::bsp::parse_vec3).map_or(0.0, |a| a[1]);
+        let Some(origin) = e.origin().map(Vec3::from) else { continue };
+        out.push(Armoury { def, armor, origin, yaw, count });
+    }
+    Ok(out)
+}
+
 /// CS `func_buyzone` brushes as (team, mins, maxs); the entity's `team` 1/2 is T/CT, 0 both
-/// (`team::AUTO`). A map without any gets CS's fallback: 200 units around each spawn.
+/// (`team::AUTO`). A map without any gets CS's fallback: 200 units around each spawn, for the
+/// teams `info_map_parameters` `buying` allows (0 both, 1 CT, 2 T, 3 nobody).
 fn buyzones(bsp: &Bsp, spawns: &[Vec<Vec3>; 2]) -> Vec<(u8, Vec3, Vec3)> {
     let zones: Vec<_> = bsp
         .entities
@@ -82,8 +110,15 @@ fn buyzones(bsp: &Bsp, spawns: &[Vec<Vec3>; 2]) -> Vec<(u8, Vec3, Vec3)> {
     if !zones.is_empty() {
         return zones;
     }
+    let buying = bsp.entities.iter().find(|e| e.classname() == "info_map_parameters").and_then(|e| e.get("buying")?.trim().parse::<u8>().ok()).unwrap_or(0);
+    let allowed = |t: u8| match buying {
+        1 => t == team::CT,
+        2 => t == team::T,
+        3 => false,
+        _ => true,
+    };
     let r = Vec3::splat(200.0);
-    (0..2).flat_map(|t| spawns[t].iter().map(move |&o| (t as u8, o - r, o + r))).collect()
+    (0..2u8).filter(|&t| allowed(t)).flat_map(|t| spawns[t as usize].iter().map(move |&o| (t, o - r, o + r))).collect()
 }
 
 enum Net {
@@ -151,7 +186,7 @@ impl TickStats {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let mut assets_dir = "assets/baked".to_string();
-    let mut map = "de_dust2".to_string();
+    let mut maps: Vec<String> = Vec::new();
     // Dual-stack: accepts IPv6 (`localhost` may resolve to ::1; Fly's private network) and IPv4.
     let mut bind = "[::]:27015".to_string();
     let mut args = std::env::args().skip(1);
@@ -159,18 +194,27 @@ async fn main() {
         let mut val = || args.next().unwrap_or_else(|| exit(&format!("{a} needs a value")));
         match a.as_str() {
             "--assets" => assets_dir = val(),
-            "--map" => map = val(),
+            "--map" => maps.push(val()),
             "--bind" => bind = val(),
-            _ => exit(&format!("unknown argument {a}; usage: server [--assets DIR] [--map NAME] [--bind ADDR]")),
+            _ => exit(&format!("unknown argument {a}; usage: server [--assets DIR] [--map NAME]... [--bind ADDR]")),
         }
     }
     if let Ok(port) = std::env::var("PORT") {
         bind = format!("{}:{port}", bind.rsplit_once(':').map_or("[::]", |(h, _)| h));
     }
-    let assets = load_assets(Path::new(&assets_dir), &map).unwrap_or_else(|e| exit(&e));
-    println!("map {map} (hash {:016x}), {} T / {} CT spawns, {} buy zones, weapons hash {:016x}", assets.map_hash, assets.spawns[team::T as usize].len(), assets.spawns[team::CT as usize].len(), assets.buyzones.len(), assets.weapons_hash);
+    if maps.is_empty() {
+        maps = vec!["de_dust2".into(), "fy_snow".into()];
+    }
+    let assets: Vec<Assets> = maps
+        .iter()
+        .map(|map| {
+            let a = load_assets(Path::new(&assets_dir), map).unwrap_or_else(|e| exit(&e));
+            println!("map {map} (hash {:016x}), {} T / {} CT spawns, {} buy zones, {} floor items, weapons hash {:016x}", a.map_hash, a.spawns[team::T as usize].len(), a.spawns[team::CT as usize].len(), a.buyzones.len(), a.armoury.len(), a.weapons_hash);
+            a
+        })
+        .collect();
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
-    let mut rooms = Rooms::new(assets, &map, seed);
+    let mut rooms = Rooms::new(assets, seed);
 
     let listener = TcpListener::bind(&bind).await.unwrap_or_else(|e| exit(&format!("bind {bind}: {e}")));
     println!("listening on ws://{bind}");
@@ -217,7 +261,7 @@ async fn main() {
                     match &conn.player {
                         None if matches!(msg, ClientMsg::ListRooms { .. }) => {
                             let ClientMsg::ListRooms { version } = msg else { unreachable!() };
-                            let reply = if version == VERSION { rooms.list() } else { ServerMsg::Reject { reason: format!("protocol version {version}, server runs {VERSION}") } };
+                            let reply = if version == VERSION { rooms.list() } else { ServerMsg::Reject { reason: format!("protocol version {version}, server runs {VERSION}"), map: String::new() } };
                             let _ = conn.out.try_send(reply.encode());
                             drop_conns.push(c);
                         }
@@ -230,7 +274,7 @@ async fn main() {
                             }
                             Err(reason) => {
                                 println!("conn {c}: rejected: {reason}");
-                                let _ = conn.out.try_send(ServerMsg::Reject { reason }.encode());
+                                let _ = conn.out.try_send(ServerMsg::Reject { reason, map: rooms.map_for(&msg) }.encode());
                                 drop_conns.push(c);
                             }
                         },
