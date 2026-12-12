@@ -19,6 +19,7 @@ use sim::trace::BspWorld;
 use sim::weapons::WeaponDefs;
 use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -31,19 +32,27 @@ const OUTBOX: usize = 256;
 /// Connections must say hello within this time.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn load_assets(dir: &Path, map: &str) -> Result<Assets, String> {
-    let read = |f: &str| std::fs::read(dir.join(f)).map_err(|e| format!("{}: {e}", dir.join(f).display()));
-    let map_raw = read(&format!("{map}.pak"))?;
-    let common_raw = read("common.pak")?;
-    let map_pak = Pak::parse(&map_raw).map_err(|e| e.to_string())?;
-    let bsp_bytes = map_pak.require("map.bsp").map_err(|e| e.to_string())?;
-    let bsp = Bsp::parse(bsp_bytes).map_err(|e| e.to_string())?;
+fn read(dir: &Path, f: &str) -> Result<Vec<u8>, String> {
+    std::fs::read(dir.join(f)).map_err(|e| format!("{}: {e}", dir.join(f).display()))
+}
+
+/// The player models (hitboxes and animation) from `common.pak`, loaded once and shared by every map.
+fn load_models(dir: &Path) -> Result<Rc<[Mdl]>, String> {
+    let common_raw = read(dir, "common.pak")?;
     let common = Pak::parse(&common_raw).map_err(|e| e.to_string())?;
     let mut models = Vec::new();
     for m in sim::player::PLAYER_MODELS {
         let raw = common.require(&format!("mdl/{m}")).map_err(|e| e.to_string())?;
         models.push(Mdl::parse(raw).map_err(|e| format!("{m}: {e}"))?);
     }
+    Ok(models.into())
+}
+
+fn load_assets(dir: &Path, map: &str, models: Rc<[Mdl]>) -> Result<Assets, String> {
+    let map_raw = read(dir, &format!("{map}.pak"))?;
+    let map_pak = Pak::parse(&map_raw).map_err(|e| e.to_string())?;
+    let bsp_bytes = map_pak.require("map.bsp").map_err(|e| e.to_string())?;
+    let bsp = Bsp::parse(bsp_bytes).map_err(|e| e.to_string())?;
     let spawns_of = |class: &str| -> Vec<Vec3> { bsp.entities.iter().filter(|e| e.classname() == class).filter_map(|e| e.origin().map(Vec3::from)).collect() };
     let spawns = [spawns_of("info_player_deathmatch"), spawns_of("info_player_start")];
     if spawns.iter().any(|s| s.is_empty()) {
@@ -67,16 +76,20 @@ fn load_assets(dir: &Path, map: &str) -> Result<Assets, String> {
 }
 
 /// CS `armoury_entity` `item` codes (`ARMOURY_MP5NAVY` = 0 ... `ARMOURY_SMOKEGRENADE` = 18): a
-/// weapon id, or "kevlar" / "assault" for armor.
-const ARMOURY_ITEMS: [&str; 19] = ["mp5navy", "tmp", "p90", "mac10", "ak47", "sg552", "m4a1", "aug", "scout", "g3sg1", "awp", "m3", "xm1014", "m249", "flashbang", "hegrenade", "kevlar", "assault", "smokegrenade"];
+/// weapon id, or "kevlar" / "assault" for armor, and the reserve ammo a gun comes with
+/// (CS `armouryItemInfo` giveAmount, on top of the full magazine; ReGameDLL weapons.cpp).
+const ARMOURY_ITEMS: [(&str, u32); 19] = [
+    ("mp5navy", 60), ("tmp", 60), ("p90", 50), ("mac10", 60), ("ak47", 60), ("sg552", 60), ("m4a1", 60), ("aug", 60), ("scout", 30), ("g3sg1", 30),
+    ("awp", 20), ("m3", 24), ("xm1014", 24), ("m249", 60), ("flashbang", 0), ("hegrenade", 0), ("kevlar", 0), ("assault", 0), ("smokegrenade", 0),
+];
 
 /// The map's `armoury_entity` floor items (`item` default 0, `count` default 1, as CS reads them).
 fn armoury(bsp: &Bsp, defs: &[sim::weapons::WeaponDef]) -> Result<Vec<Armoury>, String> {
     let mut out = Vec::new();
     for e in bsp.entities.iter().filter(|e| e.classname() == "armoury_entity") {
         let item = e.get("item").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
-        let name = ARMOURY_ITEMS.get(item).ok_or(format!("armoury_entity: unknown item {item}"))?;
-        let (def, armor) = match *name {
+        let &(name, ammo) = ARMOURY_ITEMS.get(item).ok_or(format!("armoury_entity: unknown item {item}"))?;
+        let (def, armor) = match name {
             "kevlar" => (0, 1),
             "assault" => (0, 2),
             id => (defs.iter().position(|d| d.id == id).ok_or(format!("armoury_entity: no weapon {id} in weapons.json"))?, 0),
@@ -84,7 +97,7 @@ fn armoury(bsp: &Bsp, defs: &[sim::weapons::WeaponDef]) -> Result<Vec<Armoury>, 
         let count = e.get("count").and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(1).max(1);
         let yaw = e.get("angles").and_then(formats::bsp::parse_vec3).map_or(0.0, |a| a[1]);
         let Some(origin) = e.origin().map(Vec3::from) else { continue };
-        out.push(Armoury { def, armor, origin, yaw, count });
+        out.push(Armoury { def, armor, ammo, origin, yaw, count });
     }
     Ok(out)
 }
@@ -205,10 +218,11 @@ async fn main() {
     if maps.is_empty() {
         maps = vec!["de_dust2".into(), "fy_snow".into()];
     }
+    let models = load_models(Path::new(&assets_dir)).unwrap_or_else(|e| exit(&e));
     let assets: Vec<Assets> = maps
         .iter()
         .map(|map| {
-            let a = load_assets(Path::new(&assets_dir), map).unwrap_or_else(|e| exit(&e));
+            let a = load_assets(Path::new(&assets_dir), map, models.clone()).unwrap_or_else(|e| exit(&e));
             println!("map {map} (hash {:016x}), {} T / {} CT spawns, {} buy zones, {} floor items, weapons hash {:016x}", a.map_hash, a.spawns[team::T as usize].len(), a.spawns[team::CT as usize].len(), a.buyzones.len(), a.armoury.len(), a.weapons_hash);
             a
         })

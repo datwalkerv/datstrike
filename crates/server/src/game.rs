@@ -179,7 +179,7 @@ pub struct Assets {
     /// Ammo types (`WeaponDef::ammo_index` indexes it): carry limits and prices.
     pub ammo: Vec<Ammo>,
     /// Indexed by the model number sent to clients (`sim::player::PLAYER_MODELS`).
-    pub models: Vec<Mdl>,
+    pub models: Rc<[Mdl]>,
     /// Spawn points per team.
     pub spawns: [Vec<Vec3>; 2],
     /// CS buy zones: (team or `team::AUTO` for both, mins, maxs).
@@ -197,6 +197,8 @@ pub struct Assets {
 pub struct Armoury {
     pub def: usize,
     pub armor: u8,
+    /// Reserve ammo a gun comes with (CS `armouryItemInfo` giveAmount; capped at the carry limit).
+    pub ammo: u32,
     pub origin: Vec3,
     pub yaw: f32,
     pub count: u8,
@@ -684,13 +686,14 @@ impl Game {
         }
     }
 
-    /// CS `CArmoury::Restart`: the map's floor weapons and armor are back, each with a full
-    /// magazine and no reserve (what `GiveNamedItem` hands out); a grenade is one grenade.
+    /// CS `CArmoury::Restart`: the map's floor weapons and armor are back. A gun comes with a
+    /// full magazine and its `ammo` reserve (CS `ArmouryTouch`: GiveNamedItem + GiveAmmo); a
+    /// grenade is one grenade.
     fn lay_armoury(&mut self) {
         for e in &self.a.armoury {
             for _ in 0..e.count {
                 let d = &self.a.defs[e.def];
-                let (clip, ammo) = if d.slot == slot::GRENADE { (0, 1) } else { (sim::combat::WeaponState::new(&d.combat).clip, 0) };
+                let (clip, ammo) = if d.slot == slot::GRENADE { (0, 1) } else { (sim::combat::WeaponState::new(&d.combat).clip, e.ammo) };
                 self.next_item = self.next_item.wrapping_add(1);
                 self.items.push(Item { id: self.next_item, def: e.def, shield: false, armor: e.armor, ignore: None, clip, alt: false, ammo, origin: e.origin, velocity: Vec3::ZERO, yaw: e.yaw, on_ground: true, expires: u32::MAX });
             }
@@ -1493,7 +1496,7 @@ pub(crate) mod tests {
             world: Box::new(world),
             defs: WeaponDefs::from_json(JSON).unwrap().weapons,
             ammo: WeaponDefs::from_json(JSON).unwrap().ammo,
-            models,
+            models: models.into(),
             spawns: [vec![Vec3::new(0.0, 0.0, 37.0), Vec3::new(0.0, 100.0, 37.0)], vec![Vec3::new(500.0, 0.0, 37.0), Vec3::new(500.0, 100.0, 37.0)]],
             // Each team's spawns are its buy zone.
             buyzones: vec![(team::T, Vec3::new(-50.0, -50.0, 0.0), Vec3::new(50.0, 150.0, 100.0)), (team::CT, Vec3::new(450.0, -50.0, 0.0), Vec3::new(550.0, 150.0, 100.0))],
@@ -1974,7 +1977,7 @@ pub(crate) mod tests {
         let defs = a.defs.clone();
         let find = |id: &str| defs.iter().position(|d| d.id == id).unwrap();
         let (ak, he) = (find("ak47"), find("hegrenade"));
-        let at = |def, armor, x| Armoury { def, armor, origin: Vec3::new(x, 0.0, 1.0), yaw: 0.0, count: 1 };
+        let at = |def, armor, x| Armoury { def, armor, ammo: 60, origin: Vec3::new(x, 0.0, 1.0), yaw: 0.0, count: 1 };
         a.armoury = vec![at(ak, 0, 0.0), at(0, 2, 0.0), at(he, 0, 500.0)];
         a.armoury.push(at(ak, 0, 0.0));
         let mut g = Game::new(Rc::new(a));
@@ -1985,7 +1988,7 @@ pub(crate) mod tests {
         }
         g.tick();
         let p = &g.players[&t].actor;
-        assert!(p.loadout.owns(ak) && Some(p.loadout.weapons[ak].clip) == defs[ak].combat.clip && p.loadout.reserve(&defs, ak) == 0, "an AK with one magazine");
+        assert!(p.loadout.owns(ak) && Some(p.loadout.weapons[ak].clip) == defs[ak].combat.clip && p.loadout.reserve(&defs, ak) == 60, "an AK with a magazine and 60 in reserve, as CS's 30/60");
         assert!(p.armor == 100.0 && p.helmet, "the assault suit");
         assert!(!p.loadout.owns(find("c4")), "no bomb without bomb sites");
         let l = &g.players[&ct].actor.loadout;
