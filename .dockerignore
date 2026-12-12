@@ -1,9 +1,10 @@
-# Only what the server image needs: sources, data and the two baked paks.
+# Only what the server image needs: sources, data and the baked paks.
 *
 !Cargo.toml
 !Cargo.lock
 !crates/
 !data/
 !assets/baked/de_dust2.pak
+!assets/baked/fy_snow.pak
 !assets/baked/common.pak
 **/target
