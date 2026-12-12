@@ -60,7 +60,7 @@ fn load_assets(dir: &Path, map: &str, models: Rc<[Mdl]>) -> Result<Assets, Strin
     }
     let buyzones = buyzones(&bsp, &spawns);
     let defs = WeaponDefs::from_json(WEAPONS_JSON)?;
-    let armoury = armoury(&bsp, &defs.weapons)?;
+    let armoury = armoury(&bsp, map, &defs.weapons)?;
     Ok(Assets {
         world: Box::new(BspWorld::new(&bsp)),
         defs: defs.weapons,
@@ -84,10 +84,23 @@ const ARMOURY_ITEMS: [(&str, u32); 19] = [
 ];
 
 /// The map's `armoury_entity` floor items (`item` default 0, `count` default 1, as CS reads them).
-fn armoury(bsp: &Bsp, defs: &[sim::weapons::WeaponDef]) -> Result<Vec<Armoury>, String> {
+/// Our changes to a map's floor items, which CS reads from the BSP alone: (map, `armoury_entity`
+/// origin, the item code put there instead).
+const ARMOURY_OVERRIDES: [(&str, [f32; 3], usize); 2] = [
+    // fy_snow's two towers hold an M4A1 each; the room plays them as AWPs.
+    ("fy_snow", [576.0, -720.0, -220.0], 10),
+    ("fy_snow", [576.0, 1104.0, -220.0], 10),
+];
+
+fn armoury(bsp: &Bsp, map: &str, defs: &[sim::weapons::WeaponDef]) -> Result<Vec<Armoury>, String> {
     let mut out = Vec::new();
+    let mut used = 0;
     for e in bsp.entities.iter().filter(|e| e.classname() == "armoury_entity") {
-        let item = e.get("item").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+        let mut item = e.get("item").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+        if let Some(&(_, _, to)) = ARMOURY_OVERRIDES.iter().find(|(m, at, _)| *m == map && e.origin() == Some(*at)) {
+            item = to;
+            used += 1;
+        }
         let &(name, ammo) = ARMOURY_ITEMS.get(item).ok_or(format!("armoury_entity: unknown item {item}"))?;
         let (def, armor) = match name {
             "kevlar" => (0, 1),
@@ -98,6 +111,11 @@ fn armoury(bsp: &Bsp, defs: &[sim::weapons::WeaponDef]) -> Result<Vec<Armoury>, 
         let yaw = e.get("angles").and_then(formats::bsp::parse_vec3).map_or(0.0, |a| a[1]);
         let Some(origin) = e.origin().map(Vec3::from) else { continue };
         out.push(Armoury { def, armor, ammo, origin, yaw, count });
+    }
+    // A changed map file must not silently drop an override.
+    let wanted = ARMOURY_OVERRIDES.iter().filter(|o| o.0 == map).count();
+    if used != wanted {
+        return Err(format!("{map}: {used} of {wanted} armoury overrides matched an armoury_entity"));
     }
     Ok(out)
 }
