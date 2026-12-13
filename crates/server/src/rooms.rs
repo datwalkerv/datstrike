@@ -61,6 +61,7 @@ impl Rooms {
             let mut game = Game::new(r.maps[&map].clone());
             game.addons = settings.addons;
             game.rtv.maps = list.clone(); // /rtv offers the room's own maps
+            game.adverts = adverts(addons, list.len() > 1);
             let rotation = if rotate { list } else { Vec::new() };
             r.rooms.insert(code.into(), Room { game, empty_ticks: 0, settings, pinned: true, rotation });
         }
@@ -205,10 +206,23 @@ impl Rooms {
 
 /// Move room `code` to `map`: a new game with the same settings, and every player gets
 /// `Reject { map }` (the caller closes them; the client loads the map and joins again).
+/// A pinned room's advert lines: hints for the commands it has, then the credits (as on the scoreboard).
+fn adverts(addons: u8, rtv: bool) -> Vec<String> {
+    let hints = [
+        (addons & addons::ROUND_MUSIC != 0, "Írd be: /korvegi a körvégi zenék ki- vagy bekapcsolásához!"),
+        (rtv, "Írd be: /rtv a pályaváltó szavazáshoz!"),
+        (addons & addons::RESET_SCORE != 0, "Írd be: /rs a pontjaid nullázásához!"),
+        (true, "Készítette: datwalkerv.app - walkerv"),
+        (true, "Special thanks: harapalb. & maximus157767"),
+    ];
+    hints.into_iter().filter(|h| h.0).map(|h| h.1.to_string()).collect()
+}
+
 fn switch_map(maps: &BTreeMap<String, Rc<Assets>>, code: &str, r: &mut Room, map: String, send: &mut impl FnMut(&str, u8, ServerMsg)) {
     let mut game = Game::new(maps[&map].clone());
     (game.addons, game.start_money) = (r.game.addons, r.game.start_money);
     game.rtv.maps = std::mem::take(&mut r.game.rtv.maps);
+    game.adverts = std::mem::take(&mut r.game.adverts);
     for id in r.game.player_ids() {
         send(code, id, ServerMsg::Reject { reason: "map change".into(), map: map.clone() });
     }
@@ -219,7 +233,7 @@ fn switch_map(maps: &BTreeMap<String, Rc<Assets>>, code: &str, r: &mut Room, map
 mod tests {
     use super::*;
     use crate::game::tests::{assets, hello};
-    use sim::protocol::GameEvent;
+    use sim::protocol::{chat, GameEvent};
 
     /// The test map as de_dust2, and a copy as fy_snow (another map hash, no bomb site).
     fn two_maps(dust2: Assets) -> Vec<Assets> {
@@ -242,6 +256,29 @@ mod tests {
             r.tick(|c, id, m| out.push((c.to_string(), id, m)));
         }
         out
+    }
+
+    #[test]
+    fn pinned_rooms_post_their_adverts_in_turn() {
+        use crate::game::ADVERT_TICKS;
+        let Some(a) = assets() else { return };
+        let mut r = Rooms::new(two_maps(a), 3);
+        let (code, id, _) = r.join(&hello_room("a", "JUTALOM")).unwrap();
+        let got = |out: Vec<(String, u8, ServerMsg)>| -> Vec<String> {
+            out.into_iter().filter_map(|(c, to, m)| match m {
+                ServerMsg::Chat { format: chat::ADVERT, text, .. } if c == code && to == id => Some(text),
+                _ => None,
+            }).collect()
+        };
+        assert!(got(ticks(&mut r, ADVERT_TICKS - 1)).is_empty());
+        assert_eq!(got(ticks(&mut r, 1)), [r.rooms["JUTALOM"].game.adverts[0].clone()]);
+        assert!(r.rooms["JUTALOM"].game.adverts[0].contains("/korvegi"));
+        assert_eq!(got(ticks(&mut r, ADVERT_TICKS)), [r.rooms["JUTALOM"].game.adverts[1].clone()]);
+        let has = |room: &str, s: &str| r.rooms[room].game.adverts.iter().any(|l| l.contains(s));
+        // This test loads one of bhop's maps, so it has no vote; with more it gets the /rtv line.
+        assert!(!has("BHOP", "/rtv") && has("BHOP", "/rs") && has("BHOP", "walkerv") && has("BHOP", "harapalb"));
+        assert!(adverts(PINNED[1].2, true).iter().any(|l| l.contains("/rtv")));
+        assert!(has("SNOW", "/korvegi") && !has("SNOW", "/rtv") && !has("SNOW", "/rs"));
     }
 
     #[test]

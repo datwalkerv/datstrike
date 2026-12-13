@@ -80,6 +80,8 @@ pub mod chat {
     pub const RADIO: u8 = 8;
     /// A server announcement (map votes): `text` only, no sender.
     pub const SERVER: u8 = 9;
+    /// A server advert (AMXX "Advert Messages"): `text` after a green `[Információ]` tag.
+    pub const ADVERT: u8 = 10;
     /// The localization keys, by format: their length sets the CS text limit.
     pub const KEYS: [&str; 8] = ["#Cstrike_Chat_All", "#Cstrike_Chat_AllDead", "#Cstrike_Chat_AllSpec", "#Cstrike_Chat_CT", "#Cstrike_Chat_T", "#Cstrike_Chat_CT_Dead", "#Cstrike_Chat_T_Dead", "#Cstrike_Chat_Spec"];
 }

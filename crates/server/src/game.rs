@@ -17,6 +17,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
 pub const RESPAWN_TICKS: u32 = 3 * TICK_RATE;
+/// One advert line every this often (AMXX "Advert Messages" `REPEAT_TIME`).
+pub const ADVERT_TICKS: u32 = 120 * TICK_RATE;
 /// Lag compensation rewinds at most this far (ticks).
 pub const MAX_UNLAG: u32 = TICK_RATE / 2;
 /// Commands a client may run ahead of real time (absorbs jitter; beyond it is speed hacking).
@@ -278,6 +280,8 @@ pub struct Game {
     pub rtv: Rtv,
     /// A finished vote's map, for the room to switch to.
     pub change_map: Option<String>,
+    /// Chat lines posted in turn, one every `ADVERT_TICKS` (set by the room; empty: none).
+    pub adverts: Vec<String>,
 }
 
 pub fn clean_name(raw: &str) -> String {
@@ -300,7 +304,7 @@ impl Game {
     pub fn new(a: Rc<Assets>) -> Game {
         let mut rules = Rules::default();
         rules.bomb_map = a.world.has_bomb_zones();
-        let mut g = Game { a, players: BTreeMap::new(), tick: 0, events: Vec::new(), rng: 0x1234_5678, spawn_cursor: [0, 0], scratch: AnimScratch::default(), bones: Vec::new(), rules, items: Vec::new(), grenades: Vec::new(), next_item: 0, bomb: None, c4_guy: 0, notices: Vec::new(), chats: Vec::new(), start_money: START_MONEY, addons: 0, rtv: Rtv::default(), change_map: None };
+        let mut g = Game { a, players: BTreeMap::new(), tick: 0, events: Vec::new(), rng: 0x1234_5678, spawn_cursor: [0, 0], scratch: AnimScratch::default(), bones: Vec::new(), rules, items: Vec::new(), grenades: Vec::new(), next_item: 0, bomb: None, c4_guy: 0, notices: Vec::new(), chats: Vec::new(), start_money: START_MONEY, addons: 0, rtv: Rtv::default(), change_map: None, adverts: Vec::new() };
         g.lay_armoury(); // there from the start, warmup included (CS spawns them with the map)
         g
     }
@@ -1409,6 +1413,11 @@ impl Game {
     pub fn tick(&mut self) -> Vec<(u8, ServerMsg)> {
         self.tick += 1;
         self.end_vote();
+        if !self.adverts.is_empty() && self.tick % ADVERT_TICKS == 0 {
+            let text = self.adverts[(self.tick / ADVERT_TICKS - 1) as usize % self.adverts.len()].clone();
+            let msg = ServerMsg::Chat { format: chat::ADVERT, team: team::SPEC, name: String::new(), text };
+            self.chats.extend(self.players.keys().map(|&r| (r, msg.clone())));
+        }
         let ids: Vec<u8> = self.players.keys().copied().collect();
         for &id in &ids {
             self.run_commands(id);

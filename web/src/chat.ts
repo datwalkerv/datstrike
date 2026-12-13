@@ -4,7 +4,7 @@
 import { TEAM_RGB } from "./hud";
 
 /** cstrike_english.txt `Cstrike_Chat_*`, indexed by sim::protocol::chat. \x01 default colour,
- *  \x03 team colour, a leading \x02 colours just the name. */
+ *  \x03 team colour, \x04 green, a leading \x02 colours just the name. */
 const FORMATS = [
   "\x02%s1 :  %s2",
   "\x01*DEAD* \x03%s1\x01 :  %s2",
@@ -16,10 +16,13 @@ const FORMATS = [
   "\x01(Spectator) \x03%s1\x01 :  %s2",
   "\x02%s1 (RADIO): %s2", // Game_radio
   "%s2", // a server announcement (sim::protocol::chat::SERVER)
+  "\x04[Információ] \x01%s2", // a server advert (chat::ADVERT; AMXX "!g[Információ]")
 ];
 /** GoldSrc con_color default "255 180 30". */
 const DEFAULT = "rgb(255 180 30)";
 const SPEC = "rgb(204 204 204)";
+/** AMXX `!g` (SayText colour 4). */
+const GREEN = "rgb(0 255 0)";
 const MAX_LINES = 5;
 const LINE_TIME = 5000;
 /** HUD digit height in the 640 sprites (hud.ts FONT_H): GetTextPrintY's gHUD.m_iFontHeight. */
@@ -70,8 +73,9 @@ export class Chat {
     const segs: Seg[] = [];
     let color = DEFAULT;
     let nameOnly = false;
-    for (const part of fmt.split(/(\x01|\x02|\x03|%s1|%s2)/)) {
+    for (const part of fmt.split(/(\x01|\x02|\x03|\x04|%s1|%s2)/)) {
       if (part === "\x01") color = DEFAULT;
+      else if (part === "\x04") color = GREEN;
       else if (part === "\x02") nameOnly = true;
       else if (part === "\x03") color = team;
       else if (part === "%s1") segs.push([l.name, nameOnly ? team : color]);
