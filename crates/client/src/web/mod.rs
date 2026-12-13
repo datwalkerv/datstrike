@@ -160,6 +160,9 @@ pub struct Engine {
     dead_time: f32,
     kills: u32,
     headshots: u32,
+    /// Announcer addon: each player's kills this life, and whether this round had its first kill.
+    streaks: std::collections::HashMap<u8, u32>,
+    first_blood: bool,
     /// Seconds left on the hit-confirmation marker.
     hit_marker: f32,
     /// Damage our last shot dealt (all pellets, one tick) and seconds left showing it.
@@ -256,6 +259,8 @@ impl Engine {
             last_buttons: 0,
             dead_time: 0.0,
             kills: 0,
+            streaks: Default::default(),
+            first_blood: false,
             headshots: 0,
             hit_marker: 0.0,
             dealt: (0.0, 0.0),
@@ -594,6 +599,7 @@ impl Engine {
             self.scene.clear_dummies();
             self.kills = 0;
             self.headshots = 0;
+            self.streaks.clear();
         }
         Ok(())
     }
@@ -834,6 +840,7 @@ impl Engine {
         net.interpolate_items(&mut self.scene.items);
         self.scene.bomb = net.round.bomb;
         let bomb_def = self.defs.iter().find_map(|d| d.bomb.clone());
+        let announcer = self.player.actor.addons.flags & sim::player::addons::SOUNDS != 0;
         match (net.round.bomb, net.round.phase == phase::PLANTED, &bomb_def) {
             (Some((at, _)), true, Some(b)) => {
                 let now = C4_TIMER as f32 - net.round.time_left;
@@ -841,6 +848,11 @@ impl Engine {
                 for wave in c4_beeps(from, now, C4_TIMER) {
                     if let (Some(a), Some(s)) = (&mut self.audio, b.beeps.get(wave)) {
                         self.bomb_sounds.extend(a.play(s, Some(at), 1.0));
+                    }
+                }
+                if let (Some(a), true) = (&mut self.audio, announcer) {
+                    for s in crate::announcer::countdown(from, now, C4_TIMER) {
+                        a.play(&s, None, 1.0);
                     }
                 }
                 for _ in 0..c4_blinks(from, now) {
@@ -905,6 +917,19 @@ impl Engine {
                             a.play(&format!("player/die{n}.wav"), Some(at), 1.0);
                         }
                     }
+                    self.streaks.remove(&victim);
+                    if killer != victim {
+                        let streak = self.streaks.entry(killer).or_insert(0);
+                        *streak += 1;
+                        let knife = self.defs.get(weapon as usize).is_some_and(|d| d.id == "knife");
+                        let clip = crate::announcer::kill_clip(!self.first_blood, *streak, knife, headshot);
+                        self.first_blood = true;
+                        if let (Some((clip, all)), Some(a), true) = (clip, &mut self.audio, announcer) {
+                            if all || me == Some(killer) || me == Some(victim) {
+                                a.play(clip, None, 1.0);
+                            }
+                        }
+                    }
                     let who = |id: u8| serde_json::json!({ "name": net.name_of(id), "team": net.team_of(id) });
                     let entry = serde_json::json!({
                         "killer": if killer == victim { serde_json::Value::Null } else { who(killer) },
@@ -915,6 +940,7 @@ impl Engine {
                     self.feed.push(entry.to_string());
                 }
                 GameEvent::RoundStart => {
+                    self.first_blood = false;
                     self.center.push(String::new());
                     self.defusing = None;
                     self.effects.clear_decals();
@@ -983,6 +1009,9 @@ impl Engine {
                     let at = if Some(player) == me { None } else { self.scene.remote_origin(player) };
                     if let (Some(a), Some(b)) = (&mut self.audio, &bomb_def) {
                         a.play("radio/bombpl.wav", None, 1.0);
+                        if announcer {
+                            a.play("datstrike/planted1.wav", None, 1.0);
+                        }
                         a.play(&b.plant, at.or(Some(self.cam.origin)), 1.0);
                     }
                 }

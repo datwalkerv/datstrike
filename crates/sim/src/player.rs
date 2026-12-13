@@ -82,7 +82,9 @@ pub mod addons {
     pub const SPEEDOMETER: u8 = 8;
     /// AMXX Paintball Mod: paintball skins, every gun hit kills, a fixed loadout, no buying, no C4.
     pub const PAINTBALL: u8 = 16;
-    pub const ALL: u8 = JUMP_PARACHUTE | RESET_SCORE | BUNNYHOP | SPEEDOMETER | PAINTBALL;
+    /// Hungarian announcer: bomb countdown, first blood, kill streaks, headshot and knife kills (client only).
+    pub const SOUNDS: u8 = 32;
+    pub const ALL: u8 = JUMP_PARACHUTE | RESET_SCORE | BUNNYHOP | SPEEDOMETER | PAINTBALL | SOUNDS;
 }
 
 /// Addon state of one player.

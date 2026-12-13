@@ -29,7 +29,7 @@ pub fn sound_path(p: &str) -> Option<String> {
 
 /// Sounds the client plays by numbered name (`player/pl_step{n}.wav`, see `crates/client`): every
 /// sound whose path starts with one of these prefixes is shipped.
-pub const SOUND_PREFIXES: [&str; 8] = ["player/pl_step", "player/pl_fallpain", "player/die", "player/headshot", "player/bhit_flesh-", "radio/", "items/", "misc/pb"];
+pub const SOUND_PREFIXES: [&str; 9] = ["player/pl_step", "player/pl_fallpain", "player/die", "player/headshot", "player/bhit_flesh-", "radio/", "items/", "misc/pb", "datstrike/"];
 
 /// The files the game uses, picked from `files` (sorted; first wins on duplicate names):
 /// the player models, every weapon's view, player and world model, the sounds matching [`SOUND_PREFIXES`],

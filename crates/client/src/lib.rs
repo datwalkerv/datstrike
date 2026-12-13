@@ -3,6 +3,7 @@
 //! Portable modules (world building, visibility, camera math) compile and are
 //! tested natively; the GPU and browser layer (`web`) is wasm32-only.
 
+pub mod announcer;
 pub mod camera;
 pub mod effects;
 pub mod lightpoint;
