@@ -132,6 +132,10 @@ table.rooms tr.full { color: var(--muted); cursor: not-allowed; }
 #dead { position: absolute; top: 30%; width: 100%; text-align: center; font-size: 16px; color: rgb(255 160 0); text-shadow: 0 1px 2px #000; }
 
 /* Death notices (deathmsg.cpp): top right, names in team colours around the weapon icon. */
+/* CS 1.6 / AMXX HUD text menu: yellow title, white numbered items, the unavailable one grey. */
+.textmenu { position: absolute; left: 1%; top: 40%; white-space: pre; line-height: 1.35; color: #fff; text-shadow: 1px 1px 0 #000; }
+.textmenu b { display: block; margin-bottom: 0.6em; color: rgb(255 180 0); }
+.textmenu .off { color: rgb(150 150 150); }
 #chat { position: absolute; white-space: pre; text-shadow: 1px 1px 0 #000; color: rgb(255 180 30); }
 #chat label { display: flex; pointer-events: auto; }
 #chat input { flex: 1; font: inherit; color: inherit; background: none; border: 0; padding: 0; outline: none; text-shadow: inherit; caret-color: rgb(255 180 30); min-width: 20em; }

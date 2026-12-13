@@ -25,6 +25,8 @@ export interface Settings {
   xhGap: number;
   xhDynamic: boolean;
   xhDot: boolean;
+  /** The first-person weapon in the left hand (the H menu; CS `cl_righthand 0`). */
+  leftHand: boolean;
   /** KeyboardEvent.code -> action. Attack stays on the left mouse button. */
   binds: Record<string, Action>;
 }
@@ -53,6 +55,7 @@ export const defaults = (): Settings => ({
   xhGap: 4,
   xhDynamic: true,
   xhDot: false,
+  leftHand: false,
   binds: { ...DEFAULT_BINDS },
 });
 
@@ -89,6 +92,7 @@ export function load(): Settings {
     xhGap: clamp(s.xhGap, 0, 20, d.xhGap),
     xhDynamic: bool(s.xhDynamic, d.xhDynamic),
     xhDot: bool(s.xhDot, d.xhDot),
+    leftHand: bool(s.leftHand, d.leftHand),
     binds: Object.keys(binds).length ? binds : d.binds,
   };
 }

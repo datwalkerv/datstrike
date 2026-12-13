@@ -340,6 +340,30 @@ $<HTMLFormElement>("join-room").onsubmit = (e) => {
 };
 $("room-code").oninput = (e) => (e.target as HTMLInputElement).setCustomValidity("");
 
+// H: the hand menu (CS cl_righthand), drawn like a CS 1.6 / AMXX HUD text menu.
+const handMenu = $<HTMLDivElement>("hand-menu");
+function toggleHandMenu() {
+  if ((handMenu.hidden = !handMenu.hidden)) return;
+  const item = (n: number, label: string, current: boolean) => {
+    const el = document.createElement("div");
+    el.textContent = `${n}. ${label}`;
+    if (current) el.className = "off";
+    return el;
+  };
+  const title = document.createElement("b");
+  title.textContent = "Choose your hand";
+  handMenu.replaceChildren(title, item(1, "Right hand", !settings.leftHand), item(2, "Left hand", settings.leftHand), document.createElement("br"), item(0, "Exit", false));
+}
+/** A digit while the hand menu is open: 1 right, 2 left, 0 exit; others are ignored. */
+function pickHand(n: number) {
+  if (n === 1 || n === 2) {
+    settings.leftHand = n === 2;
+    config.save(settings);
+    applySettings();
+  }
+  if (n <= 2) handMenu.hidden = true;
+}
+
 /** The room we're playing in (kept after the server closes us, for a map change). */
 let joinedRoom = "";
 /** Show the room code and invite buttons once the server has welcomed us. */
@@ -376,6 +400,7 @@ function applySettings() {
     game.engine.set_fov(settings.fov);
     game.engine.set_volume(settings.vol);
     game.engine.set_lighting(settings.brightness, 1);
+    game.engine.set_left_hand(settings.leftHand);
   }
 }
 function fillSettings() {
@@ -896,7 +921,7 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
   // A click while the mouse is locked would otherwise take the focus away from the text box.
   chat.input.addEventListener("blur", () => chat.team !== null && input.locked && setTimeout(() => chat.input.focus()));
   document.addEventListener("pointerlockchange", () => {
-    if (!input.locked) chat.close();
+    if (!input.locked) (chat.close(), (handMenu.hidden = true));
     if (input.locked) show(null);
     else if (current === "game") (show("pause"), (pausedAt = performance.now()));
   });
@@ -904,7 +929,9 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
     if (e.code === "KeyP" && input.locked) engine.set_pvs((pvs = !pvs));
     if (e.code === "KeyV" && input.locked) engine.set_noclip(!engine.noclip());
     const slot = /^Digit([0-9])$/.exec(e.code);
-    if (slot && input.locked && Number(slot[1]) >= 1 && Number(slot[1]) <= 5) engine.select_slot(Number(slot[1]));
+    if (e.code === "KeyH" && input.locked && !e.repeat) toggleHandMenu();
+    if (slot && input.locked && !handMenu.hidden) pickHand(Number(slot[1]));
+    else if (slot && input.locked && Number(slot[1]) >= 1 && Number(slot[1]) <= 5) engine.select_slot(Number(slot[1]));
     if (e.code === "KeyB" && input.locked && server && engine.round_state()[6]) openBuyMenu();
     if (e.code === "KeyG" && input.locked) engine.drop_weapon();
     if (e.code === "KeyN" && input.locked && !e.repeat) engine.night_vision();

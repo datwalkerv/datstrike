@@ -63,7 +63,7 @@ cargo run -p server --release -- --assets assets/baked   # ws://[::]:27015 (IPv6
 # (http://localhost:5173/?room=CODE) or type the code. ?play starts the offline sandbox (dev only).
 ```
 
-The Vite dev server serves `assets/baked/` at `/dev-assets/`; `pnpm build` ships the same paks zstd-compressed. Controls: WASD to move, the mouse to look, click to fire, right click for the secondary (silencer, scope, burst mode, knife stab), R to reload, 1–5 to pick a weapon slot, Q for the last weapon, the mouse wheel to cycle, B for the buy menu, `,` and `.` to buy ammo, M for the team menu, Space to jump, Ctrl or C to crouch, Shift to walk, Tab for the scoreboard, P to toggle PVS culling, `` ` `` for the performance overlay, Alt+Enter for fullscreen, and Esc for the pause menu.
+The Vite dev server serves `assets/baked/` at `/dev-assets/`; `pnpm build` ships the same paks zstd-compressed. Controls: WASD to move, the mouse to look, click to fire, right click for the secondary (silencer, scope, burst mode, knife stab), R to reload, 1–5 to pick a weapon slot, Q for the last weapon, the mouse wheel to cycle, B for the buy menu, `,` and `.` to buy ammo, M for the team menu, H for the hand menu (right or left-handed), Space to jump, Ctrl or C to crouch, Shift to walk, Tab for the scoreboard, P to toggle PVS culling, `` ` `` for the performance overlay, Alt+Enter for fullscreen, and Esc for the pause menu.
 
 ## Layout
 

@@ -327,6 +327,11 @@ impl Engine {
     }
 
     /// Horizontal field of view in degrees, clamped to 70..=110.
+    /// Hold the first-person weapon in the left hand (CS `cl_righthand 0`).
+    pub fn set_left_hand(&mut self, left: bool) {
+        self.scene.left_hand = left;
+    }
+
     pub fn set_fov(&mut self, degrees: f32) {
         self.cam.fov_x = degrees.clamp(70.0, 110.0);
     }

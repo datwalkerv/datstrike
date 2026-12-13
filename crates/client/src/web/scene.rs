@@ -156,6 +156,8 @@ struct Puppet {
 const AIM_HOLD: f32 = 0.15;
 
 pub struct Scene {
+    /// The first-person weapon is held in the left hand (CS `cl_righthand 0`): every v_ model flips.
+    pub left_hand: bool,
     /// The paintball look is on, for this team (see `set_paintball`).
     paintball: Option<usize>,
     /// The night-vision light radius at the eye (0: off), as in `common.wgsl`.
@@ -280,6 +282,7 @@ impl Scene {
         let parachute = load_model(gpu, pass, &pak, sim::player::PARACHUTE_MODEL, &mut index, &mut models)?;
         let view_anim = ViewAnim::new(&weapons[0].seqs);
         Ok(Scene {
+            left_hand: false,
             paintball: None,
             nvg: 0.0,
             shield: (false, false),
@@ -755,11 +758,12 @@ impl Scene {
         // First-person weapon: anchored at the eye, rotated by the view angles (+X forward).
         let w = &self.weapons[self.current];
         let vm = &self.models[w.view(self.shield.0)];
-        // Left-handed v_ models are mirrored across the view's left axis (like `cl_righthand 1`).
+        // Left-handed v_ models are mirrored across the view's left axis (like `cl_righthand 1`),
+        // and every model is mirrored once more for the left hand (the H menu).
         // Models are drawn without culling, so the flipped winding is harmless.
         // The `models/shield/` v_ models are authored right-handed (shield left, weapon right).
         let mirrored = w.def.view_left_handed && !(self.shield.0 && w.shield.is_some());
-        let hand = if mirrored { -1.0 } else { 1.0 };
+        let hand = if mirrored != self.left_hand { -1.0 } else { 1.0 };
         let root = Mat4::from_translation(cam.origin)
             * Mat4::from_rotation_z(cam.yaw.to_radians())
             * Mat4::from_rotation_y(cam.pitch.to_radians())
