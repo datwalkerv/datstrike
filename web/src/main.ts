@@ -235,6 +235,7 @@ const ADDON_JUMP_PARACHUTE = 1;
 const ADDON_BUNNYHOP = 4;
 const ADDON_SPEEDOMETER = 8;
 const ADDON_SOUNDS = 32;
+const ADDON_ROUND_MUSIC = 64;
 const PHASE_NAMES = ["Warmup", "Freeze time", "Live", "Bomb planted", "Round over", "Match over"];
 
 /** Ask `server` for its maps and public rooms: a short-lived connection (`ListRooms`). */
@@ -321,7 +322,7 @@ $<HTMLFormElement>("create-form").onsubmit = (e) => {
     maxPlayers: num("create-max"),
     startMoney: num("create-money"),
     map: createMap.value,
-    addons: (on("create-addon-jump") ? ADDON_JUMP_PARACHUTE : 0) | (on("create-addon-bhop") ? ADDON_BUNNYHOP : 0) | (on("create-addon-speed") ? ADDON_SPEEDOMETER : 0) | (on("create-addon-sounds") ? ADDON_SOUNDS : 0),
+    addons: (on("create-addon-jump") ? ADDON_JUMP_PARACHUTE : 0) | (on("create-addon-bhop") ? ADDON_BUNNYHOP : 0) | (on("create-addon-speed") ? ADDON_SPEEDOMETER : 0) | (on("create-addon-sounds") ? ADDON_SOUNDS : 0) | (on("create-addon-music") ? ADDON_ROUND_MUSIC : 0),
   });
 };
 $("create-cancel").onclick = closeCreate;

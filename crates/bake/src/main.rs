@@ -82,7 +82,7 @@ fn bake_map(assets: &std::path::Path, bsp: &str) -> Result<(Vec<u8>, Vec<String>
 
 fn bake_common(assets: &std::path::Path) -> Result<(Vec<u8>, Vec<String>), String> {
     let defs = sim::weapons::WeaponDefs::from_json(include_str!("../../../data/weapons.json"))?.weapons;
-    let all = files::read_all(assets, &["mdl", "wav"])?;
+    let all = files::read_all(assets, &["mdl", "wav", "mp3"])?;
     let mut used = bake::used_files(&all, &defs)?;
     used.extend(bake::effect_files(files::read_all(assets, &["spr", "wad"])?));
     bake::common::build(&used)

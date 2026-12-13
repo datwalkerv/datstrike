@@ -7,7 +7,9 @@
 
 use formats::{pak::Pak, wav::Wav};
 use glam::Vec3;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use web_sys::{AudioBuffer, AudioBufferSourceNode, AudioContext, DistanceModelType, GainNode, PannerNode, PanningModelType};
 
 const VOICES_3D: usize = 24;
@@ -29,6 +31,8 @@ pub struct Audio {
     voices_3d: Vec<Voice>,
     voices_2d: Vec<Voice>,
     reported_missing: HashSet<String>,
+    /// The round-end song playing (or being decoded: `play_music` fills it in when ready).
+    music: Rc<RefCell<Option<AudioBufferSourceNode>>>,
 }
 
 /// GoldSrc is Z-up; WebAudio is Y-up and right-handed.
@@ -74,7 +78,7 @@ impl Audio {
             js(gain.connect_with_audio_node(&master))?;
             voices_2d.push(Voice { gain, panner: None, busy_until: 0.0 });
         }
-        Ok(Audio { ctx, master, data: common_pak, sounds, cache: HashMap::new(), voices_3d, voices_2d, reported_missing: HashSet::new() })
+        Ok(Audio { ctx, master, data: common_pak, sounds, cache: HashMap::new(), voices_3d, voices_2d, reported_missing: HashSet::new(), music: Rc::default() })
     }
 
     /// Master volume from the 0..1 slider. Gain is its square, so the slider tracks perceived
@@ -151,6 +155,39 @@ impl Audio {
         src.connect_with_audio_node(&v.gain).ok()?;
         src.start().ok()?;
         Some(src)
+    }
+
+    /// Play a compressed song (`round_end/3.mp3`) in 2D, replacing the one playing. The browser
+    /// decodes it asynchronously; a `stop_music` before that finishes doesn't stop it.
+    pub fn play_music(&mut self, path: &str) {
+        self.stop_music();
+        let Some(&(a, b)) = self.sounds.get(path) else {
+            if self.reported_missing.insert(path.to_string()) {
+                web_sys::console::warn_1(&format!("sound {path}: not in common.pak").into());
+            }
+            return;
+        };
+        let bytes = js_sys::Uint8Array::from(&self.data[a..b]);
+        let Ok(decoding) = self.ctx.decode_audio_data(&bytes.buffer()) else { return };
+        let (ctx, master, slot) = (self.ctx.clone(), self.master.clone(), self.music.clone());
+        wasm_bindgen_futures::spawn_local(async move {
+            let Ok(buf) = wasm_bindgen_futures::JsFuture::from(decoding).await else { return };
+            let Ok(src) = ctx.create_buffer_source() else { return };
+            src.set_buffer(Some(&buf.into()));
+            if src.connect_with_audio_node(&master).is_ok() && src.start().is_ok() {
+                if let Some(old) = slot.borrow_mut().replace(src) {
+                    #[allow(deprecated)]
+                    let _ = old.stop(); // a newer round end's song decoded first
+                }
+            }
+        });
+    }
+
+    pub fn stop_music(&mut self) {
+        if let Some(src) = self.music.borrow_mut().take() {
+            #[allow(deprecated)]
+            let _ = src.stop();
+        }
     }
 
     pub fn cached(&self) -> usize {

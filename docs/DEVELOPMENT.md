@@ -29,6 +29,7 @@ assets/maps/dust2_{crancy,magyar,press}/de_dust2_*.bsp   bhop room maps (texture
 assets/models/items/w_{kevlar,assault}.mdl   floor armor on fy_ maps (cstrike/models)
 assets/models/{players,weapons}/**.mdl         players: terror, leet, arctic, guerilla, urban, gsg9, sas, gign
 assets/sound/{player,weapons}/*.wav
+assets/sound/round_end/{1..18}.mp3            round-end music addon (AMXX "Round End" songs, re-encoded: lame -b 96)
 assets/decals.wad                            bullet holes ({shot1-5}), HE scorch marks ({scorch1,2})
 assets/sprites/muzzleflash{1,2,3}.spr, assets/sprites/wall_puff1.spr   shot effects
 assets/sprites/black_smoke{1-4}.spr          smoke grenade's dark puffs (cstrike/sprites)

@@ -84,7 +84,9 @@ pub mod addons {
     pub const PAINTBALL: u8 = 16;
     /// Hungarian announcer: bomb countdown, first blood, kill streaks, headshot and knife kills (client only).
     pub const SOUNDS: u8 = 32;
-    pub const ALL: u8 = JUMP_PARACHUTE | RESET_SCORE | BUNNYHOP | SPEEDOMETER | PAINTBALL | SOUNDS;
+    /// Round-end music (AMXX "Round End" by OverGame): a song after every round, `/korvegi` toggles it (client only).
+    pub const ROUND_MUSIC: u8 = 64;
+    pub const ALL: u8 = JUMP_PARACHUTE | RESET_SCORE | BUNNYHOP | SPEEDOMETER | PAINTBALL | SOUNDS | ROUND_MUSIC;
 }
 
 /// Addon state of one player.

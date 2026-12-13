@@ -23,9 +23,9 @@ pub const CODE_LEN: usize = 5;
 /// first, and `/rtv` votes among them), and whether the room moves to the next map after each
 /// match. Maps the server didn't load are skipped; a room with none isn't opened.
 pub const PINNED: [(&str, &str, u8, &[&str], bool); 3] = [
-    ("JUTALOM", "[datstrike] Jutalom a nap végén", addons::JUMP_PARACHUTE | addons::RESET_SCORE | addons::SOUNDS, &["", "de_dust2_snow"], true),
-    ("BHOP", "[datstrike] bhop", addons::JUMP_PARACHUTE | addons::RESET_SCORE | addons::BUNNYHOP | addons::SPEEDOMETER | addons::PAINTBALL | addons::SOUNDS, &["", "de_dust2_snow", "de_dust2_crancy", "de_dust2_magyar", "de_dust2_press"], true),
-    ("SNOW", "[datstrike] fy_snow", addons::SOUNDS, &["fy_snow"], false),
+    ("JUTALOM", "[datstrike] Jutalom a nap végén", addons::JUMP_PARACHUTE | addons::RESET_SCORE | addons::SOUNDS | addons::ROUND_MUSIC, &["", "de_dust2_snow"], true),
+    ("BHOP", "[datstrike] bhop", addons::JUMP_PARACHUTE | addons::RESET_SCORE | addons::BUNNYHOP | addons::SPEEDOMETER | addons::PAINTBALL | addons::SOUNDS | addons::ROUND_MUSIC, &["", "de_dust2_snow", "de_dust2_crancy", "de_dust2_magyar", "de_dust2_press"], true),
+    ("SNOW", "[datstrike] fy_snow", addons::SOUNDS | addons::ROUND_MUSIC, &["fy_snow"], false),
 ];
 
 struct Room {
@@ -328,7 +328,7 @@ mod tests {
         for bad in [RoomSettings { max_players: 1, ..s.clone() }, RoomSettings { max_players: 17, ..s.clone() }, RoomSettings { start_money: 799, ..s.clone() }, RoomSettings { start_money: 16001, ..s.clone() }] {
             assert!(r.join(&create("x", bad)).is_err());
         }
-        assert_eq!(r.join(&create("x", RoomSettings { addons: 64, ..s.clone() })).unwrap_err(), "unknown addon");
+        assert_eq!(r.join(&create("x", RoomSettings { addons: 128, ..s.clone() })).unwrap_err(), "unknown addon");
         assert_eq!(r.join(&create("x", RoomSettings { map: "de_aztec".into(), ..s.clone() })).unwrap_err(), "no map de_aztec");
         assert_eq!(r.counts().0, n, "rejected creates make no room");
         let (with, id, _) = r.join(&create("x", RoomSettings { addons: addons::ALL, ..s })).unwrap();
@@ -411,7 +411,7 @@ mod tests {
         let mut r = Rooms::new(two_maps(a), 5);
         let ServerMsg::Rooms { rooms, .. } = r.list() else { panic!() };
         let got: Vec<_> = rooms.iter().map(|i| (i.code.as_str(), i.name.as_str(), i.addons, i.max)).collect();
-        assert_eq!(got, [("JUTALOM", "[datstrike] Jutalom a nap végén", addons::JUMP_PARACHUTE | addons::RESET_SCORE | addons::SOUNDS, 16), ("BHOP", "[datstrike] bhop", PINNED[1].2, 16), ("SNOW", "[datstrike] fy_snow", addons::SOUNDS, 16)]);
+        assert_eq!(got, [("JUTALOM", "[datstrike] Jutalom a nap végén", addons::JUMP_PARACHUTE | addons::RESET_SCORE | addons::SOUNDS | addons::ROUND_MUSIC, 16), ("BHOP", "[datstrike] bhop", PINNED[1].2, 16), ("SNOW", "[datstrike] fy_snow", addons::SOUNDS | addons::ROUND_MUSIC, 16)]);
         let snow_map: Vec<_> = rooms.iter().map(|i| i.map.as_str()).collect();
         assert_eq!(snow_map, ["de_dust2", "de_dust2", "fy_snow"]);
         // fy_snow: a dust2 hello is told the room's map, and a fy_snow hello gets in.

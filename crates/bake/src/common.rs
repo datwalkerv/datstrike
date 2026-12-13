@@ -35,7 +35,7 @@ pub fn build(files: &[SourceFile]) -> Result<(Vec<u8>, Vec<String>), String> {
         }
         let entry = if name.ends_with(".mdl") {
             format!("mdl/{name}")
-        } else if name.ends_with(".wav") {
+        } else if name.ends_with(".wav") || name.ends_with(".mp3") {
             let Some(s) = sound_path(path) else { continue };
             format!("snd/{s}")
         } else {
@@ -48,7 +48,10 @@ pub fn build(files: &[SourceFile]) -> Result<(Vec<u8>, Vec<String>), String> {
             Mdl::parse(d).map_err(|e| format!("{path}: {e}"))?;
             models += 1;
         } else {
-            Wav::parse(d).map_err(|e| format!("{path}: {e}"))?;
+            // MP3s (round-end music) are decoded by the browser.
+            if !entry.ends_with(".mp3") {
+                Wav::parse(d).map_err(|e| format!("{path}: {e}"))?;
+            }
             sounds += 1;
         }
         pak.add(entry, d.clone());

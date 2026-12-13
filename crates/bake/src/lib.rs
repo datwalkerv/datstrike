@@ -29,7 +29,7 @@ pub fn sound_path(p: &str) -> Option<String> {
 
 /// Sounds the client plays by numbered name (`player/pl_step{n}.wav`, see `crates/client`): every
 /// sound whose path starts with one of these prefixes is shipped.
-pub const SOUND_PREFIXES: [&str; 9] = ["player/pl_step", "player/pl_fallpain", "player/die", "player/headshot", "player/bhit_flesh-", "radio/", "items/", "misc/pb", "datstrike/"];
+pub const SOUND_PREFIXES: [&str; 10] = ["player/pl_step", "player/pl_fallpain", "player/die", "player/headshot", "player/bhit_flesh-", "radio/", "items/", "misc/pb", "datstrike/", "round_end/"];
 
 /// The files the game uses, picked from `files` (sorted; first wins on duplicate names):
 /// the player models, every weapon's view, player and world model, the sounds matching [`SOUND_PREFIXES`],
@@ -100,7 +100,7 @@ pub fn used_files(files: &[SourceFile], weapons: &[WeaponDef]) -> Result<Vec<Sou
     }
     for f in sorted {
         let in_dir = sound_path(&f.0).is_some_and(|s| SOUND_PREFIXES.iter().any(|p| s.starts_with(p)) && !sounds.contains(&s));
-        if in_dir && basename(&f.0).ends_with(".wav") {
+        if in_dir && (basename(&f.0).ends_with(".wav") || basename(&f.0).ends_with(".mp3")) {
             out.push(f.clone());
         }
     }

@@ -39,6 +39,13 @@ pub fn kill_clip(involved: bool, first_blood: bool, streak: u32, knife: bool, he
     }
 }
 
+/// The round-end music addon (`addons::ROUND_MUSIC`): the song after a round, from the rounds won so far
+/// (`RoundInfo::score`), so a room's players hear the same one and it moves on each round.
+pub fn round_song(score: [u8; 2]) -> String {
+    const SONGS: u32 = 18;
+    format!("round_end/{}.mp3", (score[0] as u32 + score[1] as u32) % SONGS + 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -53,6 +60,13 @@ mod tests {
         }
         let want: Vec<String> = (1..=10).rev().map(|n| format!("datstrike/{n}.wav")).collect();
         assert_eq!(said, want);
+    }
+
+    #[test]
+    fn round_songs_cycle_through_all_18() {
+        assert_eq!(round_song([0, 0]), "round_end/1.mp3");
+        assert_eq!(round_song([10, 7]), "round_end/18.mp3");
+        assert_eq!(round_song([9, 9]), "round_end/1.mp3");
     }
 
     #[test]

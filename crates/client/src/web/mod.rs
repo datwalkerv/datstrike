@@ -163,6 +163,8 @@ pub struct Engine {
     /// Announcer addon: each player's kills this life, and whether this round had its first kill.
     streaks: std::collections::HashMap<u8, u32>,
     first_blood: bool,
+    /// Round-end music addon: this player's `/korvegi` toggle (on after each page load).
+    round_music: bool,
     /// Seconds left on the hit-confirmation marker.
     hit_marker: f32,
     /// Damage our last shot dealt (all pellets, one tick) and seconds left showing it.
@@ -261,6 +263,7 @@ impl Engine {
             kills: 0,
             streaks: Default::default(),
             first_blood: false,
+            round_music: true,
             headshots: 0,
             hit_marker: 0.0,
             dealt: (0.0, 0.0),
@@ -698,6 +701,15 @@ impl Engine {
 
     /// Send a chat message (key Y: all, key U: `team`).
     pub fn say(&mut self, team: bool, text: String) {
+        // AMXX "Round End": `/korvegi` toggles the music for this player and isn't sent as chat.
+        if self.player.actor.addons.flags & sim::player::addons::ROUND_MUSIC != 0 && text.trim().eq_ignore_ascii_case("/korvegi") {
+            self.round_music = !self.round_music;
+            if let (false, Some(a)) = (self.round_music, &mut self.audio) {
+                a.stop_music();
+            }
+            self.center.push(format!("Sikeresen {} a körvégi zenéket.", if self.round_music { "bekapcsoltad" } else { "kikapcsoltad" }));
+            return;
+        }
         if let Some(net) = &mut self.net {
             net.say(team, &text);
         }
@@ -973,6 +985,9 @@ impl Engine {
                     self.center.push(text.into());
                     if let (Some(r), Some(a)) = (radio, &mut self.audio) {
                         a.play(r, None, 1.0);
+                    }
+                    if let (true, Some(a)) = (self.round_music && self.player.actor.addons.flags & sim::player::addons::ROUND_MUSIC != 0, &mut self.audio) {
+                        a.play_music(&crate::announcer::round_song(net.round.score));
                     }
                 }
                 GameEvent::Item { player, sound } => {
