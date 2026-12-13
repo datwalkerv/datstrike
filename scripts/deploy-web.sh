@@ -6,7 +6,7 @@
 # Usage: scripts/deploy-web.sh [--prod]
 set -eu
 cd "$(dirname "$0")/.."
-for f in assets/baked/de_dust2.pak assets/baked/fy_snow.pak assets/baked/de_dust2_snow.pak assets/baked/common.pak; do
+for f in assets/baked/de_dust2.pak assets/baked/fy_snow.pak assets/baked/de_dust2_snow.pak assets/baked/de_dust2_crancy.pak assets/baked/de_dust2_magyar.pak assets/baked/de_dust2_press.pak assets/baked/common.pak; do
   [ -f "$f" ] || { echo "missing $f: bake the assets first (docs/DEVELOPMENT.md)" >&2; exit 1; }
 done
 scripts/build-wasm.sh

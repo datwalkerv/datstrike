@@ -1,7 +1,7 @@
 //! DatStrike game server: WebSocket transport around the authoritative `Game`.
 //!
 //! Usage: `server [--assets DIR] [--map NAME]... [--bind ADDR]` (env `PORT` overrides the port).
-//! `--map` may repeat (default: de_dust2, fy_snow and de_dust2_snow; the first is a new room's default).
+//! `--map` may repeat (default: de_dust2, fy_snow, de_dust2_snow, de_dust2_crancy, de_dust2_magyar and de_dust2_press; the first is a new room's default).
 //! `DIR` holds the baked `<map>.pak` files and `common.pak` (the Docker image puts them in /srv/datstrike).
 
 mod game;
@@ -235,7 +235,7 @@ async fn main() {
         bind = format!("{}:{port}", bind.rsplit_once(':').map_or("[::]", |(h, _)| h));
     }
     if maps.is_empty() {
-        maps = vec!["de_dust2".into(), "fy_snow".into(), "de_dust2_snow".into()];
+        maps = vec!["de_dust2".into(), "fy_snow".into(), "de_dust2_snow".into(), "de_dust2_crancy".into(), "de_dust2_magyar".into(), "de_dust2_press".into()];
     }
     let models = load_models(Path::new(&assets_dir)).unwrap_or_else(|e| exit(&e));
     let assets: Vec<Assets> = maps

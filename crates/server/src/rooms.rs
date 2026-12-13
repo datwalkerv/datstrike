@@ -24,7 +24,7 @@ pub const CODE_LEN: usize = 5;
 /// match. Maps the server didn't load are skipped; a room with none isn't opened.
 pub const PINNED: [(&str, &str, u8, &[&str], bool); 3] = [
     ("JUTALOM", "[datstrike] Jutalom a nap végén", addons::JUMP_PARACHUTE | addons::RESET_SCORE | addons::SOUNDS, &["", "de_dust2_snow"], true),
-    ("BHOP", "[datstrike] bhop", addons::JUMP_PARACHUTE | addons::RESET_SCORE | addons::BUNNYHOP | addons::SPEEDOMETER | addons::PAINTBALL | addons::SOUNDS, &["", "de_dust2_snow"], false),
+    ("BHOP", "[datstrike] bhop", addons::JUMP_PARACHUTE | addons::RESET_SCORE | addons::BUNNYHOP | addons::SPEEDOMETER | addons::PAINTBALL | addons::SOUNDS, &["", "de_dust2_snow", "de_dust2_crancy", "de_dust2_magyar", "de_dust2_press"], true),
     ("SNOW", "[datstrike] fy_snow", addons::SOUNDS, &["fy_snow"], false),
 ];
 
@@ -369,8 +369,8 @@ mod tests {
                 r.message("JUTALOM", id, ClientMsg::JoinTeam { team: sim::protocol::team::AUTO, skin: 0 });
             }
         }
-        // Rooms that don't rotate never change.
-        assert!(r.rooms["BHOP"].rotation.is_empty());
+        // bhop rotates through its loaded maps too.
+        assert_eq!(r.rooms["BHOP"].rotation, ["de_dust2", "de_dust2_snow"]);
     }
 
     #[test]
@@ -394,8 +394,8 @@ mod tests {
         assert_eq!(told, ids);
         assert_eq!(r.rooms["JUTALOM"].settings.map, "de_dust2_snow");
         assert_eq!(r.rooms["JUTALOM"].game.rtv.maps, ["de_dust2", "de_dust2_snow"], "the next game can vote again");
-        // bhop votes on the same maps but never rotates; fy_snow (one map) says voting is off.
-        assert_eq!((r.rooms["BHOP"].game.rtv.maps.len(), r.rooms["BHOP"].rotation.len()), (2, 0));
+        // bhop votes on and rotates through its loaded maps; fy_snow (one map) says voting is off.
+        assert_eq!((r.rooms["BHOP"].game.rtv.maps.len(), r.rooms["BHOP"].rotation.len()), (2, 2));
         let snow = match hello_room("c", "SNOW") {
             ClientMsg::Hello { version, weapons_hash, name, room, settings, .. } => ClientMsg::Hello { version, map_hash: 3, weapons_hash, name, room, settings },
             _ => unreachable!(),

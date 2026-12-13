@@ -7,7 +7,7 @@ import { GET } from "./api/servers";
 
 const BAKED = fileURLToPath(new URL("../assets/baked", import.meta.url));
 /** The maps the site ships; the first is loaded behind the menu, the others when a room needs them. */
-const MAPS = ["de_dust2", "fy_snow", "de_dust2_snow"] as const;
+const MAPS = ["de_dust2", "fy_snow", "de_dust2_snow", "de_dust2_crancy", "de_dust2_magyar", "de_dust2_press"] as const;
 
 // `virtual:game-data` exports the pak URLs (`commonUrl`, and `mapUrls` by map name). Dev: the plain paks from assets/baked via /dev-assets.
 // Build: zstd-compressed copies with content-hashed names (cached forever; see vercel.json).

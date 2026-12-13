@@ -25,6 +25,7 @@ assets/gfx/env/{des,snow,snowlake_}{up,dn,lf,rt,ft,bk}.tga   skyboxes (de_dust2,
 assets/maps/dust2/de_dust2.{bsp,nav,res,txt}
 assets/maps/fy_snow/fy_snow.bsp              the fy_snow room's map (textures embedded, plus halflife.wad)
 assets/maps/dust2_snow/de_dust2_snow.bsp     the Jutalom room's second map (textures embedded)
+assets/maps/dust2_{crancy,magyar,press}/de_dust2_*.bsp   bhop room maps (textures from the stock cstrike WADs incl. cs_bdog.wad, plus de_roid.wad; magyar's night sky in gfx/env)
 assets/models/items/w_{kevlar,assault}.mdl   floor armor on fy_ maps (cstrike/models)
 assets/models/{players,weapons}/**.mdl         players: terror, leet, arctic, guerilla, urban, gsg9, sas, gign
 assets/sound/{player,weapons}/*.wav
@@ -54,11 +55,14 @@ cargo run -p bake -- inventory assets -o docs/ASSETS.md  # regenerate the asset 
 cargo run -p bake -- pak assets assets/maps/dust2/de_dust2.bsp -o assets/baked/de_dust2.pak
 cargo run -p bake -- pak assets assets/maps/fy_snow/fy_snow.bsp -o assets/baked/fy_snow.pak
 cargo run -p bake -- pak assets assets/maps/dust2_snow/de_dust2_snow.bsp -o assets/baked/de_dust2_snow.pak
+cargo run -p bake -- pak assets assets/maps/dust2_crancy/de_dust2_crancy.bsp -o assets/baked/de_dust2_crancy.pak
+cargo run -p bake -- pak assets assets/maps/dust2_magyar/de_dust2_magyar.bsp -o assets/baked/de_dust2_magyar.pak
+cargo run -p bake -- pak assets assets/maps/dust2_press/de_dust2_press.bsp -o assets/baked/de_dust2_press.pak
 scripts/build-wasm.sh            # release build into web/src/wasm (use --dev for a faster debug build)
 cd web && pnpm install && pnpm dev   # http://localhost:5173  (add ?renderer=webgl2 to force the fallback)
 
 # Multiplayer (needs assets/baked/common.pak too: cargo run -p bake -- common assets -o assets/baked/common.pak)
-cargo run -p server --release -- --assets assets/baked   # ws://[::]:27015 (IPv6 + IPv4); --map NAME (repeatable; default de_dust2 + fy_snow + de_dust2_snow), --bind ADDR, env PORT
+cargo run -p server --release -- --assets assets/baked   # ws://[::]:27015 (IPv6 + IPv4); --map NAME (repeatable; default de_dust2 + fy_snow + de_dust2_snow + de_dust2_crancy + de_dust2_magyar + de_dust2_press), --bind ADDR, env PORT
 # then open http://localhost:5173: Create room in one tab, and in another open the invite link
 # (http://localhost:5173/?room=CODE) or type the code. ?play starts the offline sandbox (dev only).
 ```
@@ -210,6 +214,9 @@ The server and the site deploy separately. Assets never go to git: both deploys 
 cargo run -p bake --release -- pak assets assets/maps/dust2/de_dust2.bsp -o assets/baked/de_dust2.pak
 cargo run -p bake --release -- pak assets assets/maps/fy_snow/fy_snow.bsp -o assets/baked/fy_snow.pak
 cargo run -p bake --release -- pak assets assets/maps/dust2_snow/de_dust2_snow.bsp -o assets/baked/de_dust2_snow.pak
+cargo run -p bake --release -- pak assets assets/maps/dust2_crancy/de_dust2_crancy.bsp -o assets/baked/de_dust2_crancy.pak
+cargo run -p bake --release -- pak assets assets/maps/dust2_magyar/de_dust2_magyar.bsp -o assets/baked/de_dust2_magyar.pak
+cargo run -p bake --release -- pak assets assets/maps/dust2_press/de_dust2_press.bsp -o assets/baked/de_dust2_press.pak
 cargo run -p bake --release -- common assets -o assets/baked/common.pak
 
 # 2. Game server on Fly.io (image = server binary + the two paks)
