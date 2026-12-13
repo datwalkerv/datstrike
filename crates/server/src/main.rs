@@ -1,7 +1,7 @@
 //! DatStrike game server: WebSocket transport around the authoritative `Game`.
 //!
 //! Usage: `server [--assets DIR] [--map NAME]... [--bind ADDR]` (env `PORT` overrides the port).
-//! `--map` may repeat (default: de_dust2 and fy_snow; the first is a new room's default).
+//! `--map` may repeat (default: de_dust2, fy_snow and de_dust2_snow; the first is a new room's default).
 //! `DIR` holds the baked `<map>.pak` files and `common.pak` (the Docker image puts them in /srv/datstrike).
 
 mod game;
@@ -234,7 +234,7 @@ async fn main() {
         bind = format!("{}:{port}", bind.rsplit_once(':').map_or("[::]", |(h, _)| h));
     }
     if maps.is_empty() {
-        maps = vec!["de_dust2".into(), "fy_snow".into()];
+        maps = vec!["de_dust2".into(), "fy_snow".into(), "de_dust2_snow".into()];
     }
     let models = load_models(Path::new(&assets_dir)).unwrap_or_else(|e| exit(&e));
     let assets: Vec<Assets> = maps
@@ -323,7 +323,9 @@ async fn main() {
         rooms.tick(|room, id, msg| {
             let Some(&c) = by_player.get(&(room.to_string(), id)) else { return };
             let Some(conn) = conns.get(&c) else { return };
+            let close = matches!(msg, ServerMsg::Reject { .. }); // a room's map change
             match conn.out.try_send(msg.encode()) {
+                Ok(()) if close => drop_conns.push(c),
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     println!("conn {c}: dropped, not keeping up");

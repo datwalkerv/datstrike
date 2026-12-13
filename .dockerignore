@@ -6,5 +6,6 @@
 !data/
 !assets/baked/de_dust2.pak
 !assets/baked/fy_snow.pak
+!assets/baked/de_dust2_snow.pak
 !assets/baked/common.pak
 **/target

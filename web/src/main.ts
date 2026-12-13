@@ -340,8 +340,11 @@ $<HTMLFormElement>("join-room").onsubmit = (e) => {
 };
 $("room-code").oninput = (e) => (e.target as HTMLInputElement).setCustomValidity("");
 
+/** The room we're playing in (kept after the server closes us, for a map change). */
+let joinedRoom = "";
 /** Show the room code and invite buttons once the server has welcomed us. */
 function showInvite(server: string, room: string) {
+  joinedRoom = room;
   for (const el of document.querySelectorAll<HTMLElement>(".room-code")) el.textContent = room;
   for (const el of document.querySelectorAll<HTMLElement>(".invite")) el.hidden = false;
   $("scoreboard-room").textContent = `Room ${room}`;
@@ -715,6 +718,12 @@ async function startGame(server: string | null, room = "", create?: RoomSettings
       let retired = false;
       const c = connect(engine, server, settings.name, room, create, (msg) => {
         if (retired) return;
+        // The room moved to another map after its match: reload into it (the join loads the map).
+        if (game?.ws && joinedRoom && engine.net_reject_map()) {
+          quitting = true;
+          location.href = inviteLink(server, joinedRoom);
+          return;
+        }
         if (input.locked) document.exitPointerLock();
         fail(msg);
       });

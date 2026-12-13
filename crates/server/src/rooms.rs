@@ -7,7 +7,7 @@ use crate::game::{clean_name, Assets, Game};
 use crate::rules::{MAX_MONEY, START_MONEY};
 use sim::player::addons;
 use sim::pmove::TICK_RATE;
-use sim::protocol::{ClientMsg, RoomInfo, RoomSettings, ServerMsg};
+use sim::protocol::{phase, ClientMsg, RoomInfo, RoomSettings, ServerMsg};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -19,12 +19,13 @@ pub const EMPTY_ROOM_TICKS: u32 = 60 * TICK_RATE;
 const CODE_CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 pub const CODE_LEN: usize = 5;
 /// The always-open rooms, listed in this order: code (not 5 characters, so a generated code
-/// never takes it), name, addons, map (empty: the server's first map). A room whose map the
-/// server didn't load isn't opened.
-pub const PINNED: [(&str, &str, u8, &str); 3] = [
-    ("JUTALOM", "[datstrike] Jutalom a nap végén", addons::JUMP_PARACHUTE | addons::RESET_SCORE | addons::SOUNDS, ""),
-    ("BHOP", "[datstrike] bhop", addons::JUMP_PARACHUTE | addons::RESET_SCORE | addons::BUNNYHOP | addons::SPEEDOMETER | addons::PAINTBALL | addons::SOUNDS, ""),
-    ("SNOW", "[datstrike] fy_snow", addons::SOUNDS, "fy_snow"),
+/// never takes it), name, addons, maps (empty: the server's first map). With more than one map
+/// the room moves to the next one after each match. Maps the server didn't load are skipped; a
+/// room with none isn't opened.
+pub const PINNED: [(&str, &str, u8, &[&str]); 3] = [
+    ("JUTALOM", "[datstrike] Jutalom a nap végén", addons::JUMP_PARACHUTE | addons::RESET_SCORE | addons::SOUNDS, &["", "de_dust2_snow"]),
+    ("BHOP", "[datstrike] bhop", addons::JUMP_PARACHUTE | addons::RESET_SCORE | addons::BUNNYHOP | addons::SPEEDOMETER | addons::PAINTBALL | addons::SOUNDS, &[""]),
+    ("SNOW", "[datstrike] fy_snow", addons::SOUNDS, &["fy_snow"]),
 ];
 
 struct Room {
@@ -33,6 +34,8 @@ struct Room {
     settings: RoomSettings,
     /// Never expires; listed first.
     pinned: bool,
+    /// Maps played in turn, one per match (empty or one: the map never changes).
+    rotation: Vec<String>,
 }
 
 pub struct Rooms {
@@ -51,13 +54,13 @@ impl Rooms {
         let default_map = maps.first().expect("at least one map").map.clone();
         let maps = maps.into_iter().map(|a| (a.map.clone(), Rc::new(a))).collect();
         let mut r = Rooms { maps, default_map, rooms: BTreeMap::new(), rng: seed | 1 };
-        for (code, name, addons, map) in PINNED {
-            let map = if map.is_empty() { r.default_map.clone() } else { map.to_string() };
-            let Some(assets) = r.maps.get(&map).cloned() else { continue };
-            let settings = RoomSettings { name: name.into(), map, addons, ..RoomSettings::default() };
-            let mut game = Game::new(assets);
+        for (code, name, addons, maps) in PINNED {
+            let rotation: Vec<String> = maps.iter().map(|m| if m.is_empty() { r.default_map.clone() } else { m.to_string() }).filter(|m| r.maps.contains_key(m)).collect();
+            let Some(map) = rotation.first().cloned() else { continue };
+            let settings = RoomSettings { name: name.into(), map: map.clone(), addons, ..RoomSettings::default() };
+            let mut game = Game::new(r.maps[&map].clone());
             game.addons = settings.addons;
-            r.rooms.insert(code.into(), Room { game, empty_ticks: 0, settings, pinned: true });
+            r.rooms.insert(code.into(), Room { game, empty_ticks: 0, settings, pinned: true, rotation });
         }
         r
     }
@@ -113,7 +116,7 @@ impl Rooms {
             // Only a successful join creates the room: bad hellos can't fill the server.
             let joined = game.join(hello)?;
             let code = self.new_code();
-            self.rooms.insert(code.clone(), Room { game, empty_ticks: 0, settings, pinned: false });
+            self.rooms.insert(code.clone(), Room { game, empty_ticks: 0, settings, pinned: false, rotation: Vec::new() });
             (code, joined)
         } else {
             let r = self.rooms.get_mut(room).ok_or_else(|| format!("no room {room}"))?;
@@ -155,15 +158,29 @@ impl Rooms {
     }
 
     /// Advance every room one tick; `send(room, player, msg)` gets each outgoing message.
+    /// A room whose match ended moves to its rotation's next map: a new game, and every player
+    /// gets `Reject { map }` (the caller closes them; the client loads the map and joins again).
     pub fn tick(&mut self, mut send: impl FnMut(&str, u8, ServerMsg)) {
+        let maps = &self.maps;
         self.rooms.retain(|code, r| {
             if r.game.player_count() == 0 {
                 r.empty_ticks = r.empty_ticks.saturating_add(1); // the pinned room stays empty for good
                 return r.pinned || r.empty_ticks < EMPTY_ROOM_TICKS;
             }
             r.empty_ticks = 0;
+            let was_over = r.game.phase() == phase::MATCH_END;
             for (id, m) in r.game.tick() {
                 send(code, id, m);
+            }
+            if was_over && r.game.phase() != phase::MATCH_END && r.rotation.len() > 1 {
+                let i = r.rotation.iter().position(|m| *m == r.settings.map).map_or(0, |i| (i + 1) % r.rotation.len());
+                let map = r.rotation[i].clone();
+                let mut game = Game::new(maps[&map].clone());
+                (game.addons, game.start_money) = (r.game.addons, r.game.start_money);
+                for id in r.game.player_ids() {
+                    send(code, id, ServerMsg::Reject { reason: "map change".into(), map: map.clone() });
+                }
+                (r.game, r.settings.map) = (game, map);
             }
             true
         });
@@ -309,6 +326,39 @@ mod tests {
             _ => None,
         });
         assert_eq!(flags, Some(addons::ALL), "a room's addons reach its players");
+    }
+
+    #[test]
+    fn jutalom_moves_to_the_next_map_after_each_match() {
+        let Some(a) = assets() else { return };
+        let mut maps = two_maps(a);
+        maps[1].map = "de_dust2_snow".into(); // the copy stands in for de_dust2_snow
+        let mut r = Rooms::new(maps, 9);
+        let ids: Vec<u8> = ["a", "b"].iter().map(|n| r.join(&hello_room(n, "JUTALOM")).unwrap().1).collect();
+        for &id in &ids {
+            r.message("JUTALOM", id, ClientMsg::JoinTeam { team: sim::protocol::team::AUTO, skin: 0 });
+        }
+        let map_of = |r: &Rooms| r.rooms["JUTALOM"].settings.map.clone();
+        for want in ["de_dust2_snow", "de_dust2"] {
+            r.rooms.get_mut("JUTALOM").unwrap().game.end_match();
+            let out = ticks(&mut r, 3);
+            let told: Vec<u8> = out.iter().filter(|(c, _, m)| c == "JUTALOM" && matches!(m, ServerMsg::Reject { map, .. } if map == want)).map(|(_, id, _)| *id).collect();
+            assert_eq!(told, ids, "every player is sent to {want}");
+            assert_eq!(map_of(&r), want);
+            assert_eq!(r.rooms["JUTALOM"].game.player_count(), 0, "they join the new game again");
+            for n in ["a", "b"] {
+                let hello = match hello_room(n, "JUTALOM") {
+                    ClientMsg::Hello { version, weapons_hash, name, room, settings, .. } => ClientMsg::Hello { version, map_hash: r.maps[want].map_hash, weapons_hash, name, room, settings },
+                    _ => unreachable!(),
+                };
+                r.join(&hello).unwrap();
+            }
+            for &id in &ids {
+                r.message("JUTALOM", id, ClientMsg::JoinTeam { team: sim::protocol::team::AUTO, skin: 0 });
+            }
+        }
+        // Rooms with one map never change.
+        assert_eq!(r.rooms["BHOP"].rotation.len(), 1);
     }
 
     #[test]

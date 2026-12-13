@@ -10,7 +10,7 @@ RUN cargo build -p server --release --locked
 FROM debian:bookworm-slim
 RUN useradd --system --uid 10001 datstrike
 COPY --from=build /src/target/release/server /usr/local/bin/datstrike-server
-COPY assets/baked/de_dust2.pak assets/baked/fy_snow.pak assets/baked/common.pak /srv/datstrike/
+COPY assets/baked/de_dust2.pak assets/baked/fy_snow.pak assets/baked/de_dust2_snow.pak assets/baked/common.pak /srv/datstrike/
 USER datstrike
 EXPOSE 27015
 CMD ["datstrike-server", "--assets", "/srv/datstrike"]

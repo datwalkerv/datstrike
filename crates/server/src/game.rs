@@ -424,6 +424,16 @@ impl Game {
         Some(ServerMsg::Team { team: want, refused: false })
     }
 
+    /// Jump to the final scoreboard, ending next tick (tests of what follows a match).
+    #[cfg(test)]
+    pub fn end_match(&mut self) {
+        (self.rules.phase, self.rules.ends_at) = (sim::protocol::phase::MATCH_END, self.tick + 1);
+    }
+
+    pub fn player_ids(&self) -> Vec<u8> {
+        self.players.keys().copied().collect()
+    }
+
     pub fn leave(&mut self, id: u8) {
         self.players.remove(&id);
     }
