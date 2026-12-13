@@ -15,6 +15,7 @@ const FORMATS = [
   "\x01*DEAD*(Terrorist) \x03%s1\x01 :  %s2",
   "\x01(Spectator) \x03%s1\x01 :  %s2",
   "\x02%s1 (RADIO): %s2", // Game_radio
+  "%s2", // a server announcement (sim::protocol::chat::SERVER)
 ];
 /** GoldSrc con_color default "255 180 30". */
 const DEFAULT = "rgb(255 180 30)";

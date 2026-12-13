@@ -683,6 +683,19 @@ impl Engine {
         std::mem::take(&mut self.chat)
     }
 
+    /// A map vote that just opened, as JSON `{"maps": [...], "seconds": n}`, or empty.
+    pub fn net_take_vote(&mut self) -> String {
+        let Some((maps, seconds)) = self.net.as_mut().and_then(|n| n.take_vote()) else { return String::new() };
+        serde_json::json!({ "maps": maps, "seconds": seconds }).to_string()
+    }
+
+    /// Vote for the map at `choice` in the open vote.
+    pub fn vote(&mut self, choice: u8) {
+        if let Some(net) = &mut self.net {
+            net.vote(choice);
+        }
+    }
+
     /// Send a chat message (key Y: all, key U: `team`).
     pub fn say(&mut self, team: bool, text: String) {
         if let Some(net) = &mut self.net {

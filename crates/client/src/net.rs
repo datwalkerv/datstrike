@@ -52,6 +52,8 @@ pub struct Net {
     pub round: RoundInfo,
     /// The room's map, when the server refused us for bringing another one.
     pub reject_map: String,
+    /// A map vote just opened (`ServerMsg::MapVote`: maps, seconds), not yet shown.
+    vote: Option<(Vec<String>, u8)>,
 }
 
 impl Net {
@@ -79,6 +81,7 @@ impl Net {
             chat: Vec::new(),
             round: RoundInfo::default(),
             reject_map: String::new(),
+            vote: None,
         }
     }
 
@@ -113,6 +116,7 @@ impl Net {
             ServerMsg::Notice { text } => self.notices.push(text),
             ServerMsg::Rooms { .. } => {}
             ServerMsg::Chat { format, team, name, text } => self.chat.push((format, team, name, text)),
+            ServerMsg::MapVote { maps, seconds } => self.vote = Some((maps, seconds)),
         }
         Ok(())
     }
@@ -202,6 +206,15 @@ impl Net {
 
     pub fn take_chat(&mut self) -> Vec<(u8, u8, String, String)> {
         std::mem::take(&mut self.chat)
+    }
+
+    pub fn take_vote(&mut self) -> Option<(Vec<String>, u8)> {
+        self.vote.take()
+    }
+
+    /// A map vote choice (index into the vote's maps).
+    pub fn vote(&mut self, choice: u8) {
+        self.outgoing.push(ClientMsg::Vote { choice }.encode());
     }
 
     /// Chat (CS `say`, or `say_team` when `team`).

@@ -340,28 +340,50 @@ $<HTMLFormElement>("join-room").onsubmit = (e) => {
 };
 $("room-code").oninput = (e) => (e.target as HTMLInputElement).setCustomValidity("");
 
-// H: the hand menu (CS cl_righthand), drawn like a CS 1.6 / AMXX HUD text menu.
-const handMenu = $<HTMLDivElement>("hand-menu");
-function toggleHandMenu() {
-  if ((handMenu.hidden = !handMenu.hidden)) return;
-  const item = (n: number, label: string, current: boolean) => {
+// CS 1.6 / AMXX HUD text menus (H hand menu, /rtv map vote): digits pick while one is open.
+const textMenu = $<HTMLDivElement>("textmenu");
+let shownMenu: { id: string; pick: (n: number) => void } | null = null;
+let menuTimer = 0;
+/** `items`: [label, greyed out]. `onPick` gets 1..n, or 0 when `exit` adds "0. Exit"; other
+ * digits are ignored. `seconds` > 0 closes it by itself. */
+function openMenu(id: string, title: string, items: [string, boolean][], onPick: (n: number) => void, exit: boolean, seconds = 0) {
+  const line = (n: number, label: string, off: boolean) => {
     const el = document.createElement("div");
     el.textContent = `${n}. ${label}`;
-    if (current) el.className = "off";
+    if (off) el.className = "off";
     return el;
   };
-  const title = document.createElement("b");
-  title.textContent = "Choose your hand";
-  handMenu.replaceChildren(title, item(1, "Right hand", !settings.leftHand), item(2, "Left hand", settings.leftHand), document.createElement("br"), item(0, "Exit", false));
+  const head = document.createElement("b");
+  head.textContent = title;
+  textMenu.replaceChildren(head, ...items.map(([label, off], i) => line(i + 1, label, off)), ...(exit ? [document.createElement("br"), line(0, "Exit", false)] : []));
+  textMenu.setAttribute("aria-label", title);
+  textMenu.hidden = false;
+  clearTimeout(menuTimer);
+  if (seconds > 0) menuTimer = setTimeout(closeMenu, seconds * 1000);
+  shownMenu = {
+    id,
+    pick: (n) => {
+      if (n === 0 ? !exit : n > items.length) return;
+      closeMenu();
+      onPick(n);
+    },
+  };
 }
-/** A digit while the hand menu is open: 1 right, 2 left, 0 exit; others are ignored. */
-function pickHand(n: number) {
-  if (n === 1 || n === 2) {
+function closeMenu() {
+  textMenu.hidden = true;
+  shownMenu = null;
+  clearTimeout(menuTimer);
+}
+/** H: the hand menu (CS cl_righthand). */
+function toggleHandMenu() {
+  if (shownMenu?.id === "hand") return closeMenu();
+  const pick = (n: number) => {
+    if (n === 0) return;
     settings.leftHand = n === 2;
     config.save(settings);
     applySettings();
-  }
-  if (n <= 2) handMenu.hidden = true;
+  };
+  openMenu("hand", "Choose your hand", [["Right hand", !settings.leftHand], ["Left hand", settings.leftHand]], pick, true);
 }
 
 /** The room we're playing in (kept after the server closes us, for a map change). */
@@ -921,7 +943,8 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
   // A click while the mouse is locked would otherwise take the focus away from the text box.
   chat.input.addEventListener("blur", () => chat.team !== null && input.locked && setTimeout(() => chat.input.focus()));
   document.addEventListener("pointerlockchange", () => {
-    if (!input.locked) (chat.close(), (handMenu.hidden = true));
+    if (!input.locked) chat.close();
+    if (!input.locked && shownMenu?.id === "hand") closeMenu(); // a vote stays open through the pause
     if (input.locked) show(null);
     else if (current === "game") (show("pause"), (pausedAt = performance.now()));
   });
@@ -930,7 +953,7 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
     if (e.code === "KeyV" && input.locked) engine.set_noclip(!engine.noclip());
     const slot = /^Digit([0-9])$/.exec(e.code);
     if (e.code === "KeyH" && input.locked && !e.repeat) toggleHandMenu();
-    if (slot && input.locked && !handMenu.hidden) pickHand(Number(slot[1]));
+    if (slot && input.locked && shownMenu) shownMenu.pick(Number(slot[1]));
     else if (slot && input.locked && Number(slot[1]) >= 1 && Number(slot[1]) <= 5) engine.select_slot(Number(slot[1]));
     if (e.code === "KeyB" && input.locked && server && engine.round_state()[6]) openBuyMenu();
     if (e.code === "KeyG" && input.locked) engine.drop_weapon();
@@ -992,6 +1015,11 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
     if (engine.net_take_team_refused()) openTeamMenu("That team is full: pick the other one or Auto-Select.");
     for (const k of engine.take_feed()) hudView.pushKill(JSON.parse(k) as KillEntry);
     for (const c of engine.take_chat()) chat.push(JSON.parse(c) as ChatLine, now);
+    const vote = engine.net_take_vote();
+    if (vote) {
+      const { maps, seconds } = JSON.parse(vote) as { maps: string[]; seconds: number };
+      openMenu("vote", "Choose the next map", maps.map((m): [string, boolean] => [m, false]), (n) => engine.vote(n - 1), false, seconds);
+    }
     chat.update(now);
     if (ws?.readyState === WebSocket.OPEN) for (const m of engine.net_take()) ws.send(m);
     if (!roomShown && server && engine.net_room()) {

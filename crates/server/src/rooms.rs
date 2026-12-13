@@ -19,13 +19,13 @@ pub const EMPTY_ROOM_TICKS: u32 = 60 * TICK_RATE;
 const CODE_CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 pub const CODE_LEN: usize = 5;
 /// The always-open rooms, listed in this order: code (not 5 characters, so a generated code
-/// never takes it), name, addons, maps (empty: the server's first map). With more than one map
-/// the room moves to the next one after each match. Maps the server didn't load are skipped; a
-/// room with none isn't opened.
-pub const PINNED: [(&str, &str, u8, &[&str]); 3] = [
-    ("JUTALOM", "[datstrike] Jutalom a nap végén", addons::JUMP_PARACHUTE | addons::RESET_SCORE | addons::SOUNDS, &["", "de_dust2_snow"]),
-    ("BHOP", "[datstrike] bhop", addons::JUMP_PARACHUTE | addons::RESET_SCORE | addons::BUNNYHOP | addons::SPEEDOMETER | addons::PAINTBALL | addons::SOUNDS, &[""]),
-    ("SNOW", "[datstrike] fy_snow", addons::SOUNDS, &["fy_snow"]),
+/// never takes it), name, addons, maps (empty: the server's first map; the first is played
+/// first, and `/rtv` votes among them), and whether the room moves to the next map after each
+/// match. Maps the server didn't load are skipped; a room with none isn't opened.
+pub const PINNED: [(&str, &str, u8, &[&str], bool); 3] = [
+    ("JUTALOM", "[datstrike] Jutalom a nap végén", addons::JUMP_PARACHUTE | addons::RESET_SCORE | addons::SOUNDS, &["", "de_dust2_snow"], true),
+    ("BHOP", "[datstrike] bhop", addons::JUMP_PARACHUTE | addons::RESET_SCORE | addons::BUNNYHOP | addons::SPEEDOMETER | addons::PAINTBALL | addons::SOUNDS, &["", "de_dust2_snow"], false),
+    ("SNOW", "[datstrike] fy_snow", addons::SOUNDS, &["fy_snow"], false),
 ];
 
 struct Room {
@@ -54,12 +54,14 @@ impl Rooms {
         let default_map = maps.first().expect("at least one map").map.clone();
         let maps = maps.into_iter().map(|a| (a.map.clone(), Rc::new(a))).collect();
         let mut r = Rooms { maps, default_map, rooms: BTreeMap::new(), rng: seed | 1 };
-        for (code, name, addons, maps) in PINNED {
-            let rotation: Vec<String> = maps.iter().map(|m| if m.is_empty() { r.default_map.clone() } else { m.to_string() }).filter(|m| r.maps.contains_key(m)).collect();
-            let Some(map) = rotation.first().cloned() else { continue };
+        for (code, name, addons, maps, rotate) in PINNED {
+            let list: Vec<String> = maps.iter().map(|m| if m.is_empty() { r.default_map.clone() } else { m.to_string() }).filter(|m| r.maps.contains_key(m)).collect();
+            let Some(map) = list.first().cloned() else { continue };
             let settings = RoomSettings { name: name.into(), map: map.clone(), addons, ..RoomSettings::default() };
             let mut game = Game::new(r.maps[&map].clone());
             game.addons = settings.addons;
+            game.rtv.maps = list.clone(); // /rtv offers the room's own maps
+            let rotation = if rotate { list } else { Vec::new() };
             r.rooms.insert(code.into(), Room { game, empty_ticks: 0, settings, pinned: true, rotation });
         }
         r
@@ -113,6 +115,7 @@ impl Rooms {
             let mut game = Game::new(self.maps[&settings.map].clone());
             game.start_money = settings.start_money as u32;
             game.addons = settings.addons;
+            game.rtv.maps = self.maps.keys().cloned().collect(); // /rtv offers every map
             // Only a successful join creates the room: bad hellos can't fill the server.
             let joined = game.join(hello)?;
             let code = self.new_code();
@@ -158,8 +161,8 @@ impl Rooms {
     }
 
     /// Advance every room one tick; `send(room, player, msg)` gets each outgoing message.
-    /// A room whose match ended moves to its rotation's next map: a new game, and every player
-    /// gets `Reject { map }` (the caller closes them; the client loads the map and joins again).
+    /// A room moves to another map when a /rtv vote picks one, or (rotating pinned rooms) after
+    /// each match: see `switch_map`.
     pub fn tick(&mut self, mut send: impl FnMut(&str, u8, ServerMsg)) {
         let maps = &self.maps;
         self.rooms.retain(|code, r| {
@@ -172,15 +175,12 @@ impl Rooms {
             for (id, m) in r.game.tick() {
                 send(code, id, m);
             }
-            if was_over && r.game.phase() != phase::MATCH_END && r.rotation.len() > 1 {
+            if let Some(map) = r.game.change_map.take().filter(|m| maps.contains_key(m)) {
+                switch_map(maps, code, r, map, &mut send); // a /rtv vote's winner
+            } else if was_over && r.game.phase() != phase::MATCH_END && r.rotation.len() > 1 {
                 let i = r.rotation.iter().position(|m| *m == r.settings.map).map_or(0, |i| (i + 1) % r.rotation.len());
                 let map = r.rotation[i].clone();
-                let mut game = Game::new(maps[&map].clone());
-                (game.addons, game.start_money) = (r.game.addons, r.game.start_money);
-                for id in r.game.player_ids() {
-                    send(code, id, ServerMsg::Reject { reason: "map change".into(), map: map.clone() });
-                }
-                (r.game, r.settings.map) = (game, map);
+                switch_map(maps, code, r, map, &mut send);
             }
             true
         });
@@ -201,6 +201,18 @@ impl Rooms {
     pub fn counts(&self) -> (usize, usize) {
         (self.rooms.len(), self.rooms.values().map(|r| r.game.player_count()).sum())
     }
+}
+
+/// Move room `code` to `map`: a new game with the same settings, and every player gets
+/// `Reject { map }` (the caller closes them; the client loads the map and joins again).
+fn switch_map(maps: &BTreeMap<String, Rc<Assets>>, code: &str, r: &mut Room, map: String, send: &mut impl FnMut(&str, u8, ServerMsg)) {
+    let mut game = Game::new(maps[&map].clone());
+    (game.addons, game.start_money) = (r.game.addons, r.game.start_money);
+    game.rtv.maps = std::mem::take(&mut r.game.rtv.maps);
+    for id in r.game.player_ids() {
+        send(code, id, ServerMsg::Reject { reason: "map change".into(), map: map.clone() });
+    }
+    (r.game, r.settings.map) = (game, map);
 }
 
 #[cfg(test)]
@@ -357,8 +369,40 @@ mod tests {
                 r.message("JUTALOM", id, ClientMsg::JoinTeam { team: sim::protocol::team::AUTO, skin: 0 });
             }
         }
-        // Rooms with one map never change.
-        assert_eq!(r.rooms["BHOP"].rotation.len(), 1);
+        // Rooms that don't rotate never change.
+        assert!(r.rooms["BHOP"].rotation.is_empty());
+    }
+
+    #[test]
+    fn rock_the_vote_changes_the_map_and_is_off_on_one_map_rooms() {
+        use sim::protocol::SNAPSHOT_EVERY;
+        let Some(a) = assets() else { return };
+        let mut maps = two_maps(a);
+        let mut dust2_snow = assets().expect("loaded once already");
+        (dust2_snow.map, dust2_snow.map_hash) = ("de_dust2_snow".into(), 4);
+        maps.push(dust2_snow);
+        let mut r = Rooms::new(maps, 11);
+        let ids: Vec<u8> = ["a", "b"].iter().map(|n| r.join(&hello_room(n, "JUTALOM")).unwrap().1).collect();
+        for &id in &ids {
+            r.message("JUTALOM", id, ClientMsg::Say { team: false, text: "/rtv".into() });
+        }
+        let menus = ticks(&mut r, SNAPSHOT_EVERY).into_iter().filter(|(_, _, m)| matches!(m, ServerMsg::MapVote { maps, seconds: 10 } if maps == &["de_dust2", "de_dust2_snow"])).count();
+        assert_eq!(menus, 2, "both players get the vote menu");
+        r.message("JUTALOM", ids[0], ClientMsg::Vote { choice: 1 });
+        let out = ticks(&mut r, 10 * TICK_RATE);
+        let told: Vec<u8> = out.iter().filter(|(c, _, m)| c == "JUTALOM" && matches!(m, ServerMsg::Reject { map, .. } if map == "de_dust2_snow")).map(|(_, id, _)| *id).collect();
+        assert_eq!(told, ids);
+        assert_eq!(r.rooms["JUTALOM"].settings.map, "de_dust2_snow");
+        assert_eq!(r.rooms["JUTALOM"].game.rtv.maps, ["de_dust2", "de_dust2_snow"], "the next game can vote again");
+        // bhop votes on the same maps but never rotates; fy_snow (one map) says voting is off.
+        assert_eq!((r.rooms["BHOP"].game.rtv.maps.len(), r.rooms["BHOP"].rotation.len()), (2, 0));
+        let snow = match hello_room("c", "SNOW") {
+            ClientMsg::Hello { version, weapons_hash, name, room, settings, .. } => ClientMsg::Hello { version, map_hash: 3, weapons_hash, name, room, settings },
+            _ => unreachable!(),
+        };
+        let (_, c, _) = r.join(&snow).unwrap();
+        r.message("SNOW", c, ClientMsg::Say { team: false, text: "RTV".into() });
+        assert!(ticks(&mut r, SNAPSHOT_EVERY).iter().any(|(code, _, m)| code == "SNOW" && matches!(m, ServerMsg::Notice { text } if text.contains("off"))));
     }
 
     #[test]
@@ -378,12 +422,12 @@ mod tests {
         assert!(r.join(&hello_room("d", "SNOW")).is_err());
         assert_eq!(r.map_for(&hello_room("d", "SNOW")), "fy_snow");
         assert_eq!(r.map_for(&hello_room("d", "BHOP")), "", "the hello's own map");
-        for (code, _, _, _) in PINNED {
+        for (code, ..) in PINNED {
             let (code, id, _) = r.join(&if code == "SNOW" { snow("a") } else { hello_room("a", code) }).unwrap();
             r.leave(&code, id);
         }
         ticks(&mut r, EMPTY_ROOM_TICKS * 2);
-        for (code, _, _, _) in PINNED {
+        for (code, ..) in PINNED {
             assert!(r.join(&if code == "SNOW" { snow("b") } else { hello_room("b", code) }).is_ok(), "{code} never expires");
         }
         // Only dust2 loaded: no fy_snow room.

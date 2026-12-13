@@ -12,6 +12,7 @@ use crate::rules::{Action, Rules, BUY_TICKS, KILL_REWARD, MAX_MONEY, START_MONEY
 use sim::protocol::{buy, chat, end, item_sound, phase, team, ClientMsg, GameEvent, ItemSnap, PlayerSnap, KEVLAR_ITEM, MAX_ITEMS, SHIELD_ITEM, SUIT_ITEM, RoundInfo, ScoreEntry, ServerMsg, Snapshot, MAX_NAME, MAX_PLAYERS, SKINS, SNAPSHOT_EVERY, VERSION};
 use sim::trace::{Collide, Hull};
 use sim::weapons::{anim_ext, slot, Ammo, GrenadeKind, WeaponDef, GRENADE_FUSE, SHIELD_PRICE};
+use crate::vote::{Rock, Rtv, VOTE_SECONDS};
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
@@ -273,6 +274,10 @@ pub struct Game {
     pub start_money: u32,
     /// Room addons (`sim::player::addons`), given to every spawned player.
     pub addons: u8,
+    /// Rock the vote (`/rtv`); its `maps` are set by the room.
+    pub rtv: Rtv,
+    /// A finished vote's map, for the room to switch to.
+    pub change_map: Option<String>,
 }
 
 pub fn clean_name(raw: &str) -> String {
@@ -295,7 +300,7 @@ impl Game {
     pub fn new(a: Rc<Assets>) -> Game {
         let mut rules = Rules::default();
         rules.bomb_map = a.world.has_bomb_zones();
-        let mut g = Game { a, players: BTreeMap::new(), tick: 0, events: Vec::new(), rng: 0x1234_5678, spawn_cursor: [0, 0], scratch: AnimScratch::default(), bones: Vec::new(), rules, items: Vec::new(), grenades: Vec::new(), next_item: 0, bomb: None, c4_guy: 0, notices: Vec::new(), chats: Vec::new(), start_money: START_MONEY, addons: 0 };
+        let mut g = Game { a, players: BTreeMap::new(), tick: 0, events: Vec::new(), rng: 0x1234_5678, spawn_cursor: [0, 0], scratch: AnimScratch::default(), bones: Vec::new(), rules, items: Vec::new(), grenades: Vec::new(), next_item: 0, bomb: None, c4_guy: 0, notices: Vec::new(), chats: Vec::new(), start_money: START_MONEY, addons: 0, rtv: Rtv::default(), change_map: None };
         g.lay_armoury(); // there from the start, warmup included (CS spawns them with the map)
         g
     }
@@ -436,6 +441,42 @@ impl Game {
 
     pub fn leave(&mut self, id: u8) {
         self.players.remove(&id);
+        self.rtv.leave(id);
+    }
+
+    /// A chat line from the server to everyone (`chat::SERVER`).
+    fn announce(&mut self, text: String) {
+        let msg = ServerMsg::Chat { format: chat::SERVER, team: team::SPEC, name: String::new(), text };
+        self.chats.extend(self.players.keys().map(|&r| (r, msg.clone())));
+    }
+
+    /// `id` typed /rtv.
+    fn rock_the_vote(&mut self, id: u8) {
+        let name = self.players.get(&id).map_or_else(String::new, |p| p.name.clone());
+        match self.rtv.rock(id, self.players.len(), self.tick) {
+            Rock::Off => self.notices.push((id, "Map voting is off in this room".into())),
+            Rock::Running => {}
+            Rock::Again => self.notices.push((id, "You already rocked the vote".into())),
+            Rock::Needed(n) => self.announce(format!("[RTV] {name} wants to rock the vote ({n} more needed)")),
+            Rock::Start => {
+                self.announce(format!("[RTV] {name} rocked the vote. Vote for the next map!"));
+                let msg = ServerMsg::MapVote { maps: self.rtv.maps.clone(), seconds: VOTE_SECONDS };
+                self.chats.extend(self.players.keys().map(|&r| (r, msg.clone())));
+            }
+        }
+    }
+
+    /// A finished vote: announce it, and ask the room for the winner unless it is this map.
+    fn end_vote(&mut self) {
+        match self.rtv.finish(self.tick) {
+            None => {}
+            Some(None) => self.announce(format!("[RTV] Nobody voted; staying on {}", self.a.map)),
+            Some(Some((map, n))) if map == self.a.map => self.announce(format!("[RTV] {map} won with {n} vote{}; staying", if n == 1 { "" } else { "s" })),
+            Some(Some((map, n))) => {
+                self.announce(format!("[RTV] {map} won with {n} vote{}; changing the map", if n == 1 { "" } else { "s" }));
+                self.change_map = Some(map);
+            }
+        }
     }
 
     /// Handle a post-join message. Pings are answered directly (returned).
@@ -470,9 +511,16 @@ impl Game {
             self.say(id, *team, text);
             return None;
         }
+        if let ClientMsg::Vote { choice } = m {
+            if let Some(map) = self.rtv.choose(id, choice).map(String::from) {
+                let name = self.players.get(&id).map_or_else(String::new, |p| p.name.clone());
+                self.announce(format!("[RTV] {name} chose {map}"));
+            }
+            return None;
+        }
         let p = self.players.get_mut(&id)?;
         match m {
-            ClientMsg::Hello { .. } | ClientMsg::Rename { .. } | ClientMsg::JoinTeam { .. } | ClientMsg::Buy { .. } | ClientMsg::Drop | ClientMsg::NightVision | ClientMsg::ListRooms { .. } | ClientMsg::Say { .. } => None,
+            ClientMsg::Hello { .. } | ClientMsg::Rename { .. } | ClientMsg::JoinTeam { .. } | ClientMsg::Buy { .. } | ClientMsg::Drop | ClientMsg::NightVision | ClientMsg::ListRooms { .. } | ClientMsg::Say { .. } | ClientMsg::Vote { .. } => None,
             ClientMsg::Ping { client_time, rtt_ms } => {
                 p.ping_ms = rtt_ms;
                 Some(ServerMsg::Pong { client_time })
@@ -1021,6 +1069,10 @@ impl Game {
             return;
         }
         // Reset Score addon: the command is handled, not said (the plugin's PLUGIN_HANDLED).
+        if text.eq_ignore_ascii_case("/rtv") || text.eq_ignore_ascii_case("rtv") {
+            self.rock_the_vote(id);
+            return;
+        }
         if self.addons & addons::RESET_SCORE != 0 && (text.eq_ignore_ascii_case("/rs") || text.eq_ignore_ascii_case("/resetscore")) {
             (p.kills, p.deaths) = (0, 0);
             self.notices.push((id, "You have just reset your score".into()));
@@ -1356,6 +1408,7 @@ impl Game {
     /// Advance one tick; returns (player id, message) pairs to send.
     pub fn tick(&mut self) -> Vec<(u8, ServerMsg)> {
         self.tick += 1;
+        self.end_vote();
         let ids: Vec<u8> = self.players.keys().copied().collect();
         for &id in &ids {
             self.run_commands(id);
