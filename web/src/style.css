@@ -143,6 +143,8 @@ table.rooms tr.full { color: var(--muted); cursor: not-allowed; }
 /* Scoreboard: translucent black, rows in team colours. */
 #scoreboard { position: absolute; top: 12%; left: 50%; transform: translateX(-50%); width: min(40rem, 90vw); padding: 0.8rem 1rem 1rem;
   background: rgba(0, 0, 0, 0.7); border: 1px solid rgba(255, 160, 0, 0.35); border-radius: 6px; font-weight: normal; }
+/* Over the team menu too (Tab while picking a team). */
+#hud:has(#scoreboard:not([hidden])) { z-index: 1; }
 #scoreboard table { width: 100%; border-collapse: collapse; }
 #scoreboard th { text-align: left; color: rgb(255 160 0); font-weight: normal; padding-bottom: 0.4rem; border-bottom: 1px solid rgba(255, 160, 0, 0.35); }
 #scoreboard td, #scoreboard th { padding: 0.2rem 0.6rem; }

@@ -916,7 +916,8 @@ function run(engine: Engine, server: string | null, hudView: Hud) {
     if (e.code === "Escape" && current === "team") teamList.querySelector<HTMLButtonElement>("button.cancel")?.click();
     if (e.code === "KeyM" && input.locked && server) openTeamMenu();
     if (e.code === "Backquote") hud.fps.style.visibility = (perfEl.hidden = !perfEl.hidden) ? "" : "hidden";
-    if (e.code === "Tab" && input.locked) {
+    // Also in the team menu, so a joining player sees the teams before picking one.
+    if (e.code === "Tab" && (input.locked || (current === "team" && server))) {
       e.preventDefault();
       if (!e.repeat) drawScoreboard(engine.scores_json(), engine.round_state().subarray(2, 4));
       hud.scoreboard.hidden = false;
