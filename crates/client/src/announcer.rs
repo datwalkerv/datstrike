@@ -1,8 +1,8 @@
 //! The announcer sounds addon (`sim::player::addons::SOUNDS`): Hungarian Quake-style callouts,
 //! under `sound/datstrike/`.
 
-/// Seconds left on the C4 when `bomba.wav` plays, before the 10..1 count.
-const BOMBA_AT: u32 = 12;
+/// Played to everyone when a terrorist starts arming the C4.
+pub const BOMBA: &str = "datstrike/bomba.wav";
 
 /// Kill streak clips for 3, 4, ... kills in one life; the last repeats from 10 on.
 const STREAK: [&str; 8] = [
@@ -19,11 +19,7 @@ const STREAK: [&str; 8] = [
 /// The countdown clips whose second the C4 crossed going from `from` to `to` seconds elapsed.
 pub fn countdown(from: f32, to: f32, timer: u32) -> Vec<String> {
     let (left_from, left_to) = (timer as f32 - from, timer as f32 - to);
-    (1..=BOMBA_AT)
-        .rev()
-        .filter(|&n| n != 11 && left_from > n as f32 && n as f32 >= left_to)
-        .map(|n| if n == BOMBA_AT { "datstrike/bomba.wav".to_string() } else { format!("datstrike/{n}.wav") })
-        .collect()
+    (1..=10u32).rev().filter(|&n| left_from > n as f32 && n as f32 >= left_to).map(|n| format!("datstrike/{n}.wav")).collect()
 }
 
 /// The clip for a kill as one listener hears it. Knife and headshot clips go only to the killer
@@ -48,14 +44,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn countdown_says_bomba_then_ten_to_one_once_each() {
+    fn countdown_says_ten_to_one_once_each() {
         let mut said = Vec::new();
         let mut t = 0.0;
         while t < 45.0 {
             said.extend(countdown(t, t + 0.016, 45));
             t += 0.016;
         }
-        let want: Vec<String> = std::iter::once("datstrike/bomba.wav".to_string()).chain((1..=10).rev().map(|n| format!("datstrike/{n}.wav"))).collect();
+        let want: Vec<String> = (1..=10).rev().map(|n| format!("datstrike/{n}.wav")).collect();
         assert_eq!(said, want);
     }
 

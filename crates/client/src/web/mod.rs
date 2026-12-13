@@ -973,6 +973,10 @@ impl Engine {
                     // CS: the thrower's team hears it on the radio and reads it in the chat
                     // (Radio("%!MRAD_FIREINHOLE", "#Fire_in_the_hole")); not for the C4's arming.
                     let grenade = self.defs.get(weapon as usize).is_some_and(|d| d.grenade.is_some());
+                    let c4 = self.defs.get(weapon as usize).is_some_and(|d| d.bomb.is_some());
+                    if let (Some(a), true) = (&mut self.audio, c4 && announcer) {
+                        a.play(crate::announcer::BOMBA, None, 1.0);
+                    }
                     if grenade && net.team_of(player) == me.and_then(|m| net.team_of(m)) {
                         if let Some(a) = &mut self.audio {
                             a.play("radio/ct_fireinhole.wav", None, 1.0);

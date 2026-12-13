@@ -475,6 +475,9 @@ $("reset-settings").onclick = () => {
 const toggleFullscreen = () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()).catch(() => {});
 $("fullscreen").onclick = toggleFullscreen;
 
+const SPEC_RGB = "rgb(200 200 200)";
+/** Always listed under the scoreboard's spectators. */
+const CREDITS = ["datwalkerv.app - walkerv", "Special thanks: harapalb. & maximus157767"];
 interface ScoreRow { id: number; team: number; name: string; kills: number; deaths: number; ping: number; me: boolean; alive: boolean; bomb: boolean }
 
 /** `score`: rounds won by T and CT (shown in the team rows, as in CS 1.6). */
@@ -489,28 +492,32 @@ function drawScoreboard(json: string, score: ArrayLike<number> = [0, 0]) {
     }
     return tr;
   };
-  // CS order: counter-terrorists, then terrorists; each team's header carries its totals.
+  // Terrorists, then counter-terrorists, then spectators (always shown: they carry the credits).
   body.replaceChildren(
-    ...[1, 0].flatMap((team) => {
+    ...[0, 1, SPEC].flatMap((team) => {
       const members = rows.filter((r) => r.team === team);
-      if (!members.length) return [];
-      const head = cells(document.createElement("tr"), [
-        `${team === 1 ? "Counter-Terrorists" : "Terrorists"}  ·  ${members.length} player${members.length > 1 ? "s" : ""}`,
-        score[team],
-        "",
-        "",
-      ]);
+      const spec = team === SPEC;
+      if (!members.length && !spec) return [];
+      const color = TEAM_RGB[team] ?? SPEC_RGB;
+      const title = spec ? "Spectators" : team === 1 ? "Counter-Terrorists" : "Terrorists";
+      const count = `${members.length} player${members.length === 1 ? "" : "s"}`;
+      const head = cells(document.createElement("tr"), [`${title}  ·  ${count}`, spec ? "" : score[team], "", ""]);
       head.className = "team";
-      head.style.color = TEAM_RGB[team];
+      head.style.color = color;
+      const row = (values: (string | number)[]) => {
+        const tr = cells(document.createElement("tr"), values);
+        tr.style.color = color;
+        return tr;
+      };
       return [
         head,
         ...members.map((r) => {
-          const tr = cells(document.createElement("tr"), [!r.alive ? `${r.name}  · Dead` : r.bomb ? `${r.name}  · Bomb` : r.name, r.kills, r.deaths, r.ping]);
-          if (!r.alive) tr.classList.add("dead");
-          tr.style.color = TEAM_RGB[team];
+          const tr = row([spec ? r.name : !r.alive ? `${r.name}  · Dead` : r.bomb ? `${r.name}  · Bomb` : r.name, r.kills, r.deaths, r.ping]);
+          if (!r.alive && !spec) tr.classList.add("dead");
           if (r.me) tr.classList.add("me");
           return tr;
         }),
+        ...(spec ? CREDITS.map((c) => row([c, "", "", ""])) : []),
       ];
     }),
   );
