@@ -922,12 +922,11 @@ impl Engine {
                         let streak = self.streaks.entry(killer).or_insert(0);
                         *streak += 1;
                         let knife = self.defs.get(weapon as usize).is_some_and(|d| d.id == "knife");
-                        let clip = crate::announcer::kill_clip(!self.first_blood, *streak, knife, headshot);
+                        let involved = me == Some(killer) || me == Some(victim);
+                        let clip = crate::announcer::kill_clip(involved, !self.first_blood, *streak, knife, headshot);
                         self.first_blood = true;
-                        if let (Some((clip, all)), Some(a), true) = (clip, &mut self.audio, announcer) {
-                            if all || me == Some(killer) || me == Some(victim) {
-                                a.play(clip, None, 1.0);
-                            }
+                        if let (Some(clip), Some(a), true) = (clip, &mut self.audio, announcer) {
+                            a.play(clip, None, 1.0);
                         }
                     }
                     let who = |id: u8| serde_json::json!({ "name": net.name_of(id), "team": net.team_of(id) });

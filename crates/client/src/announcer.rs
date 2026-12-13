@@ -26,17 +26,18 @@ pub fn countdown(from: f32, to: f32, timer: u32) -> Vec<String> {
         .collect()
 }
 
-/// The clip for a kill, and whether everyone hears it (else only killer and victim).
+/// The clip for a kill as one listener hears it. Knife and headshot clips go only to the killer
+/// and the victim (`involved`) and come first; everyone else hears first blood or the streak.
 /// `streak`: the killer's kills this life, this one included.
-pub fn kill_clip(first_blood: bool, streak: u32, knife: bool, headshot: bool) -> Option<(&'static str, bool)> {
-    if first_blood {
-        Some(("datstrike/elsogyilkossag.wav", true))
+pub fn kill_clip(involved: bool, first_blood: bool, streak: u32, knife: bool, headshot: bool) -> Option<&'static str> {
+    if involved && knife {
+        Some("datstrike/knife.wav")
+    } else if involved && headshot {
+        Some("datstrike/fejloves.wav")
+    } else if first_blood {
+        Some("datstrike/elsogyilkossag.wav")
     } else if streak >= 3 {
-        Some((STREAK[(streak as usize - 3).min(STREAK.len() - 1)], true))
-    } else if knife {
-        Some(("datstrike/knife.wav", false))
-    } else if headshot {
-        Some(("datstrike/fejloves.wav", false))
+        Some(STREAK[(streak as usize - 3).min(STREAK.len() - 1)])
     } else {
         None
     }
@@ -60,11 +61,13 @@ mod tests {
 
     #[test]
     fn kill_clip_priority() {
-        assert_eq!(kill_clip(true, 5, true, true), Some(("datstrike/elsogyilkossag.wav", true)));
-        assert_eq!(kill_clip(false, 3, true, true), Some(("datstrike/verfurdo.wav", true)));
-        assert_eq!(kill_clip(false, 14, false, false), Some(("datstrike/arenakiralya.wav", true)));
-        assert_eq!(kill_clip(false, 2, true, true), Some(("datstrike/knife.wav", false)));
-        assert_eq!(kill_clip(false, 1, false, true), Some(("datstrike/fejloves.wav", false)));
-        assert_eq!(kill_clip(false, 1, false, false), None);
+        // The killer and victim hear the knife or headshot over first blood and streaks.
+        assert_eq!(kill_clip(true, true, 5, true, true), Some("datstrike/knife.wav"));
+        assert_eq!(kill_clip(true, false, 3, false, true), Some("datstrike/fejloves.wav"));
+        assert_eq!(kill_clip(true, false, 3, false, false), Some("datstrike/verfurdo.wav"));
+        // Everyone else hears first blood or the streak, never the knife or headshot.
+        assert_eq!(kill_clip(false, true, 5, true, true), Some("datstrike/elsogyilkossag.wav"));
+        assert_eq!(kill_clip(false, false, 14, true, false), Some("datstrike/arenakiralya.wav"));
+        assert_eq!(kill_clip(false, false, 2, true, true), None);
     }
 }
