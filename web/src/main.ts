@@ -1067,6 +1067,16 @@ async function boot() {
     dataStatus.textContent = `Could not load the game: ${e instanceof Error ? e.message : e}`;
     dataStatus.classList.add("error");
   });
+  // Live star count; stays hidden if GitHub's API fails or rate-limits (60/h per IP).
+  fetch("https://api.github.com/repos/datwalkerv/datstrike")
+    .then((r) => r.json())
+    .then((j) => {
+      if (typeof j.stargazers_count !== "number") return;
+      const el = $("gh-stars");
+      el.textContent = String(j.stargazers_count);
+      el.hidden = false;
+    })
+    .catch(() => {});
   await loadServers();
   if (!servers.length) {
     for (const b of playButtons) b.hidden = true;
