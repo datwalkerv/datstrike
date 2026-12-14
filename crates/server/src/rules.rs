@@ -93,6 +93,12 @@ impl Rules {
         }
     }
 
+    /// Whole seconds until the match time limit, while a match is on.
+    pub fn match_time_left(&self, now: u32) -> Option<u32> {
+        let on = !matches!(self.phase, phase::WARMUP | phase::MATCH_END) && !self.commencing;
+        on.then(|| (self.match_start + TIME_LIMIT_TICKS).saturating_sub(now).div_ceil(TICK_RATE))
+    }
+
     /// Players spawn when they join a team: warmup and freeze time.
     pub fn spawning(&self) -> bool {
         matches!(self.phase, phase::WARMUP | phase::FREEZE)

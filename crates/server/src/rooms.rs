@@ -212,6 +212,8 @@ fn adverts(addons: u8, rtv: bool) -> Vec<String> {
         (addons & addons::ROUND_MUSIC != 0, "Írd be: /korvegi a körvégi zenék ki- vagy bekapcsolásához!"),
         (rtv, "Írd be: /rtv a pályaváltó szavazáshoz!"),
         (addons & addons::RESET_SCORE != 0, "Írd be: /rs a pontjaid nullázásához!"),
+        (true, "Írd be: /timeleft a pályából hátralévő időhöz!"),
+        (true, "Írd be: /me a körben okozott sebzéseidhez!"),
         (true, "Készítette: datwalkerv.app - walkerv"),
         (true, "Special thanks: harapalb. & maximus157767"),
     ];
@@ -439,7 +441,7 @@ mod tests {
         };
         let (_, c, _) = r.join(&snow).unwrap();
         r.message("SNOW", c, ClientMsg::Say { team: false, text: "RTV".into() });
-        assert!(ticks(&mut r, SNAPSHOT_EVERY).iter().any(|(code, _, m)| code == "SNOW" && matches!(m, ServerMsg::Notice { text } if text.contains("off"))));
+        assert!(ticks(&mut r, SNAPSHOT_EVERY).iter().any(|(code, _, m)| code == "SNOW" && matches!(m, ServerMsg::Chat { format: sim::protocol::chat::ADVERT, text, .. } if text.contains("off"))));
     }
 
     #[test]

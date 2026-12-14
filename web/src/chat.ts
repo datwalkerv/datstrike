@@ -15,7 +15,7 @@ const FORMATS = [
   "\x01*DEAD*(Terrorist) \x03%s1\x01 :  %s2",
   "\x01(Spectator) \x03%s1\x01 :  %s2",
   "\x02%s1 (RADIO): %s2", // Game_radio
-  "%s2", // a server announcement (sim::protocol::chat::SERVER)
+  "%s2", // a plain server line (sim::protocol::chat::SERVER, unused)
   "\x04[Információ] \x01%s2", // a server advert (chat::ADVERT; AMXX "!g[Információ]")
 ];
 /** GoldSrc con_color default "255 180 30". */

@@ -78,7 +78,7 @@ pub mod chat {
     pub const SPEC: u8 = 7;
     /// `#Game_radio`: drawn by the client for radio messages (never sent in `Chat`).
     pub const RADIO: u8 = 8;
-    /// A server announcement (map votes): `text` only, no sender.
+    /// A plain server line, `text` only (unused now: announcements go out as `ADVERT`).
     pub const SERVER: u8 = 9;
     /// A server advert (AMXX "Advert Messages"): `text` after a green `[Információ]` tag.
     pub const ADVERT: u8 = 10;

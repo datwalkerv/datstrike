@@ -250,6 +250,8 @@ struct Player {
     nvg_next: u32,
     /// CS `m_flLastTalk` as the tick the next chat message is allowed.
     talk_next: u32,
+    /// statsx `/me`: (hits, damage) by victim since the round went live.
+    round_hits: BTreeMap<u8, (u16, f32)>,
 }
 
 pub struct Game {
@@ -381,6 +383,7 @@ impl Game {
                 nvg_on: false,
                 nvg_next: 0,
                 talk_next: 0,
+                round_hits: BTreeMap::new(),
             },
         );
         Ok((id, ServerMsg::Welcome { id, team, tick: self.tick, room: String::new() }))
@@ -443,22 +446,47 @@ impl Game {
         self.rtv.leave(id);
     }
 
-    /// A chat line from the server to everyone (`chat::SERVER`).
+    /// A green `[Információ]` chat line (`chat::ADVERT`) to everyone.
     fn announce(&mut self, text: String) {
-        let msg = ServerMsg::Chat { format: chat::SERVER, team: team::SPEC, name: String::new(), text };
+        let msg = ServerMsg::Chat { format: chat::ADVERT, team: team::SPEC, name: String::new(), text };
         self.chats.extend(self.players.keys().map(|&r| (r, msg.clone())));
+    }
+
+    /// A green `[Információ]` chat line to player `id` only.
+    fn info(&mut self, id: u8, text: impl Into<String>) {
+        self.chats.push((id, ServerMsg::Chat { format: chat::ADVERT, team: team::SPEC, name: String::new(), text: text.into() }));
+    }
+
+    fn record_hit(&mut self, attacker: u8, victim: u8, damage: f32) {
+        if attacker != victim && damage > 0.0 {
+            if let Some(p) = self.players.get_mut(&attacker) {
+                let h = p.round_hits.entry(victim).or_default();
+                (h.0, h.1) = (h.0 + 1, h.1 + damage);
+            }
+        }
+    }
+
+    /// statsx `/me`: whom `id` hit this round (or last, until the next goes live).
+    fn round_hits(&self, id: u8) -> String {
+        let Some(p) = self.players.get(&id) else { return String::new() };
+        if p.round_hits.is_empty() {
+            return "You didn't hit anyone this round".into();
+        }
+        let name = |v: &u8| self.players.get(v).map_or("(left)", |q| q.name.as_str());
+        let hits: Vec<String> = p.round_hits.iter().map(|(v, (n, d))| format!("{}: {n} hit{}, {} dmg", name(v), if *n == 1 { "" } else { "s" }, d.round() as u32)).collect();
+        format!("You hit {}", hits.join("; "))
     }
 
     /// `id` typed /rtv.
     fn rock_the_vote(&mut self, id: u8) {
         let name = self.players.get(&id).map_or_else(String::new, |p| p.name.clone());
         match self.rtv.rock(id, self.players.len(), self.tick) {
-            Rock::Off => self.notices.push((id, "Map voting is off in this room".into())),
+            Rock::Off => self.info(id, "Map voting is off in this room"),
             Rock::Running => {}
-            Rock::Again => self.notices.push((id, "You already rocked the vote".into())),
-            Rock::Needed(n) => self.announce(format!("[RTV] {name} wants to rock the vote ({n} more needed)")),
+            Rock::Again => self.info(id, "You already rocked the vote"),
+            Rock::Needed(n) => self.announce(format!("{name} wants to rock the vote ({n} more needed)")),
             Rock::Start => {
-                self.announce(format!("[RTV] {name} rocked the vote. Vote for the next map!"));
+                self.announce(format!("{name} rocked the vote. Vote for the next map!"));
                 let msg = ServerMsg::MapVote { maps: self.rtv.maps.clone(), seconds: VOTE_SECONDS };
                 self.chats.extend(self.players.keys().map(|&r| (r, msg.clone())));
             }
@@ -469,10 +497,10 @@ impl Game {
     fn end_vote(&mut self) {
         match self.rtv.finish(self.tick) {
             None => {}
-            Some(None) => self.announce(format!("[RTV] Nobody voted; staying on {}", self.a.map)),
-            Some(Some((map, n))) if map == self.a.map => self.announce(format!("[RTV] {map} won with {n} vote{}; staying", if n == 1 { "" } else { "s" })),
+            Some(None) => self.announce(format!("Nobody voted; staying on {}", self.a.map)),
+            Some(Some((map, n))) if map == self.a.map => self.announce(format!("{map} won with {n} vote{}; staying", if n == 1 { "" } else { "s" })),
             Some(Some((map, n))) => {
-                self.announce(format!("[RTV] {map} won with {n} vote{}; changing the map", if n == 1 { "" } else { "s" }));
+                self.announce(format!("{map} won with {n} vote{}; changing the map", if n == 1 { "" } else { "s" }));
                 self.change_map = Some(map);
             }
         }
@@ -513,7 +541,7 @@ impl Game {
         if let ClientMsg::Vote { choice } = m {
             if let Some(map) = self.rtv.choose(id, choice).map(String::from) {
                 let name = self.players.get(&id).map_or_else(String::new, |p| p.name.clone());
-                self.announce(format!("[RTV] {name} chose {map}"));
+                self.announce(format!("{name} chose {map}"));
             }
             return None;
         }
@@ -1053,6 +1081,7 @@ impl Game {
         let dmg = v.actor.armored(dmg, armor_ratio, g);
         let killed = v.actor.damage(dmg);
         self.events.push(GameEvent::Hit { attacker: shooter, victim, group: g as i8, damage: dmg });
+        self.record_hit(shooter, victim, dmg);
         if killed {
             self.kill(victim, shooter, weapon as u8, g, ducked, variant);
         }
@@ -1080,7 +1109,20 @@ impl Game {
         }
         if self.addons & addons::RESET_SCORE != 0 && (text.eq_ignore_ascii_case("/rs") || text.eq_ignore_ascii_case("/resetscore")) {
             (p.kills, p.deaths) = (0, 0);
-            self.notices.push((id, "You have just reset your score".into()));
+            self.info(id, "You have just reset your score");
+            return;
+        }
+        if text.eq_ignore_ascii_case("/timeleft") || text.eq_ignore_ascii_case("timeleft") {
+            let text = match self.rules.match_time_left(tick) {
+                Some(t) => format!("Time left: {}:{:02}", t / 60, t % 60),
+                None => "No time limit until the match starts".into(),
+            };
+            self.info(id, text);
+            return;
+        }
+        if text.eq_ignore_ascii_case("/me") {
+            let text = self.round_hits(id);
+            self.info(id, text);
             return;
         }
         let dead = !p.actor.alive || p.team == team::SPEC;
@@ -1290,6 +1332,7 @@ impl Game {
                     let d = blast_armor(&mut p.actor, d);
                     let killed = p.actor.damage(d);
                     self.events.push(GameEvent::Hit { attacker: g.thrower, victim: id, group: group::GENERIC as i8, damage: d });
+                    self.record_hit(g.thrower, id, d);
                     if killed {
                         self.kill(id, g.thrower, g.def as u8, group::GENERIC, ducked, variant);
                     }
@@ -1389,6 +1432,7 @@ impl Game {
             Action::Live => {
                 for p in self.players.values_mut() {
                     p.actor.frozen = false;
+                    p.round_hits.clear();
                 }
                 self.events.push(GameEvent::RoundLive);
             }
@@ -1748,6 +1792,18 @@ pub(crate) mod tests {
         assert!(!g.players[&ct].actor.alive);
         play(&mut g, crate::rules::ROUND_END_TICKS, |id, s| aim_east(id, s, t, false), &[t, ct], 0.0);
         assert!(g.players[&ct].actor.alive && g.players[&ct].actor.health == 100.0 && g.players[&ct].actor.frozen);
+        // /me lists the CT with the damage dealt (kept through freeze time); /timeleft counts down the match.
+        let mut ask = |g: &mut Game, cmd: &str| {
+            g.tick += TICK_RATE; // past the chat flood wait
+            g.chats.clear();
+            g.message(t, ClientMsg::Say { team: false, text: cmd.into() });
+            match g.chats.as_slice() {
+                [(id, ServerMsg::Chat { format: chat::ADVERT, text, .. })] if *id == t => text.clone(),
+                c => panic!("{c:?}"),
+            }
+        };
+        assert!(ask(&mut g, "/me").starts_with("You hit ct: "), "the victim by name");
+        assert!(ask(&mut g, "/timeleft").starts_with("Time left: 19:"));
     }
 
     #[test]
@@ -2108,8 +2164,8 @@ pub(crate) mod tests {
             (g.players[&t].kills, g.players[&t].deaths, g.chats.len())
         };
         assert_eq!(reset(&mut g, false), (7, 3, 1), "without the addon it is just chat");
-        assert_eq!(reset(&mut g, true), (0, 0, 0), "reset, and nobody sees the command");
-        assert!(g.notices.iter().any(|(id, n)| *id == t && n.contains("reset your score")));
+        assert_eq!(reset(&mut g, true), (0, 0, 1), "reset, and only the info line comes back");
+        assert!(matches!(&g.chats[0], (id, ServerMsg::Chat { format: chat::ADVERT, text, .. }) if *id == t && text.contains("reset your score")));
     }
 
     #[test]
