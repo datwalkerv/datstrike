@@ -699,7 +699,8 @@ function drawHud(view: Hud, h: Float32Array | number[], weapon: string, now: num
             ? `Spectating ${watching} · click for the next teammate`
             : "You died · wait for the next round",
     );
-  hud.crosshair.hidden = !alive || scoped || shieldUp > 0; // CS UpdateShieldCrosshair
+  // CS 1.6 snipers (AWP, Scout, G3SG1, SG550) have no crosshair, scoped or not; the shield hides it (UpdateShieldCrosshair).
+  hud.crosshair.hidden = !alive || sniper > 0 || shieldUp > 0;
   const dpr = canvas.width / canvas.clientWidth;
   const dt = Math.min(0.1, Math.max(0, (now - xh.last) / 1000));
   xh.last = now;

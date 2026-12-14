@@ -707,7 +707,7 @@ impl Engine {
             if let (false, Some(a)) = (self.round_music, &mut self.audio) {
                 a.stop_music();
             }
-            let text = format!("Round end music turned {}", if self.round_music { "on" } else { "off" });
+            let text = format!("Sikeresen {} a körvégi zenéket.", if self.round_music { "bekapcsoltad" } else { "kikapcsoltad" });
             self.chat.push(serde_json::json!({ "format": sim::protocol::chat::ADVERT, "team": sim::protocol::team::SPEC, "name": "", "text": text }).to_string());
             return;
         }
