@@ -541,20 +541,21 @@ impl Scene {
     }
 
     /// A knife swing's one sound, as CS plays it: `hit` on a player, `hit_wall` on the world,
-    /// the `fire` slash only on a miss. `at`: None for our own swing.
-    pub fn melee_sound(&mut self, weapon: usize, alt: bool, player: bool, world: bool, at: Option<Vec3>, audio: &mut Option<Audio>) {
+    /// the `fire` slash only on a miss. `at`: None for our own swing. `surface`: the wall's
+    /// material and the hit point, for a world hit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn melee_sound(&mut self, weapon: usize, alt: bool, player: bool, world: bool, at: Option<Vec3>, surface: (u8, Vec3), audio: &mut Option<Audio>) {
         let s = self.weapons[weapon].def.mode(alt).sounds;
         let list = if player { s.hit.clone() } else if world { s.hit_wall.clone() } else { s.fire.clone() };
         if let (Some(snd), Some(a)) = (self.pick(&list), audio.as_mut()) {
             a.play(snd, at, 1.0);
         }
-        // CS TEXTURETYPE_PlaySound: the surface's material sound with it.
-        // shortcut: dust2 has no materials.txt entries, so every surface is concrete; parse
-        // materials.txt (and look up the hit texture) when a second map ships.
+        // CS TEXTURETYPE_PlaySound: the surface's material sound with it, at the hit point.
         if world && !player {
-            let step = format!("player/pl_step{}.wav", 1 + self.random(2));
+            let (sounds, volume) = crate::materials::hit(surface.0);
+            let snd = sounds[self.random(sounds.len())];
             if let Some(a) = audio.as_mut() {
-                a.play(&step, at, 0.9);
+                a.play(snd, Some(surface.1), volume);
             }
         }
     }

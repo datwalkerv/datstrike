@@ -7,6 +7,7 @@ pub mod announcer;
 pub mod camera;
 pub mod effects;
 pub mod lightpoint;
+pub mod materials;
 pub mod model;
 pub mod net;
 pub mod unpack;

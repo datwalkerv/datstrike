@@ -55,6 +55,37 @@ pub enum MoveEvent {
 /// CS: walking (shift) and crouching below this speed is silent.
 const STEP_MIN_SPEED: f32 = 150.0;
 
+/// Movement sound events of one player, from its state each tick (local) or frame (remote).
+#[derive(Default)]
+pub struct Steps {
+    timer: f32,
+    on_ground: bool,
+    vz: f32,
+}
+
+impl Steps {
+    pub fn update(&mut self, on_ground: bool, velocity: Vec3, ducked: bool, dt: f32, out: &mut Vec<MoveEvent>) {
+        let speed = velocity.truncate().length();
+        if self.on_ground && !on_ground && velocity.z > 200.0 && speed >= STEP_MIN_SPEED {
+            out.push(MoveEvent::Jump);
+        }
+        if !self.on_ground && on_ground {
+            out.push(MoveEvent::Land(-self.vz)); // as `sim::player::run_cmd`'s `landed`
+            self.timer = 0.3;
+        }
+        (self.on_ground, self.vz) = (on_ground, velocity.z);
+        if on_ground && speed >= STEP_MIN_SPEED && !ducked {
+            self.timer -= dt;
+            if self.timer <= 0.0 {
+                out.push(MoveEvent::Footstep);
+                self.timer = if speed >= 220.0 { 0.3 } else { 0.4 };
+            }
+        } else {
+            self.timer = 0.0; // first step sounds immediately when starting to run
+        }
+    }
+}
+
 pub struct LocalPlayer {
     pub actor: Actor,
     /// Offline only (the server would not agree).
@@ -66,7 +97,7 @@ pub struct LocalPlayer {
     eye_height: f32,
     /// Buttons seen since the last tick, so taps between ticks (high frame rates) aren't lost.
     latched: u32,
-    step_timer: f32,
+    steps: Steps,
     /// Events from ticks run during the last `update`.
     pub events: Vec<MoveEvent>,
     /// Weapon events since the caller last drained them.
@@ -123,7 +154,7 @@ impl LocalPlayer {
             acc: 0.0,
             eye_height: EYE_STAND,
             latched: 0,
-            step_timer: 0.0,
+            steps: Steps::default(),
             events: Vec::new(),
             weapon_events: Vec::new(),
             died_at: None,
@@ -290,8 +321,11 @@ impl LocalPlayer {
                 self.fly(&cmd, held);
             } else {
                 let before = self.actor.state;
-                let r = run_cmd(world, defs, &mut self.actor, &cmd, seq, &mut self.weapon_events);
-                self.movement_events(&before, r.landed);
+                run_cmd(world, defs, &mut self.actor, &cmd, seq, &mut self.weapon_events);
+                // From the tick's own start state, not a reconciliation in between.
+                (self.steps.on_ground, self.steps.vz) = (before.on_ground, before.velocity.z);
+                let s = &self.actor.state;
+                self.steps.update(s.on_ground, s.velocity, s.ducked, TICK_DT, &mut self.events);
             }
             if self.online {
                 self.pending.push_back((seq, cmd));
@@ -311,27 +345,6 @@ impl LocalPlayer {
         self.eye_height += (target - self.eye_height).clamp(-step, step);
         let alpha = self.acc / TICK_DT;
         self.prev_feet.lerp(feet(&self.actor.state), alpha) + self.correction + Vec3::Z * self.eye_height
-    }
-
-    fn movement_events(&mut self, before: &PlayerState, landed: Option<f32>) {
-        let s = &self.actor.state;
-        if before.on_ground && !s.on_ground && s.velocity.z > 200.0 && s.velocity.truncate().length() >= STEP_MIN_SPEED {
-            self.events.push(MoveEvent::Jump);
-        }
-        if let Some(speed) = landed {
-            self.events.push(MoveEvent::Land(speed));
-            self.step_timer = 0.3;
-        }
-        let speed = s.velocity.truncate().length();
-        if s.on_ground && speed >= STEP_MIN_SPEED && !s.ducked {
-            self.step_timer -= TICK_DT;
-            if self.step_timer <= 0.0 {
-                self.events.push(MoveEvent::Footstep);
-                self.step_timer = if speed >= 220.0 { 0.3 } else { 0.4 };
-            }
-        } else {
-            self.step_timer = 0.0; // first step sounds immediately when starting to run
-        }
     }
 
     fn fly(&mut self, cmd: &PlayerCmd, b: u32) {

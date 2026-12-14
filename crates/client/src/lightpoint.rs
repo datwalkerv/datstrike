@@ -2,15 +2,26 @@
 //! render BSP and sample the first lit surface hit (GoldSrc's `R_LightPoint`).
 //! Used to shade models so they darken in tunnels and brighten in the sun.
 
-use formats::bsp::{Bsp, TEX_SPECIAL};
+use formats::bsp::{Bsp, Face, TEX_SPECIAL};
 use glam::Vec3;
 
 /// RGB in 0..1, or `None` if nothing lit is below `p` within 2048 units.
 pub fn light_at(bsp: &Bsp, p: Vec3) -> Option<Vec3> {
-    recurse(bsp, bsp.models[0].headnode[0], p, p - Vec3::Z * 2048.0)
+    let (f, ds, dt) = surface(bsp, bsp.models[0].headnode[0], p, p - Vec3::Z * 2048.0)?;
+    let Some(ofs) = f.light_ofs else { return Some(Vec3::ZERO) };
+    let (size, _) = bsp.lightmap_extents(f);
+    let i = ofs as usize + ((dt as usize / 16) * size[0] as usize + ds as usize / 16) * 3;
+    let rgb = bsp.lighting.get(i..i + 3)?;
+    Some(Vec3::new(rgb[0] as f32, rgb[1] as f32, rgb[2] as f32) / 255.0)
 }
 
-fn recurse(bsp: &Bsp, node: i32, start: Vec3, end: Vec3) -> Option<Vec3> {
+/// Texture of the first world face on the line `start`..`end` (GoldSrc `PM_TraceTexture`).
+pub fn texture_at(bsp: &Bsp, start: Vec3, end: Vec3) -> Option<&str> {
+    surface(bsp, bsp.models[0].headnode[0], start, end).map(|(f, ..)| bsp.face_texture(f).name.as_str())
+}
+
+/// The first non-special face the line crosses, and the hit's texel offset from its lightmap mins.
+fn surface(bsp: &Bsp, node: i32, start: Vec3, end: Vec3) -> Option<(&Face, f32, f32)> {
     if node < 0 {
         return None;
     }
@@ -21,11 +32,11 @@ fn recurse(bsp: &Bsp, node: i32, start: Vec3, end: Vec3) -> Option<Vec3> {
     let back = normal.dot(end) - pl.dist;
     let side = (front < 0.0) as usize;
     if (back < 0.0) as usize == side {
-        return recurse(bsp, n.children[side] as i32, start, end);
+        return surface(bsp, n.children[side] as i32, start, end);
     }
     let mid = start + (end - start) * (front / (front - back));
-    if let Some(c) = recurse(bsp, n.children[side] as i32, start, mid) {
-        return Some(c);
+    if let Some(hit) = surface(bsp, n.children[side] as i32, start, mid) {
+        return Some(hit);
     }
     for f in &bsp.faces[n.first_face as usize..(n.first_face + n.num_faces) as usize] {
         let ti = &bsp.texinfo[f.texinfo as usize];
@@ -39,10 +50,7 @@ fn recurse(bsp: &Bsp, node: i32, start: Vec3, end: Vec3) -> Option<Vec3> {
         if ds < 0.0 || dt < 0.0 || ds > ((size[0] - 1) * 16) as f32 || dt > ((size[1] - 1) * 16) as f32 {
             continue;
         }
-        let Some(ofs) = f.light_ofs else { return Some(Vec3::ZERO) };
-        let i = ofs as usize + ((dt as usize / 16) * size[0] as usize + ds as usize / 16) * 3;
-        let rgb = bsp.lighting.get(i..i + 3)?;
-        return Some(Vec3::new(rgb[0] as f32, rgb[1] as f32, rgb[2] as f32) / 255.0);
+        return Some((f, ds, dt));
     }
-    recurse(bsp, n.children[side ^ 1] as i32, mid, end)
+    surface(bsp, n.children[side ^ 1] as i32, mid, end)
 }

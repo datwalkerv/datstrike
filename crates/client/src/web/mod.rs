@@ -13,7 +13,7 @@ mod world_pass;
 use crate::camera::Camera;
 use crate::effects::{c4_beeps, c4_blinks, Atlas, Blind, EffectVertex, Effects, TRACER_OFFSET};
 use crate::net::{Net, Status};
-use crate::player::{LocalPlayer, MoveEvent};
+use crate::player::{LocalPlayer, MoveEvent, Steps};
 use sim::combat::{fall_damage, group, hit_damage, hitscan, melee_hit, WeaponEvent};
 use sim::pmove::PlayerState;
 use sim::protocol::{end, item_sound, phase, team, ClientMsg, GameEvent, PlayerSnap, RoomSettings, ServerMsg, VERSION};
@@ -23,6 +23,7 @@ use sim::weapons::{GrenadeKind, WeaponDef, C4_TIMER};
 use crate::vis::{Frustum, VisState};
 use crate::world::WorldMesh;
 use formats::{bsp::Bsp, pak::Pak};
+use std::rc::Rc;
 use glam::Vec3;
 use gpu::{Globals, Gpu};
 use wasm_bindgen::prelude::*;
@@ -90,7 +91,7 @@ pub fn decode_rooms(bytes: &[u8]) -> String {
 struct MapWorld {
     world: world_pass::WorldPass,
     sky: Option<sky_pass::SkyPass>,
-    bsp: Bsp,
+    bsp: Rc<Bsp>,
     mesh: WorldMesh,
     map_bsp: Vec<u8>,
 }
@@ -101,7 +102,7 @@ impl MapWorld {
         let pak = crate::unpack::unpack(pak)?;
         let pak = Pak::parse(&pak).map_err(|e| e.to_string())?;
         let map_bsp = pak.require("map.bsp").map_err(|e| e.to_string())?.to_vec();
-        let bsp = Bsp::parse(&map_bsp).map_err(|e| e.to_string())?;
+        let bsp = Rc::new(Bsp::parse(&map_bsp).map_err(|e| e.to_string())?);
         let mut mesh = WorldMesh::build(&bsp, Some(&pak))?;
         let world = world_pass::WorldPass::new(gpu, &mesh);
         let sky = sky_pass::SkyPass::new(gpu, &pak)?;
@@ -127,7 +128,7 @@ pub struct Engine {
     gpu: Gpu,
     world: world_pass::WorldPass,
     sky: Option<sky_pass::SkyPass>,
-    bsp: Bsp,
+    bsp: Rc<Bsp>,
     mesh: WorldMesh,
     vis: VisState,
     cam: Camera,
@@ -183,6 +184,10 @@ pub struct Engine {
     step_rng: u32,
     /// Which foot the next footstep is (CS `iStepLeft`).
     step_left: bool,
+    /// Other players' movement sounds, and which foot steps next.
+    remote_steps: std::collections::HashMap<u8, (Steps, bool)>,
+    /// Surface types (`sound/materials.txt` in the common pak), for step and knife-hit sounds.
+    materials: crate::materials::Materials,
     use_pvs: bool,
     brightness: f32,
     gamma: f32,
@@ -222,6 +227,7 @@ impl Engine {
         lap("models");
         let atlas = effect_atlas(&common).map_err(|e| JsError::new(&e))?;
         let effects_pass = effects_pass::EffectsPass::new(&gpu, &atlas);
+        let materials = Pak::parse(&common).ok().and_then(|p| p.get("snd/materials.txt").map(|t| crate::materials::Materials::parse(&String::from_utf8_lossy(t)))).unwrap_or_default();
         // Audio failing (no WebAudio) must not stop the game; it is reported once.
         let audio = audio::Audio::new(common)
             .map_err(|e| web_sys::console::warn_1(&format!("audio disabled: {e}").into()))
@@ -275,6 +281,8 @@ impl Engine {
             shake: (0.0, 0.0, 1),
             step_rng: 1,
             step_left: false,
+            remote_steps: Default::default(),
+            materials,
             use_pvs: true,
             // GoldSrc-style overbright: raw lightmaps alone look far too dark.
             brightness: 2.0,
@@ -374,6 +382,7 @@ impl Engine {
             self.play_own(&format!("player/die{}.wav", self.step_rng % 3 + 1), 1.0);
         }
         self.movement_sounds();
+        self.remote_movement_sounds(dt);
         self.weapon_events();
         // Paintball room: the paintball skins, our team's colour on the view model.
         self.scene.set_paintball(self.paintball().then(|| (self.net_team() == team::CT) as usize));
@@ -404,8 +413,8 @@ impl Engine {
             // CS FOVs are for 90 degrees unzoomed: keep the same magnification at the user's FOV.
             view.fov_x = 2.0 * ((z * 0.5).to_radians().tan() * (self.cam.fov_x * 0.5).to_radians().tan()).atan().to_degrees();
         }
-        if let Some(a) = &self.audio {
-            a.set_listener(view.origin, view.forward());
+        if let Some(a) = &mut self.audio {
+            a.set_listener(view.origin, view.forward(), &self.bsp);
         }
 
         let aspect = self.gpu.config.width as f32 / self.gpu.config.height as f32;
@@ -828,33 +837,72 @@ impl Engine {
 
     /// CS pm_shared: jumping, landing and walking all play a footstep (`PM_PlayStepSound`):
     /// a jump at full volume; a landing by fall speed (`PM_CheckFalling`: over 580 full, over 290
-    /// 0.85, gentler is silent, so an ordinary jump lands quietly); steps at 0.5.
+    /// 0.85, gentler is silent, so an ordinary jump lands quietly); steps by the surface's material.
     fn movement_sounds(&mut self) {
-        for i in 0..self.player.events.len() {
-            match self.player.events[i] {
-                MoveEvent::Jump => self.step_sound(1.0),
-                MoveEvent::Footstep => self.step_sound(0.5),
-                MoveEvent::Land(speed) => {
-                    if speed > 580.0 {
-                        self.step_sound(1.0);
-                    } else if speed > 290.0 {
-                        self.step_sound(0.85);
-                    }
-                    if fall_damage(speed) > 0.0 {
-                        let n = self.step_rng % 3 + 1;
-                        self.play_own(&format!("player/pl_fallpain{n}.wav"), 1.0);
-                    }
+        let events = std::mem::take(&mut self.player.events);
+        let mut left = self.step_left;
+        self.move_sounds(&events, None, self.player.state().origin, &mut left);
+        (self.step_left, self.player.events) = (left, events);
+    }
+
+    /// Other players' steps, jumps and landings, heard where they are (CS plays them from the
+    /// server's pmove to everyone but the mover). Derived from the interpolated snapshots.
+    fn remote_movement_sounds(&mut self, dt: f32) {
+        let mut steps = std::mem::take(&mut self.remote_steps);
+        steps.retain(|id, _| self.remote_snaps.iter().any(|s| s.id == *id && s.alive));
+        let mut events = Vec::new();
+        for i in 0..self.remote_snaps.len() {
+            let s = &self.remote_snaps[i];
+            if !s.alive {
+                continue;
+            }
+            let (origin, (st, left)) = (s.origin, steps.entry(s.id).or_insert_with(|| (Steps::default(), false)));
+            events.clear();
+            st.update(s.on_ground, s.velocity, s.ducked, dt, &mut events);
+            self.move_sounds(&events, Some(origin), origin, left);
+        }
+        self.remote_steps = steps;
+    }
+
+    /// `at`: where it is heard (None: our own); `origin`: the mover's origin, whose surface
+    /// 64 units below picks the step sound (`PM_CatagorizeTextureType`).
+    fn move_sounds(&mut self, events: &[MoveEvent], at: Option<Vec3>, origin: Vec3, left: &mut bool) {
+        if events.is_empty() {
+            return;
+        }
+        let tex = crate::lightpoint::texture_at(&self.bsp, origin, origin - Vec3::Z * 64.0);
+        let (name, step_volume) = crate::materials::step(self.materials.of(tex.unwrap_or("")));
+        for &e in events {
+            let volume = match e {
+                MoveEvent::Jump => 1.0,
+                MoveEvent::Footstep => step_volume,
+                MoveEvent::Land(speed) if speed > 580.0 => 1.0,
+                MoveEvent::Land(speed) if speed > 290.0 => 0.85,
+                MoveEvent::Land(_) => 0.0,
+            };
+            if volume > 0.0 {
+                self.step_sound(name, volume, at, left);
+            }
+            if let (MoveEvent::Land(speed), Some(a)) = (e, &mut self.audio) {
+                if fall_damage(speed) > 0.0 {
+                    a.play(&format!("player/pl_fallpain{}.wav", self.step_rng % 3 + 1), at, 1.0);
                 }
             }
         }
     }
 
-    /// One concrete footstep, alternating feet like CS: right foot pl_step1/3, left pl_step2/4.
-    fn step_sound(&mut self, volume: f32) {
-        self.step_left = !self.step_left;
+    /// One concrete footstep of `pl_<name>`, alternating feet like CS: right foot 1/3, left 2/4;
+    /// tile sometimes plays its fifth sound.
+    fn step_sound(&mut self, name: &str, volume: f32, at: Option<Vec3>, left: &mut bool) {
+        *left = !*left;
         self.step_rng = self.step_rng.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-        let n = [[1, 3], [2, 4]][self.step_left as usize][(self.step_rng >> 16) as usize & 1];
-        self.play_own(&format!("player/pl_step{n}.wav"), volume);
+        let mut n = [[1, 3], [2, 4]][*left as usize][(self.step_rng >> 16) as usize & 1];
+        if name == "tile" && (self.step_rng >> 20).is_multiple_of(5) {
+            n = 5;
+        }
+        if let Some(a) = &mut self.audio {
+            a.play(&format!("player/pl_{name}{n}.wav"), at, volume);
+        }
     }
 
     /// Apply what the server sent since the last frame: own authoritative state (reconciled with
@@ -878,7 +926,9 @@ impl Engine {
                 let from = self.bomb_elapsed.unwrap_or(now);
                 for wave in c4_beeps(from, now, C4_TIMER) {
                     if let (Some(a), Some(s)) = (&mut self.audio, b.beeps.get(wave)) {
-                        self.bomb_sounds.extend(a.play(s, Some(at), 1.0));
+                        // CS C4Think: each wave carries further (m_fAttenu).
+                        let attn = [1.5, 1.0, 0.8, 0.5, 0.2][wave.min(4)];
+                        self.bomb_sounds.extend(a.play_attn(s, Some(at), 1.0, attn));
                     }
                 }
                 if let (Some(a), true) = (&mut self.audio, announcer) {
@@ -1029,7 +1079,7 @@ impl Engine {
                     let Some(b) = &bomb_def else { continue };
                     self.effects.bomb_explosion(&self.atlas, origin);
                     if let Some(a) = &mut self.audio {
-                        a.play(&b.explode, Some(origin), 1.0);
+                        a.play_attn(&b.explode, Some(origin), 1.0, 0.25); // CS Explode2
                         if let Some(s) = b.debris.get(n as usize % b.debris.len().max(1)) {
                             a.play(s, Some(origin), 0.55);
                         }
@@ -1169,7 +1219,10 @@ impl Engine {
             let line = hitscan(&self.collision, self.scene.targets().chain(self.scene.remote_targets(shooter)), origin, dir, c.range);
             let hit = melee_hit(&self.collision, line, self.scene.remote_boxes(shooter), origin, dir, c.range);
             let at = if view { None } else { Some(origin) };
-            self.scene.melee_sound(weapon, alt, hit.target.is_some(), hit.world, at, &mut self.audio);
+            // CS TEXTURETYPE_PlaySound traces on to twice the hit distance for the texture.
+            let tex = crate::lightpoint::texture_at(&self.bsp, origin, origin + dir * c.range * 2.0);
+            let surface = (self.materials.of(tex.unwrap_or("")), hit.point);
+            self.scene.melee_sound(weapon, alt, hit.target.is_some(), hit.world, at, surface, &mut self.audio);
             return;
         }
         let range = c.range;

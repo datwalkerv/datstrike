@@ -29,7 +29,10 @@ pub fn sound_path(p: &str) -> Option<String> {
 
 /// Sounds the client plays by numbered name (`player/pl_step{n}.wav`, see `crates/client`): every
 /// sound whose path starts with one of these prefixes is shipped.
-pub const SOUND_PREFIXES: [&str; 10] = ["player/pl_step", "player/pl_fallpain", "player/die", "player/headshot", "player/bhit_flesh-", "radio/", "items/", "misc/pb", "datstrike/", "round_end/"];
+pub const SOUND_PREFIXES: [&str; 19] = [
+    // Footsteps and knife hits per surface material (`client::materials`).
+    "player/pl_step", "player/pl_metal", "player/pl_dirt", "player/pl_duct", "player/pl_grate", "player/pl_tile", "player/pl_slosh", "player/pl_snow", "debris/wood", "debris/glass",
+    "player/pl_fallpain", "player/die", "player/headshot", "player/bhit_flesh-", "radio/", "items/", "misc/pb", "datstrike/", "round_end/"];
 
 /// The files the game uses, picked from `files` (sorted; first wins on duplicate names):
 /// the player models, every weapon's view, player and world model, the sounds matching [`SOUND_PREFIXES`],
@@ -98,12 +101,14 @@ pub fn used_files(files: &[SourceFile], weapons: &[WeaponDef]) -> Result<Vec<Sou
             None => missing.push(format!("sound {s}")),
         }
     }
-    for f in sorted {
+    for f in &sorted {
         let in_dir = sound_path(&f.0).is_some_and(|s| SOUND_PREFIXES.iter().any(|p| s.starts_with(p)) && !sounds.contains(&s));
         if in_dir && (basename(&f.0).ends_with(".wav") || basename(&f.0).ends_with(".mp3")) {
-            out.push(f.clone());
+            out.push((*f).clone());
         }
     }
+    // The surface material list; without it every surface is concrete, as in CS.
+    out.extend(sorted.iter().find(|(p, _)| sound_path(p).as_deref() == Some("materials.txt")).map(|f| (*f).clone()));
     if !missing.is_empty() {
         return Err(format!("missing {}", missing.join(", ")));
     }

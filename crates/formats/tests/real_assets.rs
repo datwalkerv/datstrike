@@ -71,6 +71,11 @@ fn dust2_vis_from_spawn() {
     b.decompress_vis(leaf, &mut row);
     let visible: u32 = row.iter().map(|x| x.count_ones()).sum();
     assert!(visible > 0 && (visible as usize) < b.num_visleafs(), "PVS should cull something: {visible}");
+    let mut pas = Vec::new();
+    b.decompress_pas(leaf, &mut pas);
+    assert!(row.iter().zip(&pas).all(|(v, a)| v & !a == 0), "PAS contains the PVS");
+    let audible: u32 = pas.iter().map(|x| x.count_ones()).sum();
+    assert!(audible > visible && (audible as usize) < b.num_visleafs(), "PAS grows the PVS but still culls: {visible} -> {audible}");
 }
 
 #[test]

@@ -398,6 +398,22 @@ impl Bsp {
         out.resize(row, 0); // truncated vis data: remaining leaves invisible
     }
 
+    /// Potentially audible set of `leaf` (GoldSrc `SV_CalcPAS`): every leaf potentially visible
+    /// from a leaf in its PVS. Same bit layout as `decompress_vis`.
+    pub fn decompress_pas(&self, leaf: usize, out: &mut Vec<u8>) {
+        let mut pvs = Vec::new();
+        self.decompress_vis(leaf, &mut pvs);
+        out.clear();
+        out.extend_from_slice(&pvs);
+        let mut row = Vec::new();
+        for bit in 0..self.num_visleafs() {
+            if pvs[bit >> 3] & (1 << (bit & 7)) != 0 {
+                self.decompress_vis(bit + 1, &mut row);
+                out.iter_mut().zip(&row).for_each(|(o, r)| *o |= r);
+            }
+        }
+    }
+
     /// Leaf containing point `p` (hull 0 BSP walk).
     pub fn point_leaf(&self, p: [f32; 3]) -> usize {
         let mut n = self.models[0].headnode[0];
