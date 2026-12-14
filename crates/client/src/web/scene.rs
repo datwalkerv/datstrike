@@ -13,7 +13,7 @@ use crate::viewmodel::{Action, ViewAnim, ViewSequences};
 use crate::vis::Frustum;
 use formats::{bsp::Bsp, mdl::Mdl, pak::Pak};
 use glam::{Mat4, Vec3};
-use sim::combat::{group, Target, WeaponEvent, MAX_HEALTH};
+use sim::combat::{group, player_absbox, Target, WeaponEvent, MAX_HEALTH};
 use sim::protocol::{ItemSnap, PlayerSnap, KEVLAR_ITEM, SHIELD_ITEM, SUIT_ITEM};
 use sim::weapons::{anim_ext, Secondary, Sequences, WeaponDef, WeaponDefs, KEVLAR_WORLD_MODEL, SHIELD_WORLD_MODEL, SUIT_WORLD_MODEL};
 use std::collections::HashMap;
@@ -621,6 +621,7 @@ impl Scene {
             hitboxes: &self.models[r.model].mdl.hitboxes,
             bones: &r.bones,
             shield: r.shield.0 && self.weapons[r.weapon].def.bomb.is_none(),
+            absbox: Some(player_absbox(r.origin, r.ducked)),
         })
     }
 
@@ -631,6 +632,7 @@ impl Scene {
             hitboxes: &self.models[d.model].mdl.hitboxes,
             bones: &d.bones,
             shield: false,
+            absbox: None, // dummies are local practice targets, not engine-linked players
         })
     }
 

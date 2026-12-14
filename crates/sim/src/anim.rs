@@ -70,6 +70,31 @@ pub fn lerp_pose(a: BonePose, b: BonePose, t: f32) -> BonePose {
 
 /// Local pose of every bone in `seq` at fractional `frame`; `blend` (0..1) mixes blends 0 and 1.
 pub fn sample(mdl: &Mdl, seq: usize, frame: f32, blend: f32, out: &mut [BonePose]) {
+    // `blend` spans all blends evenly.
+    let last = mdl.sequences[seq].num_blends.max(1) as usize - 1;
+    let k = blend.clamp(0.0, 1.0) * last as f32;
+    let (b0, kt) = ((k as usize).min(last), k.fract());
+    let b1 = (b0 + 1).min(last);
+    sample_with(mdl, seq, frame, out, |at| if b1 != b0 { lerp_pose(at(b0), at(b1), kt) } else { at(b0) });
+}
+
+/// CS player aim sequences have 9 blends in a 3x3 grid: blend `col + 3 * row`, the column
+/// turning the torso (left, centre, right) and the row the pitch (up, level, down). `yaw` and
+/// `pitch` are the 0..255 blend values of `CalculateYawBlend`/`CalculatePitchBlend`; mixed as the
+/// CS server's `SV_StudioSetupBones` does. Sequences without 9 blends play blend 0.
+pub fn sample_aim(mdl: &Mdl, seq: usize, frame: f32, yaw: f32, pitch: f32, out: &mut [BonePose]) {
+    if mdl.sequences[seq].num_blends != 9 {
+        return sample(mdl, seq, frame, 0.0, out);
+    }
+    // 0..127 blends from the first column/row to the middle one, 128..255 from the middle on.
+    let half = |v: f32| if v <= 127.0 { (0, v * 2.0 / 255.0) } else { (1, 2.0 * (v - 127.0) / 255.0) };
+    let ((c, s), (r, t)) = (half(yaw), half(pitch));
+    let i = c + 3 * r;
+    sample_with(mdl, seq, frame, out, |at| lerp_pose(lerp_pose(at(i), at(i + 1), s), lerp_pose(at(i + 3), at(i + 4), s), t));
+}
+
+/// Per bone: `mix` gets the bone's pose in a given blend (frame-interpolated) and combines them.
+fn sample_with(mdl: &Mdl, seq: usize, frame: f32, out: &mut [BonePose], mix: impl Fn(&dyn Fn(usize) -> BonePose) -> BonePose) {
     let s = &mdl.sequences[seq];
     let n = s.num_frames;
     let f0 = (frame.max(0.0) as u32).min(n - 1);
@@ -81,20 +106,12 @@ pub fn sample(mdl: &Mdl, seq: usize, frame: f32, blend: f32, out: &mut [BonePose
         f0
     };
     let t = (frame - f0 as f32).clamp(0.0, 1.0);
-    // `blend` spans all blends evenly (CS aim sequences have 9, one per 22.5 degrees of pitch).
-    let last = s.num_blends.max(1) as usize - 1;
-    let k = blend.clamp(0.0, 1.0) * last as f32;
-    let (b0, kt) = ((k as usize).min(last), k.fract());
-    let b1 = (b0 + 1).min(last);
     for (b, o) in out.iter_mut().enumerate().take(mdl.bones.len()) {
         let at = |bl| {
             let (a, c) = (raw_pose(mdl, seq, bl, f0, b), raw_pose(mdl, seq, bl, f1, b));
             BonePose { pos: a.pos.lerp(c.pos, t), rot: a.rot.slerp(c.rot, t) }
         };
-        let mut p = at(b0);
-        if b1 != b0 {
-            p = lerp_pose(p, at(b1), kt);
-        }
+        let mut p = mix(&at);
         // Root motion is applied by the game, not the animation.
         if b as u32 == s.motion_bone {
             for axis in 0..3 {
@@ -107,18 +124,23 @@ pub fn sample(mdl: &Mdl, seq: usize, frame: f32, blend: f32, out: &mut [BonePose
     }
 }
 
-/// Index of `Bip01 Spine`: it and every bone below it are the upper body; CS plays the gait
-/// (legs) sequence on all other bones (root, pelvis, thighs, calves...).
+/// Index of `Bip01 Spine`, the first bone of the upper body.
 pub fn spine_bone(mdl: &Mdl) -> Option<usize> {
     mdl.bones.iter().position(|b| b.name.eq_ignore_ascii_case("Bip01 Spine"))
 }
 
-/// Per bone: true if it is `spine` or below it (parents precede children, validated at parse).
-pub fn upper_body(mdl: &Mdl, spine: usize, out: &mut Vec<bool>) {
+/// Per bone: true if CS plays the gait (legs) sequence on it. The CS server walks the bones in
+/// order: `Bip01 Spine` starts the upper body, a child of `Bip01 Pelvis` (a thigh) ends it.
+pub fn gait_bones(mdl: &Mdl, out: &mut Vec<bool>) {
     out.clear();
-    for (i, b) in mdl.bones.iter().enumerate() {
-        let up = i == spine || (b.parent >= 0 && out[b.parent as usize]);
-        out.push(up);
+    let mut copy = true;
+    for b in &mdl.bones {
+        if b.name == "Bip01 Spine" {
+            copy = false;
+        } else if b.parent >= 0 && mdl.bones[b.parent as usize].name == "Bip01 Pelvis" {
+            copy = true;
+        }
+        out.push(copy);
     }
 }
 

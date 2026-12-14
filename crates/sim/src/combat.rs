@@ -895,6 +895,15 @@ pub struct Target<'a> {
     pub bones: &'a [Mat4],
     /// Its shield hitbox stops bullets (`Loadout::shield_blocks`); otherwise it is skipped.
     pub shield: bool,
+    /// Its link box (`player_absbox`): the engine only tests the hitboxes of a player whose box
+    /// meets the bullet's bounds. None skips that check.
+    pub absbox: Option<(Vec3, Vec3)>,
+}
+
+/// A player's `absmin`/`absmax` as the engine links it: the hull around `origin`, 1 unit larger.
+pub fn player_absbox(origin: Vec3, ducked: bool) -> (Vec3, Vec3) {
+    let (lo, hi) = if ducked { Hull::Duck } else { Hull::Stand }.extents();
+    (origin + lo - Vec3::ONE, origin + hi + Vec3::ONE)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -931,13 +940,23 @@ fn ray_box(bone: &Mat4, mins: Vec3, maxs: Vec3, origin: Vec3, dir: Vec3) -> Opti
 }
 
 /// Trace a bullet: the world first, then every target's hitboxes up to the world impact.
+/// As GoldSrc with `sv_clienttrace 1`: a player is skipped when its link box misses the bounds of
+/// the whole trace (`SV_MoveBounds`, 1 unit larger), and each hitbox face is pushed out by half a
+/// unit along every world axis (`R_StudioHull`), so a box grows by up to 0.87 units per side.
 pub fn hitscan<'a>(world: &dyn Collide, targets: impl IntoIterator<Item = Target<'a>>, origin: Vec3, dir: Vec3, range: f32) -> Hit {
-    let tr = world.trace(origin, origin + dir * range, Hull::Point);
+    let end = origin + dir * range;
+    let tr = world.trace(origin, end, Hull::Point);
     let mut best = Hit { distance: tr.fraction * range, point: tr.end, target: None, world: tr.fraction < 1.0 };
+    let (lo, hi) = (origin.min(end) - Vec3::ONE, origin.max(end) + Vec3::ONE);
     for t in targets {
+        if t.absbox.is_some_and(|(min, max)| lo.cmpgt(max).any() || hi.cmplt(min).any()) {
+            continue;
+        }
         for hb in t.hitboxes.iter().filter(|hb| t.shield || hb.group != group::SHIELD) {
             let Some(bone) = t.bones.get(hb.bone as usize) else { continue };
-            if let Some(d) = ray_box(bone, Vec3::from(hb.mins), Vec3::from(hb.maxs), origin, dir) {
+            // Face k's normal is the bone's axis k; its push is 0.5 * (|n.x| + |n.y| + |n.z|).
+            let grow = Vec3::from_array([bone.x_axis, bone.y_axis, bone.z_axis].map(|a| 0.5 * a.truncate().abs().element_sum()));
+            if let Some(d) = ray_box(bone, Vec3::from(hb.mins) - grow, Vec3::from(hb.maxs) + grow, origin, dir) {
                 if d < best.distance {
                     best = Hit { distance: d, point: origin + dir * d, target: Some((t.id, hb.group)), world: false };
                 }
@@ -1354,14 +1373,21 @@ mod tests {
         let boxes = [hb(2, [-8.0, -8.0, -8.0], [8.0, 8.0, 8.0]), hb(1, [-4.0, -4.0, 10.0], [4.0, 4.0, 18.0]), shield];
         let near = [Mat4::from_translation(Vec3::new(100.0, 0.0, 0.0))];
         let far = [Mat4::from_translation(Vec3::new(300.0, 0.0, 0.0))];
-        let shielded = |shield| [Target { id: 7, hitboxes: &boxes, bones: &near, shield }, Target { id: 8, hitboxes: &boxes, bones: &far, shield }];
+        let shielded = |shield| [Target { id: 7, hitboxes: &boxes, bones: &near, shield, absbox: None }, Target { id: 8, hitboxes: &boxes, bones: &far, shield, absbox: None }];
         let targets = || shielded(false);
 
         let h = hitscan(&world, targets(), Vec3::ZERO, Vec3::X, 8192.0);
         assert_eq!(h.target, Some((7, 2)), "the shield box in front is ignored without a shield");
         let s = hitscan(&world, shielded(true), Vec3::ZERO, Vec3::X, 8192.0);
-        assert_eq!((s.target, s.distance), (Some((7, group::SHIELD)), 40.0), "a carried shield stops it");
-        assert!((h.distance - 92.0).abs() < 1e-3);
+        // Every box is half a unit larger per side (sv_clienttrace 1).
+        assert_eq!((s.target, s.distance), (Some((7, group::SHIELD)), 39.5), "a carried shield stops it");
+        assert!((h.distance - 91.5).abs() < 1e-3);
+        let edge = |y| hitscan(&world, targets(), Vec3::new(0.0, y, 0.0), Vec3::X, 8192.0).target;
+        assert_eq!((edge(8.4), edge(8.6)), (Some((7, 2)), None), "the grown edge is at 8.5");
+        // A level shot over a player's link box skips its hitboxes, even ones poking out of it.
+        let linked = |top: f32| [Target { id: 7, hitboxes: &boxes, bones: &near, shield: false, absbox: Some((Vec3::splat(-1000.0), Vec3::new(1000.0, 1000.0, top))) }];
+        let over = |top| hitscan(&world, linked(top), Vec3::new(0.0, 0.0, 14.0), Vec3::X, 8192.0).target;
+        assert_eq!((over(12.0), over(13.5)), (None, Some((7, 1))), "trace bounds are 1 unit larger");
         let head = hitscan(&world, targets(), Vec3::new(0.0, 0.0, 14.0), Vec3::X, 8192.0);
         assert_eq!(head.target, Some((7, 1)));
         let miss = hitscan(&world, targets(), Vec3::new(0.0, 0.0, 50.0), Vec3::X, 8192.0);

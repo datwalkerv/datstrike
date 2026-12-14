@@ -1,11 +1,11 @@
 //! Third-person player animation, CS style: a gait sequence (idle/walk/run/crouch/jump) drives the
-//! legs, facing the direction of movement (`gait_yaw`); an upper-body sequence (`ref_aim_<weapon>`,
-//! `ref_shoot_*`, `ref_reload_*`, `crouch_*`) drives `Bip01 Spine` and everything below it, with
-//! the aim pitch selecting between the sequence's blends and the spine twisted back toward the view.
+//! legs, and the model faces the legs (`gait_yaw`, the movement direction); an upper-body sequence
+//! (`ref_aim_<weapon>`, `ref_shoot_*`, `ref_reload_*`, `crouch_*`) drives `Bip01 Spine` and up,
+//! its 3x3 blend grid turning the torso toward the view and pitching it (`anim::sample_aim`).
 
-use crate::anim::{build_matrices, find_sequence, frame_at, lerp_pose, sample, sequence_duration, spine_bone, upper_body, BonePose, MAX_BONES};
+use crate::anim::{build_matrices, find_sequence, frame_at, gait_bones, lerp_pose, sample, sample_aim, sequence_duration, BonePose, MAX_BONES};
 use formats::mdl::Mdl;
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Vec3};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Body {
@@ -24,13 +24,6 @@ pub enum Upper {
 
 /// Gait crossfade length (seconds) when the leg sequence changes.
 const GAIT_FADE: f32 = 0.15;
-/// Legs turn toward the movement direction at this rate (degrees per second).
-const GAIT_TURN: f32 = 720.0;
-const MAX_TWIST: f32 = 120.0;
-/// Legs run backwards (facing away from the movement) past this angle from the view, and turn
-/// forwards again below `BACK_EXIT` (hysteresis, so strafing doesn't flicker).
-const BACK_ENTER: f32 = 100.0;
-const BACK_EXIT: f32 = 80.0;
 
 /// Animation state of one player. Small and `Copy`, so the server can keep a per-tick history
 /// of it for lag compensation and re-pose any past tick exactly.
@@ -45,6 +38,8 @@ pub struct PlayerAnim {
     /// Leg facing, degrees (None: not advanced yet, face the view); `backward`: the gait plays in reverse.
     pub gait_yaw: Option<f32>,
     pub backward: bool,
+    /// CS `m_flYawModifier`: how fast standing legs turn to the view (sticky, set at 5° and 90°).
+    pub yaw_modifier: f32,
     /// Previous gait sequence, its clock, and the remaining crossfade weight (1 -> 0).
     pub prev_gait: u16,
     pub prev_time: f32,
@@ -62,6 +57,7 @@ impl Default for PlayerAnim {
             gait: None,
             gait_yaw: None,
             backward: false,
+            yaw_modifier: 0.0,
             prev_gait: 0,
             prev_time: 0.0,
             fade: 0.0,
@@ -113,10 +109,11 @@ fn gait_sequence(mdl: &Mdl, input: &AnimInput) -> usize {
     let speed = input.velocity.truncate().length();
     let name = match (input.ducked, speed) {
         (false, _) if !input.on_ground => "jump",
-        (true, s) if s > 5.0 => "crouchrun",
+        // CS SetAnimation: any 2D speed walks, over 135 runs.
+        (true, s) if s > 0.0 => "crouchrun",
         (true, _) => "crouch_idle",
         (false, s) if s > 135.0 => "run",
-        (false, s) if s > 5.0 => "walk",
+        (false, s) if s > 0.0 => "walk",
         _ => "idle1",
     };
     find_sequence(mdl, name).unwrap_or(0)
@@ -157,25 +154,36 @@ impl PlayerAnim {
             self.upper = Upper::Aim;
         }
 
-        // Legs face the movement (or away from it when moving backwards), else the view.
-        let speed = input.velocity.truncate().length();
-        let target = if speed > 5.0 {
-            let move_yaw = input.velocity.y.atan2(input.velocity.x).to_degrees();
-            let off = angle_diff(move_yaw, input.yaw).abs();
-            self.backward = if self.backward { off > BACK_EXIT } else { off > BACK_ENTER };
-            if self.backward { move_yaw + 180.0 } else { move_yaw }
-        } else {
+        // CS StudioEstimateGait + CalculateYawBlend: moving, the legs face the movement, or away
+        // from it (running backwards) past 120° from the view; standing, they ease toward the view.
+        // shortcut: velocity stands in for CS's per-frame origin delta; they differ only when blocked.
+        let mut gait = self.gait_yaw.unwrap_or(input.yaw);
+        if dt > 0.0 {
             self.backward = false;
-            input.yaw
-        };
-        let cur = self.gait_yaw.unwrap_or(input.yaw);
-        let d = angle_diff(target, cur);
-        let gait = cur + d.clamp(-GAIT_TURN * dt, GAIT_TURN * dt);
-        // The torso twists at most 120° from the legs (GoldSrc: 4 spine controllers of ±30°);
-        // past that, e.g. after a flick, the legs are pulled round instead.
-        let twist = angle_diff(input.yaw, gait);
-        let gait = if twist.abs() > MAX_TWIST { input.yaw - MAX_TWIST * twist.signum() } else { gait };
+            if input.velocity.length() >= 5.0 && input.velocity.truncate() != glam::Vec2::ZERO {
+                gait = input.velocity.y.atan2(input.velocity.x).to_degrees();
+                let off = angle_diff(input.yaw, gait);
+                if off.abs() > 120.0 {
+                    gait -= 180.0 * off.signum();
+                    self.backward = true;
+                }
+            } else {
+                let diff = angle_diff(input.yaw, gait);
+                if diff.abs() < 5.0 {
+                    self.yaw_modifier = 0.05;
+                }
+                if diff.abs() > 90.0 {
+                    self.yaw_modifier = 3.5;
+                }
+                let step = diff * if dt < 0.25 { dt * self.yaw_modifier } else { dt.min(1.0) };
+                // CS truncates the step to whole degrees before its 0.1 dead zone: smaller steps are dropped.
+                if step.trunc() != 0.0 {
+                    gait += step;
+                }
+            }
+        }
         self.gait_yaw = Some(gait.rem_euclid(360.0));
+        let speed = input.velocity.truncate().length();
 
         let seq = gait_sequence(mdl, input);
         if let Some(old) = self.gait.filter(|&g| g as usize != seq) {
@@ -206,8 +214,21 @@ impl PlayerAnim {
         one_shot.or_else(aim).unwrap_or_else(|| gait_sequence(mdl, input))
     }
 
-    /// Model-space bone matrices for the current state.
+    /// Model-space bone matrices for the current state, as drawn.
     pub fn pose(&self, mdl: &Mdl, input: &AnimInput, scratch: &mut AnimScratch, out: &mut Vec<Mat4>) {
+        self.pose_as(mdl, input, false, scratch, out);
+    }
+
+    /// The pose bullets are traced against, as the CS 1.6 server builds it (`SV_StudioSetupBones`
+    /// in the game DLL, `SV_StudioPlayerTracePose` in the engine). Unlike the drawn pose, the legs
+    /// hold the first frame of their gait sequence (no crossfade), they only come from the gait
+    /// when the upper sequence has the aim grid (reloads play on the whole body), and pitch the
+    /// upper sequence's blends can't show tilts the whole model.
+    pub fn pose_hitboxes(&self, mdl: &Mdl, input: &AnimInput, scratch: &mut AnimScratch, out: &mut Vec<Mat4>) {
+        self.pose_as(mdl, input, true, scratch, out);
+    }
+
+    fn pose_as(&self, mdl: &Mdl, input: &AnimInput, trace: bool, scratch: &mut AnimScratch, out: &mut Vec<Mat4>) {
         if let Body::Dead(seq) = self.body {
             let root = Mat4::from_translation(input.origin) * Mat4::from_rotation_z(input.yaw.to_radians());
             sample(mdl, seq, frame_at(mdl, seq, self.upper_time), 0.0, &mut scratch.upper);
@@ -217,46 +238,54 @@ impl PlayerAnim {
         let gait = self.gait.map_or_else(|| gait_sequence(mdl, input), |g| g as usize);
         let upper = self.upper_seq(mdl, input);
         let u = &mdl.sequences[upper];
-        // Blends span blend_start..blend_end degrees of view pitch (-90 looking up .. 90 looking down).
-        let (b0, b1) = (u.blend_start[0], u.blend_end[0]);
-        let blend = if (b1 - b0).abs() > 1e-3 { ((input.pitch - b0) / (b1 - b0)).clamp(0.0, 1.0) } else { 0.0 };
-
-        sample(mdl, gait, frame_at(mdl, gait, self.gait_time), 0.0, &mut scratch.gait);
-        if self.fade > 0.0 {
-            let prev = self.prev_gait as usize;
-            sample(mdl, prev, frame_at(mdl, prev, self.prev_time), 0.0, &mut scratch.upper);
-            for (g, p) in scratch.gait.iter_mut().zip(&scratch.upper).take(mdl.bones.len()) {
-                *g = lerp_pose(*g, *p, self.fade);
+        let gait_yaw = self.gait_yaw.unwrap_or(input.yaw);
+        // CalculateYawBlend: 0 is the view 90° left of the legs, 255 90° right (kept fractional).
+        let yaw = 255.0 - (angle_diff(input.yaw, gait_yaw) / 90.0 * 128.0 + 127.0).clamp(0.0, 255.0);
+        // CalculatePitchBlend: 0 looking 45° up or more, 255 45° down or more (whole steps).
+        let range = (-input.pitch).trunc();
+        let pitch = if range <= -45.0 {
+            255.0
+        } else if range >= 45.0 {
+            0.0
+        } else {
+            ((45.0 - range) * (255.0 / 90.0)).trunc()
+        };
+        let legs = !trace || u.num_blends == 9;
+        if legs {
+            if trace {
+                sample(mdl, gait, 0.0, 0.0, &mut scratch.gait);
+            } else {
+                sample(mdl, gait, frame_at(mdl, gait, self.gait_time), 0.0, &mut scratch.gait);
+                if self.fade > 0.0 {
+                    let prev = self.prev_gait as usize;
+                    sample(mdl, prev, frame_at(mdl, prev, self.prev_time), 0.0, &mut scratch.upper);
+                    for (g, p) in scratch.gait.iter_mut().zip(&scratch.upper).take(mdl.bones.len()) {
+                        *g = lerp_pose(*g, *p, self.fade);
+                    }
+                }
             }
         }
-        sample(mdl, upper, frame_at(mdl, upper, self.upper_time), blend, &mut scratch.upper);
-        let spine = spine_bone(mdl);
-        if let Some(sp) = spine {
-            upper_body(mdl, sp, &mut scratch.mask);
-            for (i, &up) in scratch.mask.iter().enumerate() {
-                if !up {
+        sample_aim(mdl, upper, frame_at(mdl, upper, self.upper_time), yaw, pitch, &mut scratch.upper);
+        if legs {
+            gait_bones(mdl, &mut scratch.mask);
+            for (i, &g) in scratch.mask.iter().enumerate() {
+                if g {
                     scratch.upper[i] = scratch.gait[i];
                 }
             }
         }
 
-        // The model faces the legs; the spine chain (4 joints) twists the torso back to the view.
-        let gait_yaw = self.gait_yaw.unwrap_or(input.yaw);
-        let twist = angle_diff(input.yaw, gait_yaw).to_radians() / 4.0;
-        let root = Mat4::from_translation(input.origin) * Mat4::from_rotation_z(gait_yaw.to_radians());
-        out.clear();
-        for (i, b) in mdl.bones.iter().enumerate() {
-            let p = &scratch.upper[i];
-            let mut m = Mat4::from_rotation_translation(p.rot, p.pos);
-            m = if b.parent < 0 { root * m } else { out[b.parent as usize] * m };
-            // Bip01 Spine..Spine3 are consecutive in the CS skeleton.
-            if spine.is_some_and(|sp| i >= sp && i < sp + 4) && twist != 0.0 {
-                // Rotate about the world vertical through this joint.
-                let (_, rot, _) = m.to_scale_rotation_translation();
-                m *= Mat4::from_quat(Quat::from_axis_angle(rot.inverse() * Vec3::Z, twist));
-            }
-            out.push(m);
+        let mut root = Mat4::from_translation(input.origin) * Mat4::from_rotation_z(gait_yaw.to_radians());
+        if trace {
+            // Engine R_StudioPlayerBlend: the model's pitch (a third of the view's, negated) beyond
+            // the sequence's blend range turns the whole model, about Y (GoldSrc AngleMatrix).
+            let a = -input.pitch / 3.0;
+            let b = (a * 3.0).trunc();
+            let (lo, hi) = (u.blend_start[0], u.blend_end[0]);
+            let left = if b < lo { a - lo / 3.0 } else if b <= hi { 0.0 } else { a - hi / 3.0 };
+            root *= Mat4::from_rotation_y((-left).to_radians());
         }
+        build_matrices(mdl, &scratch.upper, root, out);
     }
 
     /// `advance` then `pose`.
@@ -300,6 +329,7 @@ impl BoneMerge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::anim::spine_bone;
 
     fn load(rel: &str) -> Option<Mdl> {
         let p = format!("{}/../../assets/{rel}", env!("CARGO_MANIFEST_DIR"));
@@ -334,13 +364,21 @@ mod tests {
     }
 
     #[test]
-    fn a_flick_twists_the_torso_at_most_120_degrees() {
+    fn standing_legs_turn_to_a_flick_as_cs_does() {
         let Some(pl) = load("models/players/urban/urban.mdl") else { return };
         let mut anim = PlayerAnim::default();
         anim.advance(&pl, &input(Vec3::ZERO), 0.1);
-        anim.advance(&pl, &AnimInput { yaw: 179.0, ..input(Vec3::ZERO) }, 1.0 / 64.0);
-        let twist = angle_diff(179.0, anim.gait_yaw.unwrap());
-        assert!(twist.abs() <= MAX_TWIST + 0.01, "torso twisted {twist}°");
+        let turn = |a: &mut PlayerAnim, ticks| {
+            for _ in 0..ticks {
+                a.advance(&pl, &AnimInput { yaw: 100.0, ..input(Vec3::ZERO) }, 1.0 / 64.0);
+            }
+            angle_diff(100.0, a.gait_yaw.unwrap())
+        };
+        // Past 90° the modifier is 3.5: 100° * 3.5 / 64 = 5.47° on the first tick.
+        assert!((turn(&mut anim, 1) - 94.53).abs() < 0.01);
+        // Steps under 1° are dropped (100 * (1 - 3.5/64)^n stops once a step is < 1°, ~18°).
+        let left = turn(&mut anim, 256);
+        assert!(left > 10.0 && left < 19.0, "legs stop {left}° short of the view");
     }
 
     /// Strafing (legs 90° off the view) and backpedalling, every skin's gun points along the view.
@@ -362,7 +400,8 @@ mod tests {
                 let still = aim(Vec3::ZERO, yaw);
                 for v in [Vec3::new(0.0, 250.0, 0.0), Vec3::new(0.0, -250.0, 0.0), Vec3::new(-250.0, 0.0, 0.0), Vec3::new(180.0, 180.0, 0.0)] {
                     let off = angle_diff(aim(v, yaw), still);
-                    assert!(off.abs() < 10.0, "{f} yaw {yaw} moving {v}: gun {off}° off the view");
+                    // The CS aim grid turns the torso a little short of the view (up to ~24° on strafes).
+                    assert!(off.abs() < 25.0, "{f} yaw {yaw} moving {v}: gun {off}° off the view");
                 }
             }
         }
@@ -433,6 +472,49 @@ mod tests {
     }
 
     #[test]
+    fn aim_blends_are_a_yaw_by_pitch_grid() {
+        let Some(pl) = load("models/players/terror/terror.mdl") else { return };
+        let (mut scratch, mut bones) = (AnimScratch::default(), Vec::new());
+        let head = pl.bones.iter().position(|b| b.name == "Bip01 Head").unwrap();
+        // Legs fixed facing +X; the view turned left or right of them, or pitched.
+        let mut look = |yaw: f32, pitch: f32| {
+            let a = PlayerAnim { gait_yaw: Some(0.0), ..PlayerAnim::default() };
+            a.pose(&pl, &AnimInput { yaw, pitch, ..input(Vec3::ZERO) }, &mut scratch, &mut bones);
+            bones[head].x_axis.truncate() // the head bone's long axis, up through the skull
+        };
+        let (left, centre, right) = (look(60.0, 0.0), look(0.0, 0.0), look(-60.0, 0.0));
+        // Turning the view changes where the head leans sideways, not how far it pitches.
+        assert!((left.y - centre.y).abs() > 0.1 && (right.y - centre.y).abs() > 0.1 && (left.y - right.y).abs() > 0.2, "{left} {centre} {right}");
+        let (up, down) = (look(0.0, -45.0), look(0.0, 45.0));
+        assert!(down.z < up.z - 0.2, "looking down tips the head forward: up {up} down {down}");
+    }
+
+    #[test]
+    fn hitbox_pose_freezes_the_legs_like_the_cs_server() {
+        let Some(pl) = load("models/players/terror/terror.mdl") else { return };
+        let (mut scratch, mut bones) = (AnimScratch::default(), Vec::new());
+        let calf = pl.bones.iter().position(|b| b.name == "Bip01 L Calf").unwrap();
+        let run = input(Vec3::new(250.0, 0.0, 0.0));
+        let mut a = PlayerAnim::default();
+        let mut at = |a: &PlayerAnim, trace: bool| {
+            a.pose_as(&pl, &run, trace, &mut scratch, &mut bones);
+            bones[calf].w_axis.truncate()
+        };
+        a.advance(&pl, &run, 0.1);
+        let (drawn1, traced1) = (at(&a, false), at(&a, true));
+        a.advance(&pl, &run, 0.2);
+        let (drawn2, traced2) = (at(&a, false), at(&a, true));
+        assert!(drawn1.distance(drawn2) > 2.0, "drawn legs run");
+        assert!(traced1.distance(traced2) < 1e-4, "traced legs hold gait frame 0");
+        // Reloads have no aim grid: the CS server plays them on the whole body, legs included.
+        let mut r = PlayerAnim::default();
+        r.advance(&pl, &AnimInput { reloading: true, ..run }, 0.1);
+        let mut gait_legs = PlayerAnim::default();
+        gait_legs.advance(&pl, &run, 0.1);
+        assert!(at(&r, true).distance(at(&gait_legs, true)) > 0.5, "reload legs are not the gait's");
+    }
+
+    #[test]
     fn bullets_hit_posed_hitboxes_head_to_legs() {
         use crate::combat::{group, hitscan, Target};
         let Some(pl) = load("models/players/terror/terror.mdl") else {
@@ -449,7 +531,7 @@ mod tests {
         let hits: Vec<(i32, i32)> = (-36..=40)
             .step_by(2)
             .filter_map(|z| {
-                let t = Target { id: 0, hitboxes: &pl.hitboxes, bones: &bones, shield: false };
+                let t = Target { id: 0, hitboxes: &pl.hitboxes, bones: &bones, shield: false, absbox: None };
                 let h = hitscan(&world, [t], Vec3::new(-300.0, y, z as f32), Vec3::X, 8192.0);
                 h.target.map(|(_, g)| (z, g))
             })

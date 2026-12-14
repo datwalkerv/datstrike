@@ -3,7 +3,7 @@
 
 use formats::mdl::Mdl;
 use glam::{Mat4, Vec3};
-use sim::combat::{angle_vectors, group, hit_damage, hitscan, melee_hit, Target, WeaponEvent};
+use sim::combat::{angle_vectors, group, hit_damage, hitscan, melee_hit, player_absbox, Target, WeaponEvent};
 use sim::player::{addons, buttons, run_cmd, time_of, Actor, PlayerCmd};
 use sim::playeranim::{death_sequence, AnimInput, AnimScratch, PlayerAnim, DEATH_SEQUENCES};
 use sim::pmove::{TICK_DT, TICK_RATE};
@@ -292,11 +292,6 @@ pub fn clean_name(raw: &str) -> String {
     } else {
         s
     }
-}
-
-fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
-    let d = (b - a + 540.0).rem_euclid(360.0) - 180.0;
-    a + d * t
 }
 
 impl Game {
@@ -956,36 +951,35 @@ impl Game {
         }
     }
 
-    /// Pose of player `p` at fractional server tick `t` from its history (lag compensation).
-    fn pose_at(&self, p: &Player, t: f64, out: &mut Vec<Mat4>, scratch: &mut AnimScratch) -> bool {
+    /// CS lag compensation (`SV_SetupMove`) for a shot seen at fractional tick `t`: a living
+    /// player is moved back to where it was then (interpolated), and nothing else; its facing, aim,
+    /// stance, weapon and animation stay current. One that has since moved over 128 units on an
+    /// axis (`SV_UnlagCheckTeleport`) stays where it is. Returns (that origin, its current state).
+    fn unlagged(p: &Player, t: f64) -> Option<(Vec3, &History)> {
         let h = &p.history;
-        let Some(last) = h.back() else { return false };
+        let last = h.back().filter(|l| l.alive)?;
         let i = h.partition_point(|e| (e.tick as f64) <= t);
-        let (a, b) = if i == 0 { (h[0], h[0]) } else if i >= h.len() { (*last, *last) } else { (h[i - 1], h[i]) };
+        let (a, b) = if i == 0 { (&h[0], &h[0]) } else if i >= h.len() { (last, last) } else { (&h[i - 1], &h[i]) };
         let f = if b.tick > a.tick { ((t - a.tick as f64) / (b.tick - a.tick) as f64).clamp(0.0, 1.0) as f32 } else { 0.0 };
-        let near = if f < 0.5 { a } else { b };
-        if !near.alive {
-            return false;
-        }
-        let input = AnimInput {
-            origin: a.origin.lerp(b.origin, f),
-            yaw: lerp_angle(a.yaw, b.yaw, f),
-            pitch: a.pitch + (b.pitch - a.pitch) * f,
-            velocity: a.velocity.lerp(b.velocity, f),
-            ducked: near.ducked,
-            on_ground: true, // advance-only
-            reloading: false,
-            anim_ext: anim_ext(&self.a.defs[near.weapon], near.shield, near.shield_up),
-        };
-        near.anim.pose(&self.a.models[p.model as usize], &input, scratch, out);
-        true
+        let teleported = (a.origin - last.origin).abs().cmpgt(Vec3::splat(128.0)).any();
+        Some((if teleported { last.origin } else { a.origin.lerp(b.origin, f) }, last))
     }
 
-    /// Resolve one shot by `shooter` as seen at `view_tick`.
-    /// Where player `p` was at fractional tick `t` (nearest history entry).
-    fn history_at(p: &Player, t: f64) -> Option<&History> {
-        let i = p.history.partition_point(|e| (e.tick as f64) <= t);
-        p.history.get(i.saturating_sub(1)).or(p.history.back())
+    /// Hitbox pose of player `p` for a shot seen at fractional tick `t` (`unlagged`).
+    fn pose_at(&self, p: &Player, t: f64, out: &mut Vec<Mat4>, scratch: &mut AnimScratch) -> bool {
+        let Some((origin, now)) = Self::unlagged(p, t) else { return false };
+        let input = AnimInput {
+            origin,
+            yaw: now.yaw,
+            pitch: now.pitch,
+            velocity: now.velocity,
+            ducked: now.ducked,
+            on_ground: true, // advance-only
+            reloading: false,
+            anim_ext: anim_ext(&self.a.defs[now.weapon], now.shield, now.shield_up),
+        };
+        now.anim.pose_hitboxes(&self.a.models[p.model as usize], &input, scratch, out);
+        true
     }
 
     #[allow(clippy::too_many_arguments)] // one shot's full description
@@ -1007,21 +1001,28 @@ impl Game {
             }
         }
         // CS IsHittingShield: the shield hitbox counts while carried, unless the C4 is in hand.
-        let shielded = |id: u8| Self::history_at(&self.players[&id], t).is_some_and(|h| h.shield && self.a.defs[h.weapon].bomb.is_none());
-        let targets = ids.iter().zip(&bones).map(|(&id, b)| Target { id: id as usize, hitboxes: &self.a.models[self.players[&id].model as usize].hitboxes, bones: b, shield: shielded(id) });
+        let unlagged = |id: u8| Self::unlagged(&self.players[&id], t).expect("posed players are alive");
+        let targets = ids.iter().zip(&bones).map(|(&id, b)| {
+            let (at, now) = unlagged(id);
+            let shield = now.shield && self.a.defs[now.weapon].bomb.is_none();
+            Target { id: id as usize, hitboxes: &self.a.models[self.players[&id].model as usize].hitboxes, bones: b, shield, absbox: Some(player_absbox(at, now.ducked)) }
+        });
         let c = self.a.defs[weapon].mode(alt).combat;
         let armor_ratio = c.armor_ratio;
         let mut hit = hitscan(&*self.a.world, targets, origin, dir, c.range);
         if c.clip.is_none() {
             // Knife: CS retries a missed line with the duck hull (reaches the floor and near misses).
-            let boxes = ids.iter().filter_map(|&id| Self::history_at(&self.players[&id], t).map(|h| (id as usize, h.origin, h.ducked)));
+            let boxes = ids.iter().map(|&id| {
+                let (at, now) = unlagged(id);
+                (id as usize, at, now.ducked)
+            });
             hit = melee_hit(&*self.a.world, hit, boxes, origin, dir, c.range);
         }
         let mut dmg = hit.target.map(|(_, g)| hit_damage(c, hit.distance, g));
         // CS knife backstab: the victim faces away from the attacker (2D dot of their facing with
-        // the attacker-to-victim line > 0.8), at the time the attacker saw them.
+        // the attacker-to-victim line > 0.8): the victim where the attacker saw it, facing as it does now.
         if let (Some(mult), Some((victim, _)), Some(d)) = (c.backstab, hit.target, dmg.as_mut()) {
-            if let Some(&History { origin: at, yaw, .. }) = self.players.get(&(victim as u8)).and_then(|v| Self::history_at(v, t)) {
+            if let Some((at, &History { yaw, .. })) = self.players.get(&(victim as u8)).and_then(|v| Self::unlagged(v, t)) {
                 let los = (at - origin).truncate().normalize_or_zero();
                 let facing = glam::Vec2::from_angle(yaw.to_radians());
                 if los.dot(facing) > 0.8 {
@@ -1787,6 +1788,28 @@ pub(crate) mod tests {
         let ev = play(&mut g, 2, fire, &[t, ct], 0.0);
         assert!(ev.iter().any(|e| matches!(e, GameEvent::Shot { .. })));
         assert!(!hits(&ev), "current-time shot misses the moved target");
+    }
+
+    #[test]
+    fn unlag_moves_only_the_origin_like_cs() {
+        let Some(a) = assets() else { return };
+        let mut g = Game::new(Rc::new(a));
+        let t = enter(&mut g, "t");
+        let ct = enter(&mut g, "ct");
+        go_live(&mut g);
+        play(&mut g, 8, |_, _| PlayerCmd::default(), &[t, ct], 0.0);
+        let p = g.players.get_mut(&ct).unwrap();
+        let n = p.history.len();
+        let now = p.history[n - 1].tick as f64;
+        for (k, h) in p.history.iter_mut().enumerate() {
+            (h.origin, h.yaw) = (Vec3::new(10.0 * k as f32, 0.0, 0.0), k as f32);
+        }
+        let (at, cur) = Game::unlagged(p, now - 2.5).unwrap();
+        assert!((at.x - 10.0 * (n as f32 - 3.5)).abs() < 1e-3, "origin interpolated back: {at}");
+        assert_eq!(cur.yaw, (n - 1) as f32, "facing stays current");
+        // Moved over 128 units on an axis since then: not rewound.
+        p.history[n - 1].origin.z = 200.0;
+        assert_eq!(Game::unlagged(p, now - 2.5).unwrap().0, p.history[n - 1].origin);
     }
 
     /// T walks into CT (who faces `ct_yaw`) with the knife and stabs once. Returns the stab's
